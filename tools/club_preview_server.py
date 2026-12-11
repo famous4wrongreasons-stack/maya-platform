@@ -38,7 +38,7 @@ from zoneinfo import ZoneInfo
 REPO_ROOT = Path(__file__).resolve().parents[1]
 AI_DIR = REPO_ROOT / "ai администратор"
 SITE_DIR = REPO_ROOT / "сайт и приложение"
-CLUB_DIR = SITE_DIR / "club"
+CLUB_DIR = SITE_DIR / "app"
 
 if str(AI_DIR) not in sys.path:
     sys.path.insert(0, str(AI_DIR))
@@ -662,7 +662,7 @@ PREVIEW_HTML = """<!DOCTYPE html>
     <iframe id="pwa-frame" title="PWA Предпросмотр"></iframe>
   </div>
   <div class="bench-note">
-    В самом приложении /club/ нет переключателя ролей: эта внешняя рамка лишь открывает немодифицированный /club/ в режиме standalone (390×820) с реальной серверной сессией выбранного тестового аккаунта.
+    В самом приложении /app/ нет переключателя ролей: эта внешняя рамка лишь открывает немодифицированный /app/ в режиме standalone (390×820) с реальной серверной сессией выбранного тестового аккаунта.
   </div>
   <script>
     const params = new URLSearchParams(location.search);
@@ -671,7 +671,7 @@ PREVIEW_HTML = """<!DOCTYPE html>
       if (el.getAttribute('data-p') === asRole) el.classList.add('is-active');
     });
     const frame = document.getElementById('pwa-frame');
-    frame.src = asRole === 'browser' ? '/club/' : ('/club/?__preview_standalone=' + encodeURIComponent(asRole));
+    frame.src = asRole === 'browser' ? '/app/' : ('/app/?__preview_standalone=' + encodeURIComponent(asRole));
 
     if (asRole === 'login') {
       const simBar = document.getElementById('bot-sim-bar');
@@ -833,7 +833,7 @@ def main():
             q = {k: v[0] for k, v in parse_qs(parsed.query, keep_blank_values=True).items()}
             length = int(self.headers.get("Content-Length") or 0)
             raw_body = self.rfile.read(length) if length > 0 else b""
-            if parsed.path == "/api-proxy.php":
+            if parsed.path in ("/api-proxy.php", "/app/api-proxy.php"):
                 hdrs = {k: v for k, v in self.headers.items()}
                 st, out_h, payload = dispatch_api("POST", q, hdrs, raw_body)
                 self._send(st, out_h, payload)
@@ -909,7 +909,7 @@ def main():
             parsed = urlsplit(self.path)
             q = {k: v[0] for k, v in parse_qs(parsed.query, keep_blank_values=True).items()}
 
-            if parsed.path == "/api-proxy.php":
+            if parsed.path in ("/api-proxy.php", "/app/api-proxy.php"):
                 hdrs = {k: v for k, v in self.headers.items()}
                 st, out_h, payload = dispatch_api("GET", q, hdrs, b"")
                 self._send(st, out_h, payload)
@@ -928,7 +928,7 @@ def main():
             # Если стенд /preview/ открывает /club/?__preview_standalone=<role>,
             # эмулируем запуск с домашнего экрана (navigator.standalone = true)
             # без какого-либо изменения исходников /club/ в репозитории.
-            if parsed.path in ("/club", "/club/", "/club/index.html") and "__preview_standalone" in q:
+            if parsed.path in ("/app", "/app/", "/app/index.html", "/club", "/club/", "/club/index.html") and "__preview_standalone" in q:
                 role_key = q["__preview_standalone"]
                 raw_html = (CLUB_DIR / "index.html").read_text(encoding="utf-8")
                 tok_js = (
@@ -941,7 +941,7 @@ def main():
                     "try{Object.defineProperty(window.navigator,'standalone',{get:function(){return true;}});}catch(_e){}"
                     f"{tok_js}"
                     "if(location.search.indexOf('__preview_standalone')!==-1){"
-                    "history.replaceState(null,'','/club/');"
+                    "history.replaceState(null,'','/app/');"
                     "}"
                     "</script>"
                 )
@@ -965,8 +965,10 @@ def main():
                     b"",
                 )
                 return
-            elif parsed.path in ("/club", "/club/"):
+            elif parsed.path in ("/app", "/app/", "/club", "/club/"):
                 file_path = CLUB_DIR / "index.html"
+            elif parsed.path == "/app/fonts.css":
+                file_path = SITE_DIR / "fonts.css"
             else:
                 file_path = (SITE_DIR / rel).resolve()
 
@@ -991,11 +993,11 @@ def main():
                 ctype = f"{ctype}; charset=utf-8"
 
             headers = {"Content-Type": ctype}
-            if parsed.path.startswith("/club"):
+            if parsed.path.startswith(("/app", "/club")):
                 headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
             if file_path.name == "service-worker.js":
                 headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-                headers["Service-Worker-Allowed"] = "/club/"
+                headers["Service-Worker-Allowed"] = "/app/"
 
             self._send(200, headers, file_path.read_bytes())
 

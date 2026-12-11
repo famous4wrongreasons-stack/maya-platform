@@ -40,7 +40,7 @@ from zoneinfo import ZoneInfo
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(HERE)
 SITE_DIR = os.path.join(REPO_ROOT, "сайт и приложение")
-CLUB_DIR = os.path.join(SITE_DIR, "club")
+CLUB_DIR = os.path.join(SITE_DIR, "app")
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
@@ -654,12 +654,12 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_01_static_bundle_manifest_qr_and_server_roles(self):
         with open(os.path.join(CLUB_DIR, "manifest.json"), "r", encoding="utf-8") as f:
             manifest = json.load(f)
-        self.assertEqual(manifest["start_url"], "/club/")
-        self.assertEqual(manifest["scope"], "/club/")
+        self.assertEqual(manifest["start_url"], "/app/")
+        self.assertEqual(manifest["scope"], "/app/")
         self.assertEqual(manifest["display"], "standalone")
         self.assertGreaterEqual(len(manifest["icons"]), 4)
         for ic in manifest["icons"]:
-            rel = ic["src"].replace("/club/", "")
+            rel = ic["src"].replace("/app/", "")
             self.assertTrue(os.path.isfile(os.path.join(CLUB_DIR, rel)), f"Missing icon {rel}")
 
         with open(os.path.join(CLUB_DIR, ".htaccess"), "r", encoding="utf-8") as f:
@@ -670,12 +670,12 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         with open(os.path.join(CLUB_DIR, "service-worker.js"), "r", encoding="utf-8") as f:
             sw = f.read()
         self.assertIn("api-proxy.php", sw)
-        self.assertIn("/club/?tab=schedule", sw)
+        self.assertIn("/app/?tab=schedule", sw)
 
         with open(os.path.join(SITE_DIR, "index.html"), "r", encoding="utf-8") as f:
             landing = f.read()
         self.assertEqual(landing.count("n532637.yclients.com/company/503759"), 15)
-        self.assertIn("https://malesthetic.pro/club/", landing)
+        self.assertIn("https://malesthetic.pro/app/", landing)
         self.assertNotIn("malesthetic.apk", landing)
 
         # Проверяем серверное определение 4 сессий (гость, 2 разных мастера, владелец)

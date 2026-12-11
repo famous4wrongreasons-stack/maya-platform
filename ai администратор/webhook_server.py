@@ -529,7 +529,7 @@ async def _send_master_push(
     master: dict | None,
     title: str,
     body: str,
-    url: str = "/club/?tab=schedule",
+    url: str = "/app/?tab=schedule",
     tag: str = "",
     data: dict | None = None,
 ) -> int:
@@ -13588,8 +13588,9 @@ async def start_webhook_server(bot_app: Application):
     # напрямую. ⚠️ Безопасность: порт 8080 — обычный HTTP. Как только перед ботом
     # появится HTTPS-реверс-прокси (nginx) на самом VPS, поставь WEBHOOK_BIND="127.0.0.1"
     # в config/.env и закрой 8080 фаерволом — тогда наружу торчит только TLS.
-    bind_host = getattr(config, "WEBHOOK_BIND", None) or "0.0.0.0"
-    site = web.TCPSite(runner, bind_host, WEBHOOK_PORT)
+    bind_host = os.environ.get("WEBHOOK_BIND") or getattr(config, "WEBHOOK_BIND", None) or "0.0.0.0"
+    bind_port = int(os.environ.get("WEBHOOK_PORT") or WEBHOOK_PORT)
+    site = web.TCPSite(runner, bind_host, bind_port)
     await site.start()
     globals()["_WEBHOOK_RUNNER"] = runner
     globals()["_WEBHOOK_SITE"] = site
@@ -13599,4 +13600,4 @@ async def start_webhook_server(bot_app: Application):
     asyncio.create_task(master_shift_reminder_loop(bot_app))
     asyncio.create_task(waitlist_admin_alert_loop(bot_app))
     asyncio.create_task(maya_operating_rhythm_loop(bot_app))
-    logger.info(f"📡 Webhook-сервер слушает {bind_host}:{WEBHOOK_PORT}")
+    logger.info(f"📡 Webhook-сервер слушает {bind_host}:{bind_port}")

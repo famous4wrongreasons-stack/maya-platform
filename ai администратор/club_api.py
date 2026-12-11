@@ -1,5 +1,5 @@
 """
-club_api.py — Серверный модуль закрытого мобильного PWA «Мужская Эстетика» (/club/).
+club_api.py — Серверный модуль закрытого мобильного PWA «Мужская Эстетика» (/app/).
 
 Единый филиал: YClients COMPANY_ID = 503759 (Ставрополь, ул. Лермонтова, 343).
 Часовой пояс всех записей, расписаний, отчётов и четверговых выплат: Europe/Moscow.
@@ -2039,10 +2039,15 @@ def register_club_routes(
     # ─── 4. ПОКУПКИ ЮKASSA (cert, subscription + webhook) ────────────────────
 
     def _safe_club_return_url(raw_url: str, params_qs: str) -> str:
-        base = "https://malesthetic.pro/club/"
+        base = "https://malesthetic.pro/app/"
         if raw_url:
             raw_clean = raw_url.strip()
-            if raw_clean.startswith(("https://malesthetic.pro/club", "http://localhost:", "http://127.0.0.1:")):
+            if raw_clean.startswith((
+                "https://malesthetic.pro/app",
+                "https://malesthetic.pro/club",
+                "http://localhost:",
+                "http://127.0.0.1:",
+            )):
                 base = raw_clean.split("?", 1)[0].split("#", 1)[0]
                 if not base.endswith("/"):
                     base += "/"

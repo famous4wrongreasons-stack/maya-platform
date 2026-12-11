@@ -1,6 +1,17 @@
-# Закрытое клубное приложение «Мужская Эстетика» (/club/)
+# Закрытое мобильное приложение «Мужская Эстетика» (/app/)
 Options -Indexes
 DirectoryIndex index.html
+
+# Защита серверных конфигов и резервных копий от прямого доступа
+<Files "tg-config.php">
+    Require all denied
+</Files>
+<Files "tenant-config.php">
+    Require all denied
+</Files>
+<FilesMatch "\.(env|ini|log|conf|pem|sqlite|sqlite3|db|bak|sesstoken|py)$">
+    Require all denied
+</FilesMatch>
 
 <IfModule mod_headers.c>
     Header always set X-Robots-Tag "noindex, nofollow, noarchive, nosnippet"
@@ -8,13 +19,13 @@ DirectoryIndex index.html
     Header always set Referrer-Policy "strict-origin-when-cross-origin"
 
     <FilesMatch "^(index\.html|service-worker\.js|manifest\.json)$">
-        Header set Cache-Control "no-cache, no-store, must-revalidate"
+        Header set Cache-Control "no-cache, no-store, must-revalidate, max-age=0"
         Header set Pragma "no-cache"
         Header set Expires "0"
     </FilesMatch>
 
     <Files "service-worker.js">
-        Header set Service-Worker-Allowed "/club/"
+        Header set Service-Worker-Allowed "/app/"
     </Files>
 </IfModule>
 
@@ -28,9 +39,9 @@ DirectoryIndex index.html
 
 <IfModule mod_rewrite.c>
     RewriteEngine On
-    RewriteBase /club/
+    RewriteBase /app/
     RewriteRule ^index\.html$ - [L]
     RewriteCond %{REQUEST_FILENAME} !-f
     RewriteCond %{REQUEST_FILENAME} !-d
-    RewriteRule . /club/index.html [L]
+    RewriteRule . /app/index.html [L]
 </IfModule>

@@ -1,4 +1,4 @@
-/* club.js — Мобильное PWA-приложение «Мужская Эстетика» (/club/)
+/* app.js — Мобильное PWA-приложение «Мужская Эстетика» (/app/)
  *
  * Архитектура:
  * - Закрытая установка: в обычном браузере показывается ТОЛЬКО экран установки
@@ -11,7 +11,7 @@
 (function () {
   'use strict';
 
-  const CLUB_URL = 'https://malesthetic.pro/club/';
+  const CLUB_URL = 'https://malesthetic.pro/app/';
   const BOT_USERNAME = 'malesthetic_bot';
   const STORAGE_KEYS = {
     token: 'me_club_session_token_v1',
@@ -21,7 +21,7 @@
     pendingOrder: 'me_club_pending_order_v1',
   };
 
-  const API_URL = window.__CLUB_API_URL || '/api-proxy.php';
+  const API_URL = window.__CLUB_API_URL || '/app/api-proxy.php';
 
   const ROLE_TABS = {
     guest: [
@@ -503,7 +503,7 @@
     let endpoint = '';
     try {
       if ('serviceWorker' in navigator && 'PushManager' in window) {
-        const reg = await navigator.serviceWorker.getRegistration('/club/');
+        const reg = await navigator.serviceWorker.getRegistration('/app/');
         if (reg && reg.pushManager) {
           const sub = await reg.pushManager.getSubscription();
           if (sub) {
@@ -1060,7 +1060,7 @@
     state.card.purchaseReqId = reqId;
     render();
     try {
-      const returnUrl = window.location.origin + '/club/';
+      const returnUrl = window.location.origin + '/app/';
       const res = await api('cert', {
         mode: 'create',
         amount: Number(amount),
@@ -1093,7 +1093,7 @@
     state.card.purchaseReqId = reqId;
     render();
     try {
-      const returnUrl = window.location.origin + '/club/';
+      const returnUrl = window.location.origin + '/app/';
       const res = await api('subscription', {
         mode: 'create',
         plan: planCode,
@@ -1372,7 +1372,7 @@
     state.masterPush.error = '';
     try {
       if ('serviceWorker' in navigator && 'PushManager' in window) {
-        const reg = await navigator.serviceWorker.getRegistration('/club/');
+        const reg = await navigator.serviceWorker.getRegistration('/app/');
         const sub = reg && reg.pushManager ? await reg.pushManager.getSubscription() : null;
         if (sub && sub.endpoint) {
           const st = await api('push', { mode: 'status', endpoint: sub.endpoint });
@@ -1413,7 +1413,7 @@
       if (!keyRes.public_key) {
         throw new Error('На сервере не настроен VAPID-ключ для Web Push.');
       }
-      const reg = await navigator.serviceWorker.register('/club/service-worker.js', { scope: '/club/' });
+      const reg = await navigator.serviceWorker.register('/app/service-worker.js', { scope: '/app/' });
       await navigator.serviceWorker.ready;
       let sub = await reg.pushManager.getSubscription();
       if (!sub) {
@@ -3270,7 +3270,7 @@
   }
 
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/club/service-worker.js', { scope: '/club/' }).catch(() => null);
+    navigator.serviceWorker.register('/app/service-worker.js', { scope: '/app/' }).catch(() => null);
     navigator.serviceWorker.addEventListener('message', (event) => {
       const msg = event.data || {};
       if (msg.type === 'CLUB_PUSH_OPEN_SCHEDULE' && state.me && state.me.role === 'master') {

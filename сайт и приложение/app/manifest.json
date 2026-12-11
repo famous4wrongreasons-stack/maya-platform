@@ -1,12 +1,12 @@
 {
-  "id": "/club/",
+  "id": "/app/",
   "name": "Мужская Эстетика",
   "short_name": "М. Эстетика",
   "description": "Мобильное приложение барбершопа «Мужская Эстетика» · Ставрополь, ул. Лермонтова, 343",
   "lang": "ru",
   "dir": "ltr",
-  "start_url": "/club/",
-  "scope": "/club/",
+  "start_url": "/app/",
+  "scope": "/app/",
   "display": "standalone",
   "orientation": "portrait",
   "background_color": "#000000",
@@ -14,31 +14,31 @@
   "categories": ["lifestyle"],
   "icons": [
     {
-      "src": "/club/icons/icon-192.png",
+      "src": "/app/icons/icon-192.png",
       "sizes": "192x192",
       "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/club/icons/icon-192-maskable.png",
+      "src": "/app/icons/icon-192-maskable.png",
       "sizes": "192x192",
       "type": "image/png",
       "purpose": "maskable"
     },
     {
-      "src": "/club/icons/icon-512.png",
+      "src": "/app/icons/icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/club/icons/icon-512-maskable.png",
+      "src": "/app/icons/icon-512-maskable.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
     },
     {
-      "src": "/club/icons/apple-touch-icon.png",
+      "src": "/app/icons/apple-touch-icon.png",
       "sizes": "180x180",
       "type": "image/png",
       "purpose": "any"
