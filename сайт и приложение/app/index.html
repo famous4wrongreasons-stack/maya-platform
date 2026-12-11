@@ -1,11 +1,11 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="ru" data-theme="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="robots" content="noindex, nofollow, noarchive">
-  <meta name="theme-color" content="#07070a">
-  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#08080A" id="me-theme-color">
+  <meta name="color-scheme" content="dark" id="me-color-scheme">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -13,18 +13,31 @@
   <meta name="format-detection" content="telephone=no">
   <title>Мужская Эстетика</title>
 
-  <link rel="manifest" href="/app/manifest.json?v=5">
-  <link rel="icon" type="image/svg+xml" href="/app/icons/icon.svg?v=5">
-  <link rel="icon" type="image/png" sizes="192x192" href="/app/icons/icon-192.png?v=5">
-  <link rel="apple-touch-icon" sizes="180x180" href="/app/icons/apple-touch-icon.png?v=5">
+  <link rel="manifest" href="/app/manifest.json?v=7">
+  <link rel="icon" type="image/svg+xml" href="/app/icons/icon.svg?v=7">
+  <link rel="icon" type="image/png" sizes="192x192" href="/app/icons/icon-192.png?v=7">
+  <link rel="apple-touch-icon" sizes="180x180" href="/app/icons/apple-touch-icon.png?v=7">
 
-  <link rel="stylesheet" href="/app/fonts.css?v=5">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="/app/app.css?v=5">
+  <link rel="stylesheet" href="/app/fonts.css?v=7">
+  <link rel="stylesheet" href="/app/app.css?v=7">
 
   <script>
+    // Синхронизация темы старого приложения (Dark #08080A / Light #D6D6D4 с сайта malesthetic.pro) до первого кадра
+    (function () {
+      try {
+        var saved = localStorage.getItem('me_app_theme_v1');
+        var theme = saved === 'light' ? 'light' : 'dark';
+        var bg = theme === 'light' ? '#D6D6D4' : '#08080A';
+        document.documentElement.setAttribute('data-theme', theme);
+        document.documentElement.style.background = bg;
+        document.documentElement.style.colorScheme = theme;
+        var m = document.getElementById('me-theme-color');
+        if (m) m.setAttribute('content', bg);
+        var cs = document.getElementById('me-color-scheme');
+        if (cs) cs.setAttribute('content', theme);
+      } catch (_e) {}
+    })();
+
     // Ранний перехват события установки Android до инициализации основного приложения
     window.__clubDeferredPrompt = null;
     window.addEventListener('beforeinstallprompt', function (e) {
@@ -78,7 +91,7 @@
 <body>
   <div id="app" aria-live="polite"></div>
 
-  <script src="/app/qrcode.js?v=5"></script>
-  <script src="/app/app.js?v=5"></script>
+  <script src="/app/qrcode.js?v=7"></script>
+  <script src="/app/app.js?v=7"></script>
 </body>
 </html>

@@ -659,7 +659,7 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manifest["display"], "standalone")
         self.assertGreaterEqual(len(manifest["icons"]), 4)
         for ic in manifest["icons"]:
-            rel = ic["src"].replace("/app/", "")
+            rel = ic["src"].replace("/app/", "").split("?", 1)[0]
             self.assertTrue(os.path.isfile(os.path.join(CLUB_DIR, rel)), f"Missing icon {rel}")
 
         with open(os.path.join(CLUB_DIR, ".htaccess"), "r", encoding="utf-8") as f:
