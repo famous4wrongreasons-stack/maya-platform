@@ -48,6 +48,32 @@
     owner: 'Руководитель',
   };
 
+  const MASTER_PHOTOS_BY_ID = {
+    1461615: 'https://malesthetic.pro/app/stas-photo.jpg',
+    1461618: 'https://malesthetic.pro/app/alexey-photo.jpg',
+    1460233: 'https://malesthetic.pro/app/ilya-photo.jpg',
+    1461621: 'https://malesthetic.pro/app/max-photo.jpg',
+    3278920: 'https://malesthetic.pro/app/alexander-photo.jpg',
+  };
+
+  const SERVICE_CATEGORIES = [
+    { key: 'all', label: 'Все' },
+    { key: 'haircut', label: 'Стрижка' },
+    { key: 'beard', label: 'Борода' },
+    { key: 'care', label: 'Уход' },
+    { key: 'camo', label: 'Камуфляж' },
+  ];
+
+  function matchesServiceCategory(title, catKey) {
+    if (!catKey || catKey === 'all') return true;
+    const t = String(title || '').toLowerCase();
+    if (catKey === 'haircut') return /стриж|окантов|машинк|детск|комплекс|отец/.test(t);
+    if (catKey === 'beard') return /бород|брить|усы|опасн|королев/.test(t);
+    if (catKey === 'care') return /уход|чистк|воск|маск|спа|пилинг|патч|лиц|голов/.test(t);
+    if (catKey === 'camo') return /камуфляж|тонир|окраш|седин/.test(t);
+    return true;
+  }
+
   // Фирменная монограмма |M| с главного сайта malesthetic.pro
   function monogramSVG(color, size) {
     const fill = color || '#F4F0EB';
@@ -63,24 +89,39 @@
     );
   }
 
+  // Тонкие линейные иконки из дизайн-системы MAYA (stroke 1.5px)
   function navIconSVG(name) {
     switch (name) {
       case 'calendar':
-        return '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="1"/><line x1="16" y1="3" x2="16" y2="7"/><line x1="8" y1="3" x2="8" y2="7"/><line x1="3" y1="10" x2="21" y2="10"/></svg>';
+        return '<svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="16" rx="3"/><path d="M3.5 9.5h17M8 3v4M16 3v4"/></svg>';
       case 'card':
-        return '<svg viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="1.5"/><line x1="2.5" y1="10" x2="21.5" y2="10"/><line x1="6.5" y1="15" x2="11.5" y2="15"/></svg>';
+        return '<svg viewBox="0 0 24 24"><rect x="3" y="5.5" width="18" height="13" rx="2.5"/><path d="M3 10h18M7 14.5h4.5"/></svg>';
       case 'chat':
-        return '<svg viewBox="0 0 24 24"><path d="M4 5.5h16v11H8.5L4 20V5.5z"/></svg>';
+        return '<svg viewBox="0 0 24 24"><path d="M21 11.5a8.5 8.5 0 0 1-12.3 7.6L3 21l1.9-5.7A8.5 8.5 0 1 1 21 11.5z"/></svg>';
       case 'clock':
-        return '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><polyline points="12 7.5 12 12 15.5 14"/></svg>';
+        return '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.8"/><path d="M12 7.2v5l3.4 2"/></svg>';
       case 'ruble':
-        return '<svg viewBox="0 0 24 24"><path d="M8.5 19V5h5.2a3.8 3.8 0 0 1 0 7.6H6.5"/><line x1="6.5" y1="15.5" x2="14" y2="15.5"/></svg>';
+        return '<svg viewBox="0 0 24 24"><path d="M8.2 20.5V4.5h5a3.9 3.9 0 0 1 0 7.8H6.2M6.2 15.8h7.2"/></svg>';
       case 'bell':
-        return '<svg viewBox="0 0 24 24"><path d="M18 9a6 6 0 0 0-12 0c0 6-2.5 7.5-2.5 7.5h17S18 15 18 9"/><path d="M10 19.5a2.2 2.2 0 0 0 4 0"/></svg>';
+        return '<svg viewBox="0 0 24 24"><path d="M6 9.2a6 6 0 1 1 12 0c0 5 2 6.3 2 6.3H4s2-1.3 2-6.3z"/><path d="M10 19.5a2 2 0 0 0 4 0"/></svg>';
       case 'chart':
-        return '<svg viewBox="0 0 24 24"><line x1="4" y1="19.5" x2="20" y2="19.5"/><rect x="5.5" y="11" width="3" height="8.5"/><rect x="10.5" y="6.5" width="3" height="13"/><rect x="15.5" y="9" width="3" height="10.5"/></svg>';
+        return '<svg viewBox="0 0 24 24"><path d="M4 19.5h16M7.5 19.5v-6.5M12 19.5V7.5M16.5 19.5v-9"/></svg>';
       case 'shifts':
-        return '<svg viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="10" cy="17" r="2"/></svg>';
+        return '<svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="17" r="2"/></svg>';
+      case 'user':
+        return '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.8"/><path d="M4.8 19.8c1.6-3.8 12.8-3.8 14.4 0"/></svg>';
+      case 'bag':
+        return '<svg viewBox="0 0 24 24"><path d="M6.2 8.2h11.6l-1 11.8H7.2l-1-11.8z"/><path d="M9 8.2a3 3 0 0 1 6 0"/></svg>';
+      case 'spark':
+        return '<svg viewBox="0 0 24 24"><path d="M12 3.5v5.2M12 15.3v5.2M3.5 12h5.2M15.3 12h5.2"/><circle cx="12" cy="12" r="2.3"/></svg>';
+      case 'pin':
+        return '<svg viewBox="0 0 24 24"><path d="M12 20.8c3.8-4.3 6.8-7.4 6.8-10.7a6.8 6.8 0 1 0-13.6 0c0 3.3 3 6.4 6.8 10.7z"/><circle cx="12" cy="10" r="2.4"/></svg>';
+      case 'phone':
+        return '<svg viewBox="0 0 24 24"><path d="M6.3 3.5h3l1.4 3.9-1.9 1.5a10.8 10.8 0 0 0 4.9 4.9l1.5-1.9 3.9 1.4v3c0 1-.8 1.7-1.8 1.6-6.5-.9-14.2-8.6-14.4-15.1-.1-1 .7-1.8 1.7-1.8z"/></svg>';
+      case 'globe':
+        return '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.8"/><path d="M3.3 12h17.4"/><path d="M12 3.3c2.5 2.6 3.8 5.7 3.8 8.7s-1.3 6.1-3.8 8.7c-2.5-2.6-3.8-5.7-3.8-8.7s1.3-6.1 3.8-8.7z"/></svg>';
+      case 'arrow':
+        return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>';
       default:
         return '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>';
     }
@@ -232,6 +273,7 @@
     booking: {
       step: 1, // 1: мастер, 2: услуга, 3: время, 4: подтверждено
       multiMode: false,
+      serviceCategory: 'all',
       masters: [],
       mastersLoading: false,
       mastersError: '',
@@ -1666,7 +1708,7 @@
         '</div>';
     } else {
       const qrSvg = window.ClubQR
-        ? window.ClubQR.toSVG(CLUB_URL, { size: 176, dark: '#000000', light: '#F4F0EB', margin: 2 })
+        ? window.ClubQR.toSVG(CLUB_URL, { size: 176, dark: '#111111', light: '#F4F0EB', margin: 2 })
         : '';
       bodyHTML =
         '<div class="qr-box">' +
@@ -1685,7 +1727,7 @@
       monogramSVG('#F4F0EB', 28) +
       '<div class="brand-titles">' +
       '<div class="brand-name">Мужская Эстетика</div>' +
-      '<div class="brand-sub">Ставрополь · Лермонтова, 343</div>' +
+      '<div class="brand-sub">Ставрополь</div>' +
       '</div></div>' +
       '</header>' +
       '<main class="screen-scroll no-nav">' +
@@ -1697,9 +1739,9 @@
       '<h1 class="gate-title">Мужская Эстетика</h1>' +
       '<p class="gate-lead">Запись к вашему мастеру в три нажатия, карта постоянного гостя и личный чат с администратором салона.</p>' +
       '</div>' +
-      '<div style="margin-top:16px;">' + bodyHTML + '</div>' +
+      '<div style="margin-top:12px;">' + bodyHTML + '</div>' +
       '</div>' +
-      '<div class="mono" style="font-size:11px;color:var(--ink-faint);text-align:center;padding-top:8px;">Ежедневно 10:00–21:00 · @malesthetic_bot</div>' +
+      '<div class="mono" style="font-size:10.5px;color:var(--ink-faint);text-align:center;padding-top:8px;">Ежедневно 10:00–21:00 · Лермонтова, 343</div>' +
       '</div>' +
       '</main>' +
       '</div>'
@@ -1716,21 +1758,21 @@
         '</div>';
     } else if (state.authStatus === 'polling') {
       content =
-        '<div class="card card-accent-border">' +
+        '<div class="maya-hero-card has-accent">' +
         '<p class="eyebrow">Ожидание подтверждения</p>' +
-        '<h2 class="section-title">Подтвердите вход в Telegram</h2>' +
-        '<p class="gate-lead" style="margin-bottom:14px;">Нажмите <strong>«Запустить / Start»</strong> в боте <strong>@malesthetic_bot</strong> и вернитесь в приложение — кабинет откроется автоматически.</p>' +
-        '<a class="btn btn-accent btn-full" href="' + esc(state.loginDeepLink) + '" target="_blank" rel="noopener" style="margin-bottom:8px;">Открыть @malesthetic_bot</a>' +
+        '<div class="maya-hero-display" style="font-size:24px;">Подтвердите в Telegram</div>' +
+        '<p class="maya-hero-sub" style="margin-bottom:18px;">Нажмите <strong>«Запустить / Start»</strong> в боте <strong>@malesthetic_bot</strong> и вернитесь в приложение — кабинет откроется автоматически.</p>' +
+        '<a class="btn btn-accent btn-full" href="' + esc(state.loginDeepLink) + '" target="_blank" rel="noopener" style="margin-bottom:8px;">Открыть @malesthetic_bot ' + navIconSVG('arrow') + '</a>' +
         '<button type="button" class="btn btn-surface btn-full" data-act="poll-now" style="margin-bottom:8px;">Я подтвердил — проверить</button>' +
         '<button type="button" class="btn btn-outline btn-full btn-sm" data-act="cancel-login">Начать заново</button>' +
         '</div>';
     } else if (state.authStatus === 'expired') {
       content =
-        '<div class="card">' +
+        '<div class="maya-hero-card">' +
         '<p class="eyebrow">Время ожидания истекло</p>' +
-        '<h2 class="section-title">Повторите вход</h2>' +
-        '<p class="gate-lead" style="margin-bottom:14px;">Ссылка авторизации действует 10 минут. Создайте новую и подтвердите её в @malesthetic_bot.</p>' +
-        '<button type="button" class="btn btn-accent btn-full" data-act="start-login">Войти через @malesthetic_bot</button>' +
+        '<div class="maya-hero-display" style="font-size:24px;">Повторите вход</div>' +
+        '<p class="maya-hero-sub" style="margin-bottom:18px;">Ссылка авторизации действует 10 минут. Создайте новую и подтвердите её в @malesthetic_bot.</p>' +
+        '<button type="button" class="btn btn-accent btn-full" data-act="start-login">Войти через @malesthetic_bot ' + navIconSVG('arrow') + '</button>' +
         '</div>';
     } else if (state.authStatus === 'error') {
       content =
@@ -1742,11 +1784,11 @@
     } else {
       content =
         (state.authError ? '<div class="banner banner-error">' + esc(state.authError) + '</div>' : '') +
-        '<div class="card">' +
+        '<div class="maya-hero-card">' +
         '<p class="eyebrow">Авторизация</p>' +
-        '<h2 class="section-title">Вход в приложение</h2>' +
-        '<p class="gate-lead" style="margin-bottom:16px;">Авторизация выполняется через официального Telegram-бота салона <strong>@malesthetic_bot</strong> без паролей и SMS-кодов.</p>' +
-        '<button type="button" class="btn btn-accent btn-full" data-act="start-login">Войти через @malesthetic_bot</button>' +
+        '<div class="maya-hero-display" style="font-size:25px;">Вход в кабинет</div>' +
+        '<p class="maya-hero-sub" style="margin-bottom:18px;">Вход через официального Telegram-бота салона <strong>@malesthetic_bot</strong> без паролей и SMS-кодов.</p>' +
+        '<button type="button" class="btn btn-accent btn-full" data-act="start-login">Войти через @malesthetic_bot ' + navIconSVG('arrow') + '</button>' +
         '</div>';
     }
 
@@ -1757,13 +1799,13 @@
       monogramSVG('#F4F0EB', 28) +
       '<div class="brand-titles">' +
       '<div class="brand-name">Мужская Эстетика</div>' +
-      '<div class="brand-sub">Ставрополь · Лермонтова, 343</div>' +
+      '<div class="brand-sub">Ставрополь</div>' +
       '</div></div>' +
       '</header>' +
       '<main class="screen-scroll no-nav">' +
       '<div class="gate-wrap">' +
       '<div>' +
-      '<div class="gate-hero" style="margin-bottom:16px;">' +
+      '<div class="gate-hero" style="margin-bottom:10px;">' +
       '<div class="gate-monogram-box">' + monogramSVG('#F4F0EB', 34) + '</div>' +
       '<p class="eyebrow">Мобильное приложение</p>' +
       '<h1 class="gate-title">Добро пожаловать</h1>' +
@@ -1830,26 +1872,113 @@
     );
   }
 
-  // ─── Вкладка ГОСТЯ 1: Запись (главный экран гостя) ────────────────────────
+  // ─── Вкладка ГОСТЯ 1: Запись (композиция 3D-экрана MAYA + 3 нажатия) ───────
+
+  function findUsualMaster() {
+    const cd = state.card.data;
+    const masters = state.booking.masters || [];
+    if (!cd || !masters.length) return null;
+    const upcoming = cd.upcoming || [];
+    if (upcoming.length > 0 && upcoming[0].staff_id) {
+      const m = masters.find((x) => Number(x.id) === Number(upcoming[0].staff_id));
+      if (m) return m;
+    }
+    const hist = cd.history || [];
+    for (const h of hist) {
+      if (h.status !== 'cancelled' && h.staff_id) {
+        const m = masters.find((x) => Number(x.id) === Number(h.staff_id));
+        if (m) return m;
+      }
+    }
+    return null;
+  }
+
+  function renderServiceCategoryChips() {
+    const cur = state.booking.serviceCategory || 'all';
+    let out = '<div class="chip-row scroll-x">';
+    for (const cat of SERVICE_CATEGORIES) {
+      out +=
+        '<button type="button" class="maya-chip ' + (cur === cat.key ? 'active' : '') + '" data-act="filter-svc-cat" data-cat="' + esc(cat.key) + '">' +
+        esc(cat.label) +
+        '</button>';
+    }
+    out += '</div>';
+    return out;
+  }
 
   function renderGuestBookTab() {
     const b = state.booking;
-    const upcoming = (state.card.data && state.card.data.upcoming) || [];
+    const cd = state.card.data;
+    const upcoming = (cd && cd.upcoming) || [];
     let html = renderPhoneLinkBanner();
 
-    // На главном экране гостя сразу виден ближайший визит и действие «Записаться»
-    if (upcoming.length > 0 && !b.rescheduleRecord && b.step === 1) {
-      html += renderUpcomingVisitCard(upcoming[0], 0);
+    // На шаге 1 показываем композицию с 3D-телефона на сайте:
+    // 1) Hero-карточка «Ближайшее окно / Ближайший визит» + пилюля CTA «Записаться →»
+    // 2) Пилюли категорий «Услуги» (Стрижка / Борода / Уход / Камуфляж)
+    // 3) Карточка «Ваш мастер» (если есть история) + список 5 мастеров
+    // 4) Полоса лояльности «БАЛЛЫ · КЭШБЭК 5%» + 4 быстрые плитки
+    if (!b.rescheduleRecord && b.step === 1) {
+      if (upcoming.length > 0) {
+        const v = upcoming[0];
+        const svcs = (v.services || []).map((s) => s.title).join(', ');
+        html +=
+          '<div class="maya-hero-card has-accent">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
+          '<div class="eyebrow" style="margin:0;">Ближайший визит</div>' +
+          '<span class="mono" style="font-size:13px;color:var(--ink);">' + esc(fmtRub(v.total_cost)) + '</span>' +
+          '</div>' +
+          '<div class="maya-hero-display">' + esc(fmtDateHuman(v.date)) + ', ' + esc(v.time) + '</div>' +
+          '<div style="display:flex;align-items:center;gap:10px;margin:10px 0 12px;">' +
+          renderMasterAvatar(v.master_photo, v.master_initials, v.master_name) +
+          '<div style="min-width:0;">' +
+          '<div style="font-weight:500;font-size:14px;color:var(--ink);">' + esc(v.master_name) + '</div>' +
+          '<div style="font-size:12px;color:var(--ink-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(svcs || v.master_rank || 'Запись подтверждена') + '</div>' +
+          '</div></div>' +
+          '<div style="display:flex;gap:8px;margin-bottom:10px;">' +
+          '<button type="button" class="btn btn-surface btn-sm" style="flex:1;" data-act="start-move" data-rid="' + esc(v.record_id) + '">Перенести</button>' +
+          '<button type="button" class="btn btn-danger btn-sm" style="flex:1;" data-act="ask-cancel" data-rid="' + esc(v.record_id) + '">Отменить</button>' +
+          '</div>' +
+          '<a href="#club-book-wizard" class="btn btn-accent btn-full" data-act="focus-book">Записаться ещё ' + navIconSVG('arrow') + '</a>' +
+          '</div>';
+      } else {
+        html +=
+          '<div class="maya-hero-card">' +
+          '<div class="eyebrow">Ближайшее окно</div>' +
+          '<div class="maya-hero-display">Сегодня, 10:00–21:00</div>' +
+          '<p class="maya-hero-sub">Онлайн-запись к мастеру в три нажатия</p>' +
+          '<a href="#club-book-wizard" class="btn btn-accent btn-full" style="margin-top:18px;" data-act="focus-book">Записаться ' + navIconSVG('arrow') + '</a>' +
+          '</div>';
+      }
+
       html +=
-        '<div style="margin-bottom:16px;">' +
-        '<a href="#club-book-wizard" class="btn btn-accent btn-full" data-act="focus-book">Записаться</a>' +
-        '</div>';
-    } else if (!b.rescheduleRecord && b.step === 1) {
-      html +=
-        '<div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;">' +
-        '<div><div class="eyebrow" style="margin-bottom:2px;">Ближайший визит</div><div style="font-size:13px;color:var(--ink-dim);">Активных записей пока нет</div></div>' +
-        '<a href="#club-book-wizard" class="btn btn-accent btn-sm" data-act="focus-book">Записаться</a>' +
-        '</div>';
+        '<div class="section-head-row" style="margin-top:4px;margin-bottom:10px;">' +
+        '<span class="section-label">Услуги</span>' +
+        '</div>' +
+        renderServiceCategoryChips();
+
+      const usualMaster = findUsualMaster();
+      if (usualMaster) {
+        html +=
+          '<button type="button" class="master-card usual-master" data-act="pick-master" data-mid="' + esc(usualMaster.id) + '">' +
+          renderMasterAvatar(usualMaster.photo, usualMaster.initials, usualMaster.name) +
+          '<div class="master-info">' +
+          '<div class="master-name">' + esc(usualMaster.name) + ' <span class="master-usual-tag">· ваш мастер</span></div>' +
+          '<div class="master-rank">Постоянный мастер · рейтинг 5.0</div>' +
+          '</div>' +
+          '<span class="master-chevron">' + navIconSVG('arrow') + '</span>' +
+          '</button>';
+      }
+
+      if (cd && cd.loyalty) {
+        const bal = Math.max(0, Math.round(Number(cd.loyalty.balance || 0)));
+        const rate = Number(cd.loyalty.rate_pct || 5);
+        const pct = bal > 0 ? Math.max(10, Math.min(100, Math.round((bal / 1500) * 100))) : 8;
+        html +=
+          '<button type="button" class="loyalty-strip" data-act="go-tab" data-tab="card">' +
+          '<span class="loyalty-track"><span class="loyalty-fill" style="width:' + pct + '%;"></span></span>' +
+          '<span class="loyalty-caption">' + esc(fmtRub(bal)) + ' · кэшбэк ' + esc(rate) + '%</span>' +
+          '</button>';
+      }
     }
 
     html += '<div id="club-book-wizard">';
@@ -1867,9 +1996,10 @@
         '</div>';
     } else {
       html +=
-        '<div class="section-head-row" style="margin-top:0;">' +
-        '<h2 class="section-label">Запись в три нажатия</h2>' +
-        '<span class="mono" style="font-size:11px;color:var(--ink-faint);">10:00–21:00 МСК</span>' +
+        '<div class="section-head-row" style="margin-top:8px;">' +
+        '<h2 class="section-label">Команда мастеров</h2>' +
+        '<span class="section-rule"></span>' +
+        '<span class="mono" style="font-size:10px;color:var(--ink-faint);">10:00–21:00 МСК</span>' +
         '</div>' +
         '<div class="stepper">' +
         '<button type="button" class="stepper-item ' + (b.step === 1 ? 'active' : 'done') + '" data-act="book-step" data-step="1">01 Мастер</button>' +
@@ -1892,31 +2022,55 @@
         html += '<div class="master-list">';
         for (const m of b.masters) {
           const isSel = b.selectedMaster && Number(b.selectedMaster.id) === Number(m.id);
+          const photoUrl = m.photo || MASTER_PHOTOS_BY_ID[Number(m.id)] || '';
           html +=
             '<button type="button" class="master-card ' + (isSel ? 'selected' : '') + '" data-act="pick-master" data-mid="' + esc(m.id) + '">' +
-            renderMasterAvatar(m.photo, m.initials, m.name) +
+            renderMasterAvatar(photoUrl, m.initials, m.name) +
             '<div class="master-info">' +
             '<div class="master-name">' + esc(m.name) + '</div>' +
-            '<div class="master-rank">' + esc(m.rank) + '</div>' +
+            '<div class="master-rank">' + esc(m.rank) + ' · рейтинг 5.0</div>' +
             '</div>' +
-            '<span class="master-chevron">→</span>' +
+            '<span class="master-chevron">' + navIconSVG('arrow') + '</span>' +
             '</button>';
         }
         html += '</div>';
       }
+
+      // 4 быстрые плитки MAYA (как на 3D-экране сайта)
+      html +=
+        '<div class="quick-tiles-grid">' +
+        '<button type="button" class="quick-tile" data-act="go-tab" data-tab="card">' +
+        navIconSVG('user') +
+        '<span class="quick-tile-label">Карта</span>' +
+        '</button>' +
+        '<button type="button" class="quick-tile" data-act="jump-card-section" data-target="guest-shop-section">' +
+        navIconSVG('bag') +
+        '<span class="quick-tile-label">Магазин</span>' +
+        '</button>' +
+        '<button type="button" class="quick-tile" data-act="jump-card-section" data-target="guest-wishes-section">' +
+        navIconSVG('spark') +
+        '<span class="quick-tile-label">Пожелания</span>' +
+        '</button>' +
+        '<button type="button" class="quick-tile" data-act="open-contacts">' +
+        navIconSVG('pin') +
+        '<span class="quick-tile-label">Контакты</span>' +
+        '</button>' +
+        '</div>';
     } else if (b.step === 2 && !b.rescheduleRecord) {
       const m = b.selectedMaster;
+      const mPhoto = (m && (m.photo || MASTER_PHOTOS_BY_ID[Number(m.id)])) || '';
       html +=
         '<div class="back-row">' +
-        '<button type="button" class="back-btn" data-act="book-back" data-to="1">← Назад к мастерам</button>' +
+        '<button type="button" class="back-btn" data-act="book-back" data-to="1">[ ← Мастера ]</button>' +
         '<button type="button" class="back-btn" data-act="toggle-multi">' +
-        (b.multiMode ? 'Режим: несколько услуг' : '+ Несколько услуг') +
+        (b.multiMode ? '✓ Несколько услуг' : '+ Несколько услуг') +
         '</button>' +
         '</div>' +
-        '<div class="card-subtle" style="display:flex;align-items:center;gap:10px;padding:10px 12px;">' +
-        renderMasterAvatar(m.photo, m.initials, m.name) +
-        '<div><div style="font-weight:600;">' + esc(m.name) + '</div><div class="mono" style="font-size:11px;color:var(--ink-dim);">' + esc(m.rank) + '</div></div>' +
-        '</div>';
+        '<div class="card-subtle" style="display:flex;align-items:center;gap:12px;padding:11px 14px;">' +
+        renderMasterAvatar(mPhoto, m.initials, m.name) +
+        '<div><div style="font-weight:600;">' + esc(m.name) + '</div><div style="font-size:11.5px;color:var(--ink-dim);">' + esc(m.rank) + '</div></div>' +
+        '</div>' +
+        renderServiceCategoryChips();
 
       if (b.servicesLoading) {
         html += '<div class="state-box"><p class="state-title">Загружаем услуги из YClients…</p></div>';
@@ -1930,8 +2084,13 @@
       } else if (!b.services.length) {
         html += '<div class="state-box"><p class="state-title">Услуги для онлайн-записи не найдены</p></div>';
       } else {
+        const filteredSvcs = b.services.filter((s) => matchesServiceCategory(s.title, b.serviceCategory));
+        const visibleSvcs = filteredSvcs.length ? filteredSvcs : b.services;
+        if (!filteredSvcs.length && b.serviceCategory !== 'all') {
+          html += '<div class="mono" style="font-size:11px;color:var(--ink-dim);margin-bottom:8px;">В выбранной категории нет отдельных позиций — показан весь прайс мастера:</div>';
+        }
         html += '<div class="service-list">';
-        for (const s of b.services) {
+        for (const s of visibleSvcs) {
           const isSel = b.selectedServiceIds.includes(Number(s.id));
           html +=
             '<button type="button" class="service-card ' + (isSel ? 'selected' : '') + '" data-act="pick-service" data-sid="' + esc(s.id) + '">' +
@@ -1947,9 +2106,9 @@
           const selSvcs = b.services.filter((s) => b.selectedServiceIds.includes(Number(s.id)));
           const sum = selSvcs.reduce((a, x) => a + Number(x.price_min || 0), 0);
           html +=
-            '<div style="margin-top:12px;">' +
+            '<div style="margin-top:14px;">' +
             '<button type="button" class="btn btn-accent btn-full" data-act="proceed-multi">Выбрать время · ' +
-            esc(selSvcs.length) + ' усл. · ' + esc(fmtRub(sum)) +
+            esc(selSvcs.length) + ' усл. · ' + esc(fmtRub(sum)) + ' ' + navIconSVG('arrow') +
             '</button></div>';
         }
       }
@@ -1965,11 +2124,11 @@
       html +=
         '<div class="back-row">' +
         (b.rescheduleRecord
-          ? '<button type="button" class="back-btn" data-act="cancel-reschedule">← Вернуться без переноса</button>'
-          : '<button type="button" class="back-btn" data-act="book-back" data-to="2">← Назад к услугам</button>') +
-        '<span class="mono" style="font-size:12px;color:var(--ink);">' + esc(fmtRub(sumCost)) + '</span>' +
+          ? '<button type="button" class="back-btn" data-act="cancel-reschedule">[ ← Отмена переноса ]</button>'
+          : '<button type="button" class="back-btn" data-act="book-back" data-to="2">[ ← Услуги ]</button>') +
+        '<span class="mono" style="font-size:13px;font-weight:500;color:var(--ink);">' + esc(fmtRub(sumCost)) + '</span>' +
         '</div>' +
-        '<div class="card-subtle" style="padding:10px 12px;">' +
+        '<div class="card-subtle" style="padding:11px 14px;">' +
         '<div style="font-weight:600;margin-bottom:2px;">' + esc(m ? m.name : '') + '</div>' +
         '<div style="font-size:12px;color:var(--ink-dim);">' + esc(chosenSvcs.map((s) => s.title).join(', ')) + '</div>' +
         '</div>' +
@@ -2083,15 +2242,15 @@
     const p = d.profile || {};
     const isRegular = p.status_code === 'regular';
 
-    // Фирменная светлая карта гостя (#D3D2CF)
+    // Фирменная каменная карта гостя (#D2D2D2 с сайта malesthetic.pro)
     html +=
       '<div class="club-pass">' +
       '<div class="club-pass-top">' +
       '<div class="club-pass-brand">' +
-      monogramSVG('#000000', 30) +
+      monogramSVG('#181818', 28) +
       '<div>' +
       '<div class="club-pass-brand-title">Мужская Эстетика</div>' +
-      '<div class="club-pass-brand-sub">Карта гостя · #503759</div>' +
+      '<div class="club-pass-brand-sub">Карта гостя · Ставрополь</div>' +
       '</div></div>' +
       '<span class="club-status-pill ' + (isRegular ? 'is-regular' : '') + '">' + esc(p.status_label || 'Новенький') + '</span>' +
       '</div>' +
@@ -2105,13 +2264,13 @@
       '<div>' +
       '<div class="club-pass-metric-label">Бонусный баланс</div>' +
       '<div class="club-pass-metric-val">' + esc(fmtRub((d.loyalty && d.loyalty.balance) || 0)) + '</div>' +
-      '<div class="club-pass-metric-note">Начисление ' + esc((d.loyalty && d.loyalty.rate_pct) || 5) + '% с оплаты</div>' +
+      '<div class="club-pass-metric-note">Кэшбэк ' + esc((d.loyalty && d.loyalty.rate_pct) || 5) + '% с оплаты</div>' +
       '</div>' +
       '</div>' +
       '</div>';
 
     // Ближайшие записи
-    html += '<div class="section-head-row"><h3 class="section-label">Ближайшие записи</h3></div>';
+    html += '<div class="section-head-row"><h3 class="section-label">Ближайшие записи</h3><span class="section-rule"></span></div>';
     if (!d.upcoming || !d.upcoming.length) {
       html +=
         '<div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">' +
@@ -2126,7 +2285,7 @@
 
     // Пожелания клиента (видны мастеру в досье)
     html +=
-      '<div class="section-head-row"><h3 class="section-label">Пожелания к визиту</h3><span class="mono" style="font-size:10px;color:var(--ink-faint);">Видит ваш мастер</span></div>' +
+      '<div id="guest-wishes-section" class="section-head-row"><h3 class="section-label">Пожелания к визиту</h3><span class="section-rule"></span><span class="mono" style="font-size:10px;color:var(--ink-faint);">Видит мастер</span></div>' +
       '<div class="card">' +
       '<textarea id="club-wishes-input" class="textarea" maxlength="1000" placeholder="Например: минимум разговоров, средний фейд, укладка матовой глиной…">' +
       esc(state.card.wishesDraft !== null ? state.card.wishesDraft : ((d.wishes && d.wishes.wishes) || '')) +
@@ -2141,7 +2300,7 @@
       '</div></div>';
 
     // Действующие сертификаты и абонементы гостя
-    html += '<div class="section-head-row"><h3 class="section-label">Мои сертификаты и абонементы</h3></div>';
+    html += '<div class="section-head-row"><h3 class="section-label">Мои сертификаты и абонементы</h3><span class="section-rule"></span></div>';
     if ((!d.certificates || !d.certificates.length) && (!d.subscriptions || !d.subscriptions.length)) {
       html += '<div class="card-subtle" style="color:var(--ink-dim);font-size:13px;">Активных сертификатов и абонементов пока нет.</div>';
     } else {
@@ -2177,7 +2336,7 @@
     // Витрина покупки ЮKassa (строго по каталогу салона)
     const cat = d.catalog || { certificates: [], subscriptions: [] };
     html +=
-      '<div class="section-head-row"><h3 class="section-label">Покупка онлайн · ЮKassa</h3></div>' +
+      '<div id="guest-shop-section" class="section-head-row"><h3 class="section-label">Покупка онлайн · ЮKassa</h3><span class="section-rule"></span></div>' +
       '<div class="seg-tabs">' +
       '<button type="button" class="seg-tab ' + (state.card.purchaseTab === 'cert' ? 'active' : '') + '" data-act="purchase-tab" data-ptab="cert">Сертификаты</button>' +
       '<button type="button" class="seg-tab ' + (state.card.purchaseTab === 'sub' ? 'active' : '') + '" data-act="purchase-tab" data-ptab="sub">Абонементы</button>' +
@@ -2284,12 +2443,14 @@
       (state.chat.sendError ? '<div class="banner banner-error">' + esc(state.chat.sendError) + '</div>' : '') +
       '</div>' +
       '<form id="club-chat-form" class="chat-composer">' +
-      '<textarea id="club-chat-input" class="chat-input" rows="1" maxlength="2000" placeholder="Сообщение…">' +
+      '<div class="chat-composer-pill">' +
+      '<textarea id="club-chat-input" class="chat-input" rows="1" maxlength="2000" placeholder="Сообщение администратору…">' +
       esc(state.chat.draft) +
       '</textarea>' +
       '<button type="submit" class="chat-send-btn" ' + (state.chat.sending ? 'disabled' : '') + '>' +
       (state.chat.sending ? '…' : 'Отправить') +
       '</button>' +
+      '</div>' +
       '</form>' +
       '</div>'
     );
@@ -2435,14 +2596,14 @@
     html += '</div>';
 
     html +=
-      '<div class="card ' + (d.is_payout_today ? 'card-accent-border' : '') + '">' +
-      '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">' +
+      '<div class="maya-hero-card ' + (d.is_payout_today ? 'has-accent' : '') + '">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">' +
       '<span class="eyebrow" style="margin:0;">' + esc(d.cycle_title) + '</span>' +
       '<span class="badge ' + (d.payout_confirmed ? 'badge-ok' : (d.is_payout_today ? 'badge-accent' : '')) + '">' +
       esc(d.payout_status_label) +
       '</span>' +
       '</div>' +
-      '<div class="mono" style="font-size:30px;font-weight:500;color:' + (d.is_payout_today ? 'var(--accent)' : 'var(--ink)') + ';margin-bottom:14px;">' +
+      '<div class="maya-hero-display" style="color:' + (d.is_payout_today ? 'var(--accent)' : 'var(--ink)') + ';margin-bottom:14px;">' +
       esc(fmtRub(d.salary)) +
       '</div>' +
       '<div class="data-row"><span style="color:var(--ink-dim);">Период (Чт–Ср, МСК)</span><span class="mono">' + esc(fmtDateHuman(d.start)) + ' — ' + esc(fmtDateHuman(d.end)) + '</span></div>' +
@@ -2555,19 +2716,28 @@
       '<div class="data-row"><span style="color:var(--ink-dim);">Занято / доступно минут</span><span class="mono">' + esc(util.busy_minutes || 0) + ' / ' + esc(util.available_minutes || 0) + ' мин</span></div>' +
       '</div>';
 
-    html += '<div class="section-head-row"><h3 class="section-label">Разбивка по мастерам</h3></div>';
+    html += '<div class="section-head-row"><h3 class="section-label">Разбивка по мастерам</h3><span class="section-rule"></span></div>';
+    const maxGross = Math.max(1, ...(d.masters || []).map((x) => Number(x.gross || 0)));
     for (const m of (d.masters || [])) {
       const mu = m.utilization || {};
+      const mPhoto = MASTER_PHOTOS_BY_ID[Number(m.staff_id)] || '';
+      const barPct = m.gross > 0 ? Math.max(6, Math.round((Number(m.gross) / maxGross) * 100)) : 0;
       html +=
         '<div class="card">' +
-        '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:4px;">' +
-        '<span style="font-weight:600;">' + esc(m.name) + (m.is_owner ? ' (Владелец)' : '') + '</span>' +
-        '<span class="mono" style="font-size:14px;">' + esc(fmtRub(m.gross)) + '</span>' +
-        '</div>' +
-        '<div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--ink-dim);" class="mono">' +
-        '<span>Загрузка: ' + esc(mu.utilization_label || 'Смен за период нет') + '</span>' +
-        '<span>' + esc(mu.busy_minutes || 0) + '/' + esc(mu.available_minutes || 0) + ' мин</span>' +
-        '</div>' +
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">' +
+        '<div style="display:flex;align-items:center;gap:10px;min-width:0;">' +
+        (mPhoto
+          ? '<img src="' + esc(mPhoto) + '" alt="" loading="lazy" style="width:36px;height:36px;border-radius:50%;object-fit:cover;border:1px solid var(--line-strong);flex-shrink:0;" onerror="this.style.display=\'none\';">'
+          : '') +
+        '<div style="min-width:0;">' +
+        '<div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(m.name) + (m.is_owner ? ' · Владелец' : '') + '</div>' +
+        '<div class="mono" style="font-size:11px;color:var(--ink-dim);">Загрузка: ' + esc(mu.utilization_label || 'Смен за период нет') + '</div>' +
+        '</div></div>' +
+        '<div style="text-align:right;flex-shrink:0;">' +
+        '<div class="mono" style="font-size:14px;font-weight:500;">' + esc(fmtRub(m.gross)) + '</div>' +
+        '<div class="mono" style="font-size:10px;color:var(--ink-faint);">' + esc(mu.busy_minutes || 0) + '/' + esc(mu.available_minutes || 0) + ' мин</div>' +
+        '</div></div>' +
+        '<div class="metric-bar-track"><div class="metric-bar-fill ' + (m.is_owner ? 'accent' : '') + '" style="width:' + barPct + '%;"></div></div>' +
         '</div>';
     }
 
@@ -2780,8 +2950,9 @@
       return (
         '<div class="modal-backdrop" data-act="close-dossier-bg">' +
         '<div class="modal-sheet">' +
+        '<div class="sheet-handle"></div>' +
         '<div style="display:flex;justify-content:flex-end;margin-bottom:8px;">' +
-        '<button type="button" class="back-btn" data-act="close-dossier">Закрыть ✕</button>' +
+        '<button type="button" class="back-btn" data-act="close-dossier">[ Закрыть ✕ ]</button>' +
         '</div>' +
         inner +
         '</div></div>'
@@ -2802,6 +2973,7 @@
       return (
         '<div class="modal-backdrop" data-act="close-shift-bg">' +
         '<div class="modal-sheet">' +
+        '<div class="sheet-handle"></div>' +
         '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">' +
         '<div><div class="eyebrow">Изменение смены</div><div style="font-weight:600;font-size:16px;">' + esc(ed.master_name) + ' · ' + esc(fmtDateHuman(ed.date)) + '</div></div>' +
         '<button type="button" class="back-btn" data-act="close-shift">✕</button>' +
@@ -2841,11 +3013,47 @@
 
     if (!state.modal) return '';
 
+    if (state.modal.type === 'contacts') {
+      return (
+        '<div class="modal-backdrop" data-act="close-modal-bg">' +
+        '<div class="modal-sheet">' +
+        '<div class="sheet-handle"></div>' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">' +
+        '<div><p class="eyebrow" style="margin:0 0 2px;">Мужская Эстетика</p><h3 class="section-title" style="margin:0;font-size:18px;">Контакты салона</h3></div>' +
+        '<button type="button" class="back-btn" data-act="close-modal">✕</button>' +
+        '</div>' +
+        '<a class="contact-row" href="tel:+79624476747">' +
+        '<span class="contact-icon-circle">' + navIconSVG('phone') + '</span>' +
+        '<div style="flex:1;min-width:0;"><div style="font-weight:500;">+7 962 447-67-47</div><div style="font-size:11.5px;color:var(--ink-dim);">Ежедневно 10:00–21:00</div></div>' +
+        '<span class="master-chevron">' + navIconSVG('arrow') + '</span>' +
+        '</a>' +
+        '<a class="contact-row" href="https://yandex.com/maps/org/cuts_shaves/20695024342/" target="_blank" rel="noopener">' +
+        '<span class="contact-icon-circle">' + navIconSVG('pin') + '</span>' +
+        '<div style="flex:1;min-width:0;"><div style="font-weight:500;">Ставрополь, ул. Лермонтова, 343</div><div style="font-size:11.5px;color:var(--ink-dim);">Открыть на Яндекс Картах</div></div>' +
+        '<span class="master-chevron">' + navIconSVG('arrow') + '</span>' +
+        '</a>' +
+        '<a class="contact-row" href="https://malesthetic.pro/" target="_blank" rel="noopener">' +
+        '<span class="contact-icon-circle">' + navIconSVG('globe') + '</span>' +
+        '<div style="flex:1;min-width:0;"><div style="font-weight:500;">malesthetic.pro</div><div style="font-size:11.5px;color:var(--ink-dim);">Официальный сайт салона</div></div>' +
+        '<span class="master-chevron">' + navIconSVG('arrow') + '</span>' +
+        '</a>' +
+        (state.me && state.me.role === 'guest'
+          ? '<button type="button" class="contact-row" data-act="contacts-open-chat">' +
+            '<span class="contact-icon-circle">' + navIconSVG('chat') + '</span>' +
+            '<div style="flex:1;min-width:0;"><div style="font-weight:500;">Написать администратору</div><div style="font-size:11.5px;color:var(--ink-dim);">Личный чат в приложении</div></div>' +
+            '<span class="master-chevron">' + navIconSVG('arrow') + '</span>' +
+            '</button>'
+          : '') +
+        '</div></div>'
+      );
+    }
+
     if (state.modal.type === 'cancel_visit') {
       const v = state.modal.data.visit;
       return (
         '<div class="modal-backdrop" data-act="close-modal-bg">' +
         '<div class="modal-sheet">' +
+        '<div class="sheet-handle"></div>' +
         '<p class="eyebrow">Подтверждение отмены</p>' +
         '<h3 class="section-title" style="margin-bottom:10px;">Отменить запись?</h3>' +
         '<div class="card-subtle">' +
@@ -2863,20 +3071,42 @@
     }
 
     if (state.modal.type === 'logout') {
+      const me = state.me || {};
       return (
         '<div class="modal-backdrop" data-act="close-modal-bg">' +
         '<div class="modal-sheet">' +
-        '<p class="eyebrow">Выход из аккаунта</p>' +
-        '<h3 class="section-title" style="margin-bottom:8px;">Завершить сессию?</h3>' +
-        '<p class="state-desc" style="text-align:left;">Сессия на этом устройстве будет закрыта, а push-уведомления отвязаны от вашего профиля.</p>' +
-        '<div style="display:flex;gap:8px;margin-top:12px;">' +
-        '<button type="button" class="btn btn-surface" style="flex:1;" data-act="close-modal">Отмена</button>' +
+        '<div class="sheet-handle"></div>' +
+        '<p class="eyebrow">Профиль · ' + esc(ROLE_TITLES[me.role] || 'Аккаунт') + '</p>' +
+        '<h3 class="section-title" style="margin-bottom:6px;">' + esc(me.display_name || 'Мужская Эстетика') + '</h3>' +
+        (me.phone_masked ? '<div class="mono" style="font-size:12px;color:var(--ink-dim);margin-bottom:12px;">' + esc(me.phone_masked) + '</div>' : '') +
+        '<p class="state-desc" style="text-align:left;margin-bottom:16px;">При выходе сессия на этом устройстве будет закрыта, а push-уведомления отвязаны от вашего профиля.</p>' +
+        '<div style="display:flex;gap:8px;">' +
+        '<button type="button" class="btn btn-surface" style="flex:1;" data-act="close-modal">Закрыть</button>' +
         '<button type="button" class="btn btn-danger" style="flex:1;" data-act="confirm-logout">Выйти</button>' +
         '</div></div></div>'
       );
     }
 
     return '';
+  }
+
+  function renderUserTopbarAvatar(me) {
+    const sid = Number(me && me.staff_id);
+    const photo = sid && MASTER_PHOTOS_BY_ID[sid] ? MASTER_PHOTOS_BY_ID[sid] : '';
+    const initial = String((me && me.display_name) || 'М').trim().charAt(0).toUpperCase() || 'М';
+    if (photo) {
+      return (
+        '<button type="button" class="user-avatar-btn" data-act="ask-logout" title="Профиль и выход" aria-label="Профиль и выход">' +
+        '<img src="' + esc(photo) + '" alt="' + esc(me.display_name || '') + '" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'inline\';">' +
+        '<span style="display:none;">' + esc(initial) + '</span>' +
+        '</button>'
+      );
+    }
+    return (
+      '<button type="button" class="user-avatar-btn" data-act="ask-logout" title="Профиль и выход" aria-label="Профиль и выход">' +
+      esc(initial) +
+      '</button>'
+    );
   }
 
   function renderAuthedApp() {
@@ -2901,7 +3131,9 @@
       else mainInner = renderOwnerShiftsTab();
     }
 
-    let navHTML = '<nav class="bottom-nav" style="--nav-cols:' + tabs.length + ';" aria-label="Основная навигация">';
+    let navHTML =
+      '<div class="bottom-dock-wrap">' +
+      '<nav class="bottom-nav" style="--nav-cols:' + tabs.length + ';" aria-label="Основная навигация">';
     for (const t of tabs) {
       const act = t.id === state.activeTab ? 'active' : '';
       navHTML +=
@@ -2910,7 +3142,12 @@
         '<span class="nav-tab-label">' + esc(t.label) + '</span>' +
         '</button>';
     }
-    navHTML += '</nav>';
+    navHTML += '</nav></div>';
+
+    const topSubtitle =
+      role === 'guest'
+        ? ('Ставрополь · ' + (me.display_name || 'Гость'))
+        : (me.display_name || 'Личный кабинет');
 
     return (
       '<div class="app-shell ' + (state.keyboardOpen ? 'kbd-open' : '') + '">' +
@@ -2919,11 +3156,11 @@
       monogramSVG('#F4F0EB', 28) +
       '<div class="brand-titles">' +
       '<div class="brand-name">Мужская Эстетика</div>' +
-      '<div class="brand-sub">' + esc(me.display_name || 'Личный кабинет') + '</div>' +
+      '<div class="brand-sub">' + esc(topSubtitle) + '</div>' +
       '</div></div>' +
       '<div class="topbar-right">' +
       '<span class="role-chip">' + esc(ROLE_TITLES[role] || 'Гость') + '</span>' +
-      '<button type="button" class="icon-btn-ghost" data-act="ask-logout">Выйти</button>' +
+      renderUserTopbarAvatar(me) +
       '</div>' +
       '</header>' +
       (isChat ? mainInner : '<main class="screen-scroll">' + mainInner + '</main>') +
@@ -2934,6 +3171,13 @@
   }
 
   function render() {
+    window.__clubBusy = Boolean(
+      state.booking.submitting ||
+      state.card.purchaseBusy ||
+      state.chat.sending ||
+      state.dossier.noteSaving ||
+      (state.ownerShifts.editor && state.ownerShifts.editor.busy)
+    );
     const root = document.getElementById('app');
     if (!root) return;
 
@@ -3021,6 +3265,29 @@
       render();
     } else if (act === 'go-tab') {
       switchTab(btn.getAttribute('data-tab'));
+    } else if (act === 'open-contacts') {
+      state.modal = { type: 'contacts', data: {} };
+      render();
+    } else if (act === 'contacts-open-chat') {
+      state.modal = null;
+      switchTab('chat');
+    } else if (act === 'jump-card-section') {
+      const targetId = btn.getAttribute('data-target') || '';
+      switchTab('card');
+      if (targetId) {
+        setTimeout(() => {
+          const el = document.getElementById(targetId);
+          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 120);
+      }
+    } else if (act === 'filter-svc-cat') {
+      const catKey = btn.getAttribute('data-cat') || 'all';
+      state.booking.serviceCategory = catKey;
+      render();
+      if (state.booking.step === 1 && catKey !== 'all') {
+        const el = document.getElementById('club-book-wizard');
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
     } else if (act === 'focus-book') {
       e.preventDefault();
       const el = document.getElementById('club-book-wizard');

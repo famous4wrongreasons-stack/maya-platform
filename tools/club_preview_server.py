@@ -987,8 +987,6 @@ def main():
                 return
             elif parsed.path in ("/app", "/app/", "/club", "/club/"):
                 file_path = CLUB_DIR / "index.html"
-            elif parsed.path == "/app/fonts.css":
-                file_path = SITE_DIR / "fonts.css"
             else:
                 file_path = (SITE_DIR / rel).resolve()
 
@@ -1020,6 +1018,17 @@ def main():
                 headers["Service-Worker-Allowed"] = "/app/"
 
             self._send(200, headers, file_path.read_bytes())
+
+        def do_HEAD(self):
+            self._send(
+                200,
+                {
+                    "Content-Type": "text/html; charset=utf-8",
+                    "Cache-Control": "no-store",
+                    "ETag": '"preview-v4"',
+                },
+                b"",
+            )
 
     server = ThreadingHTTPServer((host, port), PreviewHandler)
     print(f"Club Preview Server listening on http://{host}:{port}/preview/", flush=True)

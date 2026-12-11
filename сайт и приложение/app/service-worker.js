@@ -7,14 +7,15 @@
  * 3. Web Push открывает актуальное расписание мастера в /app/?tab=schedule.
  */
 
-const SHELL_CACHE = 'me-app-shell-v3';
+const SHELL_CACHE = 'me-app-shell-v4';
 const SHELL_ASSETS = [
   '/app/',
   '/app/index.html',
   '/app/manifest.json',
-  '/app/app.css?v=3',
-  '/app/qrcode.js?v=3',
-  '/app/app.js?v=3',
+  '/app/fonts.css?v=4',
+  '/app/app.css?v=4',
+  '/app/qrcode.js?v=4',
+  '/app/app.js?v=4',
   '/app/icons/icon-192.png',
   '/app/icons/icon-512.png',
   '/app/icons/apple-touch-icon.png',
@@ -48,7 +49,7 @@ function isStaticShellAsset(url) {
   const p = url.pathname;
   if (p === '/app/' || p === '/app/index.html') return true;
   if (p === '/fonts.css' || p === '/app/fonts.css' || p.startsWith('/fonts/') || p.startsWith('/app/fonts/')) return true;
-  if (p.startsWith('/app/') && /\.(css|js|json|png|svg|ico|woff2)$/i.test(p)) {
+  if (p.startsWith('/app/') && /\.(css|js|json|png|jpg|webp|svg|ico|woff2)$/i.test(p)) {
     return !p.endsWith('service-worker.js');
   }
   return false;
@@ -110,7 +111,7 @@ self.addEventListener('fetch', (event) => {
         caches.match(req).then((hit) => {
           if (hit) return hit;
           if (req.mode === 'navigate') {
-            return caches.match('/club/index.html') || caches.match('/club/');
+            return caches.match('/app/index.html') || caches.match('/app/');
           }
           return Response.error();
         })

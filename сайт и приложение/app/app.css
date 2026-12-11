@@ -1,37 +1,50 @@
-/* app.css — Закрытое мобильное PWA «Мужская Эстетика» (/app/)
- * Палитра и типографика зафиксированы по фирменному стилю malesthetic.pro:
- * - Холст: #000000
- * - Основной текст и контуры: #F4F0EB
- * - Тонкие линии: rgba(244, 240, 235, 0.12)
- * - Рабочий графит: #242424
- * - Фирменная карта гостя: #D3D2CF
- * - Точечный лимонный акцент: #E6FC48
- * - Шрифты: Montserrat + IBM Plex Mono (tabular-nums)
+/* app.css — Мобильное PWA «Мужская Эстетика» (/app/)
+ *
+ * Визуальная система: композиция и элементы MAYA (3D-экран на сайте + AuroraShell/AuroraTab из app.html),
+ * перенесённые строго на шрифты, палитру и фактуры сайта malesthetic.pro:
+ * - Тёмный холст сайта: #07070A / #0E0E10 с мягким рефракционным светом и микрозерном PaperGrain
+ * - Архитектурный графит сайта: #1F1F1F / #242424 + матовое жидкое стекло MAYA
+ * - Основной текст: #F4F0EB и вторичный камень #D6D6D6
+ * - Каменная бумага сайта для карты постоянного гостя: #D2D2D2 с графитовым текстом #242424
+ * - Фирменный электрический лайм сайта: #DFFF00 (hover #E4FE52, текст #161616) — точечно на главном CTA и выплатах
+ * - Шрифты: самохостируемые Montserrat (200–600) + IBM Plex Mono (400–600, tabular-nums)
  */
 
 :root {
-  --bg: #000000;
-  --bg-elev: #111111;
-  --surface: #242424;
-  --surface-hover: #2d2d2d;
+  --bg: #07070A;
+  --bg-deep: #0E0E11;
+  --bg-elev: rgba(31, 31, 34, 0.72);
+  --surface: rgba(36, 36, 39, 0.68);
+  --surface-solid: #1F1F1F;
+  --surface-graphite: #242424;
+  --surface-hover: rgba(48, 48, 52, 0.84);
+  --glass-dock: rgba(20, 20, 23, 0.78);
   --ink: #F4F0EB;
-  --ink-dim: rgba(244, 240, 235, 0.64);
-  --ink-faint: rgba(244, 240, 235, 0.40);
+  --ink-stone: #D6D6D6;
+  --ink-dim: rgba(244, 240, 235, 0.60);
+  --ink-faint: rgba(244, 240, 235, 0.36);
   --line: rgba(244, 240, 235, 0.12);
-  --line-strong: rgba(244, 240, 235, 0.28);
-  --club-card: #D3D2CF;
-  --club-card-ink: #000000;
-  --accent: #E6FC48;
-  --accent-ink: #000000;
-  --danger: #E26D64;
-  --danger-bg: rgba(226, 109, 100, 0.14);
-  --ok: #8BE28B;
+  --line-strong: rgba(244, 240, 235, 0.24);
+  --glass-shine: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  --club-card: #D2D2D2;
+  --club-card-deep: #C6C5C1;
+  --club-card-ink: #242424;
+  --accent: #DFFF00;
+  --accent-hover: #E4FE52;
+  --accent-ink: #161616;
+  --danger: #E66F66;
+  --danger-bg: rgba(230, 111, 102, 0.13);
+  --ok: #9BE67E;
   --font-sans: 'Montserrat', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --ease-maya: cubic-bezier(0.32, 0.72, 0, 1);
   --club-vvh: 100dvh;
   --club-vvt: 0px;
-  --nav-h: 62px;
-  --pad-x: clamp(14px, 4.2vw, 20px);
+  --pad-x: clamp(15px, 4.4vw, 20px);
+  --r-hero: 24px;
+  --r-card: 20px;
+  --r-tile: 16px;
+  --r-pill: 999px;
 }
 
 *,
@@ -48,6 +61,7 @@ html {
   height: 100%;
   height: -webkit-fill-available;
   background: var(--bg);
+  color-scheme: dark;
   -webkit-text-size-adjust: 100%;
 }
 
@@ -86,7 +100,7 @@ button {
 }
 
 button:disabled {
-  opacity: 0.46;
+  opacity: 0.44;
   cursor: not-allowed;
 }
 
@@ -100,7 +114,7 @@ a {
   font-variant-numeric: tabular-nums;
 }
 
-/* ─── Оболочка мобильного приложения ─────────────────────────────────────── */
+/* ─── Полноэкранная оболочка с атмосферной подложкой MAYA × malesthetic.pro ─ */
 
 #app {
   position: fixed;
@@ -128,8 +142,25 @@ a {
   height: 100%;
   display: flex;
   flex-direction: column;
-  background: var(--bg);
+  background:
+    radial-gradient(95% 55% at 15% -8%, rgba(214, 214, 214, 0.085), transparent 62%),
+    radial-gradient(80% 50% at 92% 18%, rgba(223, 255, 0, 0.042), transparent 64%),
+    radial-gradient(90% 55% at 50% 108%, rgba(210, 210, 210, 0.055), transparent 64%),
+    linear-gradient(180deg, #0B0B0E 0%, #07070A 100%);
   overflow: hidden;
+  isolation: isolate;
+}
+
+/* Тонкое бумажное микрозерно MAYA (PaperGrain) для объёма стеклянных карточек */
+.app-shell::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0.045;
+  mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
 }
 
 @media (min-width: 640px) {
@@ -140,9 +171,11 @@ a {
   }
 }
 
-/* ─── Верхняя шапка ──────────────────────────────────────────────────────── */
+/* ─── Верхняя шапка в стиле 3D-экрана MAYA ───────────────────────────────── */
 
 .topbar {
+  position: relative;
+  z-index: 20;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -151,17 +184,17 @@ a {
   padding:
     calc(env(safe-area-inset-top, 0px) + 12px)
     max(var(--pad-x), env(safe-area-inset-right, 0px))
-    12px
+    10px
     max(var(--pad-x), env(safe-area-inset-left, 0px));
-  background: rgba(0, 0, 0, 0.94);
-  border-bottom: 1px solid var(--line);
-  z-index: 20;
+  background: linear-gradient(180deg, rgba(7, 7, 10, 0.92) 60%, rgba(7, 7, 10, 0.55) 100%);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
 }
 
 .brand-lockup {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
   min-width: 0;
 }
 
@@ -179,37 +212,20 @@ a {
 .brand-name {
   font-size: 11px;
   font-weight: 500;
-  letter-spacing: 0.16em;
+  letter-spacing: 0.18em;
   text-transform: uppercase;
+  color: var(--ink);
+  line-height: 1.2;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-@media (max-width: 395px) {
-  .topbar {
-    padding-left: 12px;
-    padding-right: 12px;
-    gap: 8px;
-  }
-  .brand-lockup {
-    gap: 8px;
-  }
-  .brand-name {
-    font-size: 10.5px;
-    letter-spacing: 0.1em;
-  }
-  .role-chip {
-    padding: 3px 6px;
-    letter-spacing: 0.05em;
-  }
-}
-
 .brand-sub {
-  font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
+  font-weight: 400;
   color: var(--ink-dim);
-  letter-spacing: 0.04em;
+  margin-top: 2px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -224,53 +240,94 @@ a {
 
 .role-chip {
   font-family: var(--font-mono);
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  padding: 4px 8px;
-  border: 1px solid var(--line-strong);
-  color: var(--ink-dim);
-  background: var(--bg-elev);
-}
-
-.icon-btn-ghost {
-  font-size: 11px;
+  font-size: 9.5px;
   font-weight: 500;
-  letter-spacing: 0.06em;
-  padding: 6px 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  padding: 5px 10px;
+  border-radius: var(--r-pill);
   border: 1px solid var(--line);
-  background: var(--surface);
   color: var(--ink-dim);
-  transition: border-color 0.16s ease, color 0.16s ease;
+  background: rgba(36, 36, 39, 0.55);
 }
 
-.icon-btn-ghost:hover,
-.icon-btn-ghost:focus-visible {
-  border-color: var(--line-strong);
+.user-avatar-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-graphite);
   color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: var(--glass-shine);
+  transition: transform 0.16s ease, border-color 0.16s ease;
 }
 
-/* ─── Скролл-контейнер и вкладки ─────────────────────────────────────────── */
+.user-avatar-btn:active {
+  transform: scale(0.94);
+}
+
+.user-avatar-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+@media (max-width: 380px) {
+  .topbar {
+    padding-left: 13px;
+    padding-right: 13px;
+    gap: 7px;
+  }
+  .brand-lockup {
+    gap: 8px;
+  }
+  .brand-name {
+    font-size: 10.5px;
+    letter-spacing: 0.12em;
+  }
+  .role-chip {
+    padding: 4px 8px;
+    font-size: 9px;
+  }
+}
+
+/* ─── Основной скролл-контейнер и окно чата ──────────────────────────────── */
 
 .screen-scroll {
+  position: relative;
+  z-index: 1;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   padding:
-    16px
+    8px
     max(var(--pad-x), env(safe-area-inset-right, 0px))
-    24px
+    18px
     max(var(--pad-x), env(safe-area-inset-left, 0px));
+}
+
+.screen-scroll::-webkit-scrollbar {
+  display: none;
 }
 
 .screen-scroll.no-nav {
   padding-bottom: calc(max(24px, env(safe-area-inset-bottom, 0px) + 16px));
 }
 
-/* Чат использует собственный фиксированный флекс-контейнер для видимости над клавиатурой */
 .chat-viewport {
+  position: relative;
+  z-index: 1;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -282,9 +339,10 @@ a {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   padding:
-    14px
+    12px
     max(var(--pad-x), env(safe-area-inset-right, 0px))
     12px
     max(var(--pad-x), env(safe-area-inset-left, 0px));
@@ -299,55 +357,74 @@ a {
   align-items: flex-end;
   gap: 8px;
   padding:
-    10px
-    max(12px, env(safe-area-inset-right, 0px))
-    10px
-    max(12px, env(safe-area-inset-left, 0px));
-  background: var(--bg);
-  border-top: 1px solid var(--line);
+    8px
+    max(var(--pad-x), env(safe-area-inset-right, 0px))
+    8px
+    max(var(--pad-x), env(safe-area-inset-left, 0px));
+  background: transparent;
 }
 
-.app-shell.kbd-open .bottom-nav {
+.app-shell.kbd-open .bottom-dock-wrap {
   display: none;
 }
 
 .app-shell.kbd-open .chat-composer {
   padding-bottom: 10px;
+  background: rgba(11, 11, 14, 0.96);
+  border-top: 1px solid var(--line);
 }
 
-/* ─── Нижняя навигация с подписями (нативный flex-футер для всех высот экрана) ── */
+/* ─── Парящий нижний стеклянный док-пилюля MAYA (AuroraTab) ──────────────── */
 
-.bottom-nav {
+.bottom-dock-wrap {
   position: relative;
+  z-index: 25;
   flex-shrink: 0;
   width: 100%;
   padding:
-    6px
-    max(8px, env(safe-area-inset-right, 0px))
-    calc(max(8px, env(safe-area-inset-bottom, 0px) + 4px))
-    max(8px, env(safe-area-inset-left, 0px));
-  background: rgba(14, 14, 14, 0.98);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border-top: 1px solid var(--line);
+    4px
+    max(14px, env(safe-area-inset-right, 0px))
+    calc(max(10px, env(safe-area-inset-bottom, 0px) + 4px))
+    max(14px, env(safe-area-inset-left, 0px));
+  background: linear-gradient(to top, rgba(7, 7, 10, 0.96) 58%, rgba(7, 7, 10, 0));
+}
+
+.bottom-nav {
+  width: 100%;
+  padding: 5px;
+  border-radius: 24px;
+  background: var(--glass-dock);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid rgba(244, 240, 235, 0.15);
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.09);
   display: grid;
   grid-template-columns: repeat(var(--nav-cols, 3), minmax(0, 1fr));
   gap: 4px;
-  z-index: 25;
 }
 
 .nav-tab {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  padding: 6px 2px;
-  border-radius: 10px;
-  color: var(--ink-dim);
-  transition: color 0.16s ease, background 0.16s ease;
-  min-height: 50px;
+  gap: 3px;
+  padding: 7px 3px;
+  min-height: 46px;
   min-width: 0;
+  border-radius: 19px;
+  color: var(--ink-dim);
+  transition:
+    color 0.22s var(--ease-maya),
+    background 0.24s var(--ease-maya),
+    transform 0.16s ease;
+}
+
+.nav-tab:active {
+  transform: scale(0.95);
 }
 
 .nav-tab svg {
@@ -356,16 +433,17 @@ a {
   flex-shrink: 0;
   stroke: currentColor;
   fill: none;
-  stroke-width: 1.7;
+  stroke-width: 1.55;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
 .nav-tab-label {
-  font-size: clamp(10px, 2.55vw, 11.5px);
-  font-weight: 500;
-  letter-spacing: 0.01em;
-  line-height: 1.15;
+  font-size: clamp(8px, 2.25vw, 9.5px);
+  font-weight: 600;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+  line-height: 1.1;
   white-space: nowrap;
   max-width: 100%;
   overflow: hidden;
@@ -373,108 +451,285 @@ a {
 }
 
 .nav-tab.active {
-  color: var(--ink);
-  background: var(--surface);
-  position: relative;
+  background: var(--ink);
+  color: #0B0B0D;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
 }
 
-.nav-tab.active::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 28%;
-  right: 28%;
-  height: 2px;
-  background: var(--accent);
-}
-
-/* ─── Типографика и секции ───────────────────────────────────────────────── */
+/* ─── Типографика и заголовки секций MAYA × malesthetic.pro ──────────────── */
 
 .eyebrow {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: 0.18em;
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.26em;
   text-transform: uppercase;
   color: var(--ink-dim);
   margin: 0 0 6px;
 }
 
 .section-title {
-  font-size: 19px;
-  font-weight: 300;
-  letter-spacing: 0.04em;
+  font-size: 22px;
+  font-weight: 200;
+  letter-spacing: 0.03em;
   text-transform: uppercase;
-  margin: 0 0 12px;
+  margin: 0 0 10px;
+  line-height: 1.2;
   text-wrap: balance;
 }
 
 .section-head-row {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin: 20px 0 10px;
+  margin: 20px 2px 11px;
 }
 
 .section-head-row:first-child {
-  margin-top: 0;
+  margin-top: 4px;
 }
 
 .section-label {
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.16em;
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.26em;
   text-transform: uppercase;
   color: var(--ink-dim);
   margin: 0;
 }
 
-/* ─── Кнопки ─────────────────────────────────────────────────────────────── */
+.section-rule {
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+
+/* ─── Hero-карточка «Ближайшее окно» и элементы 3D-экрана MAYA ───────────── */
+
+.maya-hero-card {
+  position: relative;
+  border-radius: var(--r-hero);
+  padding: 22px 20px 20px;
+  margin-bottom: 16px;
+  background:
+    radial-gradient(120% 95% at 0% 0%, rgba(255, 255, 255, 0.065), transparent 56%),
+    linear-gradient(165deg, rgba(42, 42, 45, 0.82) 0%, rgba(25, 25, 28, 0.90) 100%);
+  border: 1px solid rgba(244, 240, 235, 0.15);
+  box-shadow:
+    0 16px 38px rgba(0, 0, 0, 0.42),
+    var(--glass-shine);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  overflow: hidden;
+}
+
+.maya-hero-card.has-accent {
+  border-color: rgba(223, 255, 0, 0.30);
+}
+
+.maya-hero-display {
+  font-size: clamp(25px, 6.8vw, 31px);
+  font-weight: 200;
+  letter-spacing: -0.01em;
+  line-height: 1.12;
+  color: var(--ink);
+  margin: 8px 0 6px;
+}
+
+.maya-hero-sub {
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--ink-dim);
+  margin: 0;
+  line-height: 1.45;
+}
+
+/* Пилюли категорий услуг («Стрижка / Борода / Уход / Камуфляж» со скрина 3D) */
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.chip-row.scroll-x {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  scrollbar-width: none;
+}
+
+.chip-row.scroll-x::-webkit-scrollbar {
+  display: none;
+}
+
+.maya-chip {
+  flex-shrink: 0;
+  padding: 9px 15px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line);
+  background: rgba(36, 36, 39, 0.48);
+  color: var(--ink-dim);
+  font-size: 12px;
+  font-weight: 400;
+  letter-spacing: 0.01em;
+  transition: border-color 0.16s ease, color 0.16s ease, background 0.16s ease;
+}
+
+.maya-chip.active,
+.maya-chip:hover {
+  border-color: var(--line-strong);
+  background: rgba(244, 240, 235, 0.10);
+  color: var(--ink);
+}
+
+/* Тонкая полоса лояльности («БАЛЛЫ · КЭШБЭК 5%» со скрина 3D) */
+.loyalty-strip {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 14px 0 16px;
+  padding: 4px 2px;
+  text-align: left;
+}
+
+.loyalty-track {
+  flex: 1;
+  height: 5px;
+  border-radius: var(--r-pill);
+  background: rgba(244, 240, 235, 0.12);
+  overflow: hidden;
+}
+
+.loyalty-fill {
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+}
+
+.loyalty-caption {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--ink-dim);
+  white-space: nowrap;
+}
+
+/* 4 быстрые плитки со скрина 3D («Моя карта / Сертификаты / Пожелания / Контакты») */
+.quick-tiles-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.quick-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 13px 4px;
+  border-radius: var(--r-tile);
+  background: rgba(36, 36, 39, 0.54);
+  border: 1px solid var(--line);
+  box-shadow: var(--glass-shine);
+  text-align: center;
+  transition: transform 0.14s ease, border-color 0.16s ease, background 0.16s ease;
+}
+
+.quick-tile:active {
+  transform: scale(0.96);
+}
+
+.quick-tile:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-hover);
+}
+
+.quick-tile svg {
+  width: 19px;
+  height: 19px;
+  stroke: var(--ink-stone);
+  fill: none;
+  stroke-width: 1.45;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.quick-tile-label {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--ink);
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ─── Кнопки-пилюли MAYA CPill × malesthetic.pro ─────────────────────────── */
 
 .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  min-height: 46px;
-  padding: 11px 18px;
-  font-size: 12px;
+  gap: 9px;
+  min-height: 48px;
+  padding: 12px 20px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.16em;
   text-transform: uppercase;
   border: 1px solid transparent;
-  transition: transform 0.12s ease, opacity 0.16s ease, border-color 0.16s ease, background 0.16s ease;
+  transition:
+    transform 0.14s ease,
+    opacity 0.16s ease,
+    border-color 0.16s ease,
+    background 0.16s ease,
+    color 0.16s ease;
   text-align: center;
 }
 
 .btn:active:not(:disabled) {
-  transform: scale(0.985);
+  transform: scale(0.982);
 }
 
 .btn-full {
   width: 100%;
 }
 
+/* Главный CTA сайта: фирменный лайм #DFFF00 с тёмным графитовым текстом #161616 */
 .btn-accent {
   background: var(--accent);
   color: var(--accent-ink);
   border-color: var(--accent);
+  box-shadow: 0 10px 26px rgba(223, 255, 0, 0.16);
+}
+
+.btn-accent:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
 .btn-primary {
   background: var(--ink);
-  color: var(--bg);
+  color: #0B0B0D;
   border-color: var(--ink);
 }
 
 .btn-surface {
-  background: var(--surface);
+  background: rgba(42, 42, 46, 0.85);
   color: var(--ink);
   border-color: var(--line-strong);
+  box-shadow: var(--glass-shine);
 }
 
 .btn-outline {
-  background: transparent;
+  background: rgba(244, 240, 235, 0.04);
   color: var(--ink);
   border-color: var(--line-strong);
 }
@@ -482,45 +737,72 @@ a {
 .btn-danger {
   background: var(--danger-bg);
   color: var(--danger);
-  border-color: rgba(226, 109, 100, 0.42);
+  border-color: rgba(230, 111, 102, 0.38);
 }
 
 .btn-sm {
   min-height: 36px;
-  padding: 7px 12px;
-  font-size: 11px;
-  letter-spacing: 0.08em;
+  padding: 7px 14px;
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-/* ─── Карточки и поверхности ─────────────────────────────────────────────── */
+/* ─── Карточки жидкого стекла MAYA (Glass / ATile) ───────────────────────── */
 
 .card {
   background: var(--surface);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
   border: 1px solid var(--line);
-  padding: 14px;
+  border-radius: var(--r-card);
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.30),
+    var(--glass-shine);
+  padding: 16px;
   margin-bottom: 12px;
 }
 
 .card-subtle {
   background: var(--bg-elev);
   border: 1px solid var(--line);
-  padding: 14px;
+  border-radius: 18px;
+  padding: 14px 15px;
   margin-bottom: 12px;
 }
 
 .card-accent-border {
-  border-color: rgba(230, 252, 72, 0.45);
+  border-color: rgba(223, 255, 0, 0.34);
 }
 
-/* Фирменная светлая карта гостя (#D3D2CF) */
+/* Фирменная каменная карта постоянного гостя (#D2D2D2 с сайта malesthetic.pro) */
 .club-pass {
   position: relative;
-  background: var(--club-card);
+  background: linear-gradient(155deg, #DAD9D5 0%, var(--club-card) 58%, var(--club-card-deep) 100%);
   color: var(--club-card-ink);
-  padding: 18px;
-  margin-bottom: 16px;
-  border: 1px solid rgba(244, 240, 235, 0.25);
+  padding: 20px;
+  margin-bottom: 18px;
+  border-radius: var(--r-hero);
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  box-shadow:
+    0 18px 40px rgba(0, 0, 0, 0.48),
+    inset 0 1px 0 rgba(255, 255, 255, 0.72);
   overflow: hidden;
+}
+
+.club-pass::after {
+  content: 'M';
+  position: absolute;
+  right: -18px;
+  bottom: -44px;
+  font-family: var(--font-sans);
+  font-weight: 100;
+  font-size: 180px;
+  line-height: 1;
+  color: rgba(36, 36, 36, 0.055);
+  pointer-events: none;
+  user-select: none;
 }
 
 .club-pass-top {
@@ -528,7 +810,7 @@ a {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 20px;
+  margin-bottom: 18px;
 }
 
 .club-pass-brand {
@@ -538,34 +820,46 @@ a {
 }
 
 .club-pass-brand svg {
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
 }
 
 .club-pass-brand-title {
   font-size: 10px;
   font-weight: 600;
-  letter-spacing: 0.22em;
+  letter-spacing: 0.2em;
   text-transform: uppercase;
-  color: #000000;
+  color: #181818;
 }
 
 .club-pass-brand-sub {
   font-family: var(--font-mono);
   font-size: 10px;
-  color: rgba(0, 0, 0, 0.62);
+  color: rgba(36, 36, 36, 0.64);
 }
 
 .club-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 500;
-  letter-spacing: 0.08em;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
-  padding: 5px 10px;
-  background: #000000;
+  padding: 6px 12px;
+  border-radius: var(--r-pill);
+  background: #1A1A1A;
   color: var(--ink);
   white-space: nowrap;
+}
+
+.club-status-pill.is-regular::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
 }
 
 .club-status-pill.is-regular {
@@ -573,44 +867,49 @@ a {
 }
 
 .club-pass-owner {
-  font-size: 20px;
-  font-weight: 600;
+  font-size: 22px;
+  font-weight: 300;
   letter-spacing: 0.01em;
-  margin: 0 0 14px;
-  color: #000000;
+  margin: 0 0 16px;
+  color: #161616;
 }
 
 .club-pass-metrics {
+  position: relative;
+  z-index: 1;
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 12px;
-  padding-top: 12px;
-  border-top: 1px solid rgba(0, 0, 0, 0.14);
+  padding-top: 14px;
+  border-top: 1px solid rgba(36, 36, 36, 0.14);
 }
 
 .club-pass-metric-label {
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 600;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.14em;
   text-transform: uppercase;
-  color: rgba(0, 0, 0, 0.58);
-  margin-bottom: 3px;
+  color: rgba(36, 36, 36, 0.58);
+  margin-bottom: 4px;
 }
 
 .club-pass-metric-val {
-  font-family: var(--font-mono);
-  font-size: 18px;
-  font-weight: 500;
-  color: #000000;
+  font-family: var(--font-sans);
+  font-size: 23px;
+  font-weight: 300;
+  font-variant-numeric: tabular-nums;
+  color: #141414;
+  line-height: 1.1;
 }
 
 .club-pass-metric-note {
   font-family: var(--font-mono);
   font-size: 10px;
-  color: rgba(0, 0, 0, 0.62);
+  color: rgba(36, 36, 36, 0.64);
+  margin-top: 3px;
 }
 
-/* ─── Экран скрытой установки и экран входа ──────────────────────────────── */
+/* ─── Экран установки в браузере и экран входа через @malesthetic_bot ─────── */
 
 .gate-wrap {
   min-height: 100%;
@@ -618,30 +917,32 @@ a {
   flex-direction: column;
   justify-content: space-between;
   gap: 20px;
-  padding: 12px 0 8px;
+  padding: 10px 0 8px;
 }
 
 .gate-hero {
-  border-bottom: 1px solid var(--line);
-  padding-bottom: 18px;
+  padding-bottom: 14px;
 }
 
 .gate-monogram-box {
-  width: 52px;
-  height: 52px;
+  width: 56px;
+  height: 56px;
+  border-radius: 18px;
   display: flex;
   align-items: center;
   justify-content: center;
+  background: var(--surface);
   border: 1px solid var(--line-strong);
-  margin-bottom: 16px;
+  box-shadow: var(--glass-shine);
+  margin-bottom: 18px;
 }
 
 .gate-title {
-  font-size: 24px;
+  font-size: 28px;
   font-weight: 200;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
-  line-height: 1.25;
+  line-height: 1.18;
   margin: 0 0 10px;
 }
 
@@ -655,22 +956,24 @@ a {
 .install-steps {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  margin: 14px 0;
+  gap: 9px;
+  margin: 14px 0 4px;
 }
 
 .install-step {
   display: flex;
   align-items: flex-start;
   gap: 12px;
-  padding: 12px 14px;
-  background: var(--surface);
+  padding: 13px 14px;
+  border-radius: var(--r-tile);
+  background: rgba(255, 255, 255, 0.035);
   border: 1px solid var(--line);
 }
 
 .install-step-num {
   font-family: var(--font-mono);
   font-size: 11px;
+  font-weight: 600;
   color: var(--accent);
   padding-top: 2px;
   flex-shrink: 0;
@@ -678,15 +981,17 @@ a {
 
 .install-step-text {
   font-size: 13px;
-  line-height: 1.45;
+  line-height: 1.48;
 }
 
 .qr-frame {
   position: relative;
   display: inline-flex;
   padding: 14px;
+  border-radius: 18px;
   background: var(--ink);
-  margin: 10px auto 12px;
+  margin: 14px auto 12px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
 }
 
 .qr-box {
@@ -694,9 +999,11 @@ a {
   flex-direction: column;
   align-items: center;
   text-align: center;
-  padding: 18px 14px;
+  padding: 22px 16px;
+  border-radius: var(--r-hero);
   background: var(--surface);
   border: 1px solid var(--line);
+  box-shadow: var(--glass-shine);
 }
 
 .qr-url {
@@ -708,7 +1015,7 @@ a {
   word-break: break-all;
 }
 
-/* ─── Визард записи в 3 нажатия ──────────────────────────────────────────── */
+/* ─── Визард записи в 3 нажатия и карточки мастеров MAYA ─────────────────── */
 
 .stepper {
   display: flex;
@@ -721,15 +1028,18 @@ a {
 .stepper-item {
   font-family: var(--font-mono);
   font-size: 10px;
-  letter-spacing: 0.1em;
+  letter-spacing: 0.09em;
   text-transform: uppercase;
-  padding: 4px 8px;
+  padding: 5px 11px;
+  border-radius: var(--r-pill);
   border: 1px solid var(--line);
+  background: rgba(36, 36, 39, 0.4);
   color: var(--ink-faint);
 }
 
 .stepper-item.active {
-  border-color: var(--accent);
+  border-color: rgba(223, 255, 0, 0.55);
+  background: rgba(223, 255, 0, 0.10);
   color: var(--accent);
 }
 
@@ -743,54 +1053,76 @@ a {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   margin-bottom: 12px;
+  flex-wrap: wrap;
 }
 
 .back-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
   font-weight: 500;
-  color: var(--ink-dim);
-  padding: 6px 10px;
+  letter-spacing: 0.04em;
+  color: var(--ink-stone);
+  padding: 7px 13px;
+  border-radius: var(--r-pill);
   border: 1px solid var(--line);
-  background: var(--bg-elev);
+  background: rgba(36, 36, 39, 0.65);
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.back-btn:hover {
+  border-color: var(--line-strong);
+  color: var(--ink);
 }
 
 .master-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 9px;
 }
 
 .master-card {
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 12px;
+  gap: 14px;
+  padding: 13px 15px;
+  border-radius: 18px;
   background: var(--surface);
   border: 1px solid var(--line);
+  box-shadow: var(--glass-shine);
   text-align: left;
-  transition: border-color 0.15s ease, background 0.15s ease;
+  transition: transform 0.14s ease, border-color 0.16s ease, background 0.16s ease;
+}
+
+.master-card:active {
+  transform: scale(0.988);
 }
 
 .master-card:hover,
 .master-card.selected {
-  border-color: var(--accent);
+  border-color: var(--line-strong);
   background: var(--surface-hover);
+}
+
+.master-card.usual-master {
+  border-color: rgba(223, 255, 0, 0.34);
+  background: linear-gradient(135deg, rgba(44, 45, 38, 0.80) 0%, rgba(32, 32, 35, 0.82) 100%);
+  margin-bottom: 4px;
 }
 
 .master-avatar {
   position: relative;
-  width: 52px;
-  height: 52px;
+  width: 48px;
+  height: 48px;
   border-radius: 50%;
   overflow: hidden;
   flex-shrink: 0;
-  background: var(--bg-elev);
+  background: var(--surface-graphite);
   border: 1px solid var(--line-strong);
   display: flex;
   align-items: center;
@@ -817,23 +1149,32 @@ a {
 }
 
 .master-name {
-  font-size: 15px;
-  font-weight: 600;
-  margin-bottom: 2px;
+  font-size: 14.5px;
+  font-weight: 500;
+  color: var(--ink);
+  margin-bottom: 3px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.master-usual-tag {
+  color: var(--ink-dim);
+  font-weight: 400;
 }
 
 .master-rank {
-  font-family: var(--font-mono);
   font-size: 11px;
   color: var(--ink-dim);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.02em;
 }
 
 .master-chevron {
-  font-family: var(--font-mono);
-  font-size: 16px;
-  color: var(--ink-faint);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-dim);
+  flex-shrink: 0;
 }
 
 .service-list {
@@ -848,20 +1189,32 @@ a {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 13px 14px;
+  padding: 14px 16px;
+  border-radius: var(--r-tile);
   background: var(--surface);
   border: 1px solid var(--line);
+  box-shadow: var(--glass-shine);
   text-align: left;
-  transition: border-color 0.15s ease;
+  transition: transform 0.13s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.service-card:active {
+  transform: scale(0.99);
+}
+
+.service-card:hover {
+  border-color: var(--line-strong);
 }
 
 .service-card.selected {
   border-color: var(--accent);
+  background: rgba(223, 255, 0, 0.07);
 }
 
 .service-title {
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 500;
+  color: var(--ink);
   margin-bottom: 3px;
 }
 
@@ -879,12 +1232,12 @@ a {
   white-space: nowrap;
 }
 
-/* Лента дат и сетка слотов */
+/* Лента дат и сетка слотов MAYA */
 .date-strip {
   display: flex;
-  gap: 6px;
+  gap: 7px;
   overflow-x: auto;
-  padding-bottom: 6px;
+  padding-bottom: 4px;
   margin-bottom: 12px;
   scrollbar-width: none;
 }
@@ -895,43 +1248,46 @@ a {
 
 .date-chip {
   flex-shrink: 0;
-  min-width: 62px;
-  padding: 8px 10px;
+  min-width: 64px;
+  padding: 9px 11px;
+  border-radius: 14px;
   background: var(--surface);
   border: 1px solid var(--line);
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 2px;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
 }
 
 .date-chip.active {
   background: var(--ink);
-  color: var(--bg);
+  color: #0B0B0D;
   border-color: var(--ink);
 }
 
 .date-chip-dow {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 9.5px;
   text-transform: uppercase;
-  opacity: 0.72;
+  opacity: 0.68;
 }
 
 .date-chip-day {
   font-family: var(--font-mono);
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 500;
 }
 
 .instant-book-notice {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 9px;
+  padding: 11px 14px;
   margin-bottom: 12px;
-  background: rgba(230, 252, 72, 0.08);
-  border: 1px solid rgba(230, 252, 72, 0.36);
+  border-radius: 14px;
+  background: rgba(223, 255, 0, 0.07);
+  border: 1px solid rgba(223, 255, 0, 0.30);
   font-size: 12px;
   color: var(--ink);
 }
@@ -941,25 +1297,32 @@ a {
   height: 7px;
   border-radius: 50%;
   background: var(--accent);
+  box-shadow: 0 0 8px rgba(223, 255, 0, 0.65);
   flex-shrink: 0;
 }
 
 .slots-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
+  gap: 9px;
 }
 
 .slot-btn {
-  min-height: 46px;
-  padding: 11px 6px;
+  min-height: 48px;
+  padding: 12px 6px;
+  border-radius: 14px;
   background: var(--surface);
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line);
+  box-shadow: var(--glass-shine);
   font-family: var(--font-mono);
   font-size: 14px;
   font-weight: 500;
   text-align: center;
-  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  transition: transform 0.12s ease, background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.slot-btn:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .slot-btn:hover:not(:disabled),
@@ -969,19 +1332,19 @@ a {
   color: var(--accent-ink);
 }
 
-/* ─── Карточки визитов, расписания и отчётов ─────────────────────────────── */
+/* ─── Карточки визитов, расписания, KPI и графики владельца ──────────────── */
 
 .visit-card-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
 }
 
 .visit-datetime {
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 500;
   color: var(--accent);
 }
@@ -990,19 +1353,20 @@ a {
   font-family: var(--font-mono);
   font-size: 14px;
   font-weight: 500;
+  color: var(--ink);
 }
 
 .visit-master-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
   margin-bottom: 8px;
 }
 
 .visit-services {
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--ink-dim);
-  margin-bottom: 10px;
+  margin-bottom: 12px;
 }
 
 .visit-actions {
@@ -1020,47 +1384,52 @@ a {
   display: inline-flex;
   align-items: center;
   font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: 0.06em;
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
-  padding: 3px 7px;
+  padding: 4px 9px;
+  border-radius: var(--r-pill);
   border: 1px solid var(--line-strong);
+  background: rgba(255, 255, 255, 0.04);
   color: var(--ink-dim);
 }
 
 .badge-accent {
-  border-color: rgba(230, 252, 72, 0.5);
+  border-color: rgba(223, 255, 0, 0.45);
   color: var(--accent);
-  background: rgba(230, 252, 72, 0.08);
+  background: rgba(223, 255, 0, 0.09);
 }
 
 .badge-ok {
-  border-color: rgba(139, 226, 139, 0.45);
+  border-color: rgba(155, 230, 126, 0.42);
   color: var(--ok);
+  background: rgba(155, 230, 126, 0.08);
 }
 
 /* Поля ввода */
 .field-label {
   display: block;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: 0.12em;
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.2em;
   text-transform: uppercase;
   color: var(--ink-dim);
-  margin-bottom: 6px;
+  margin-bottom: 7px;
 }
 
 .input,
 .textarea {
   width: 100%;
-  background: var(--bg-elev);
+  background: rgba(16, 16, 19, 0.85);
   border: 1px solid var(--line-strong);
+  border-radius: 14px;
   color: var(--ink);
-  padding: 10px 12px;
+  padding: 10px 13px;
   font-size: 14px;
   line-height: 1.45;
-  border-radius: 0;
   outline: none;
+  transition: border-color 0.15s ease;
 }
 
 .input:focus,
@@ -1069,7 +1438,7 @@ a {
 }
 
 .textarea {
-  min-height: 84px;
+  min-height: 86px;
   resize: vertical;
 }
 
@@ -1077,12 +1446,13 @@ a {
 .sub-bars {
   display: flex;
   gap: 5px;
-  margin: 8px 0 6px;
+  margin: 10px 0 7px;
 }
 
 .sub-bar {
   flex: 1;
   height: 5px;
+  border-radius: var(--r-pill);
   background: var(--line);
 }
 
@@ -1110,15 +1480,17 @@ a {
 
 .chat-sender {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
   color: var(--ink-faint);
-  margin-bottom: 3px;
+  margin-bottom: 4px;
 }
 
 .chat-bubble {
-  padding: 10px 13px;
+  padding: 11px 14px;
   font-size: 14px;
-  line-height: 1.42;
+  line-height: 1.44;
   white-space: pre-wrap;
   overflow-wrap: break-word;
   border: 1px solid var(--line);
@@ -1126,69 +1498,92 @@ a {
 
 .chat-bubble-wrap.guest .chat-bubble {
   background: var(--ink);
-  color: var(--bg);
+  color: #0B0B0D;
   border-color: var(--ink);
+  border-radius: 18px 18px 4px 18px;
 }
 
 .chat-bubble-wrap.admin .chat-bubble {
   background: var(--surface);
   color: var(--ink);
+  border-radius: 18px 18px 18px 4px;
+  box-shadow: var(--glass-shine);
 }
 
 .chat-time {
   font-family: var(--font-mono);
   font-size: 10px;
   color: var(--ink-faint);
-  margin-top: 3px;
+  margin-top: 4px;
+}
+
+.chat-composer-pill {
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 5px 5px 5px 14px;
+  border-radius: 24px;
+  background: rgba(32, 32, 36, 0.88);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--glass-shine);
 }
 
 .chat-input {
   flex: 1;
-  min-height: 42px;
-  max-height: 112px;
-  background: var(--surface);
-  border: 1px solid var(--line-strong);
+  min-height: 36px;
+  max-height: 108px;
+  background: transparent;
+  border: 0;
   color: var(--ink);
-  padding: 9px 11px;
+  padding: 7px 0;
   font-size: 16px;
-  line-height: 1.3;
+  line-height: 1.32;
   resize: none;
   outline: none;
 }
 
-.chat-input:focus {
-  border-color: var(--accent);
-}
-
 .chat-send-btn {
-  height: 42px;
+  height: 38px;
   padding: 0 16px;
+  border-radius: var(--r-pill);
   background: var(--accent);
   color: var(--accent-ink);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
-  letter-spacing: 0.1em;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
 }
 
-/* ─── Расписание мастера, зарплаты и отчёты владельца ────────────────────── */
+/* ─── Расписание мастера, Bento KPI и отчёты владельца (AStaffDashboard) ─── */
 
 .schedule-row {
   width: 100%;
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 13px 12px;
+  padding: 13px 14px;
+  border-radius: 18px;
   background: var(--surface);
   border: 1px solid var(--line);
-  margin-bottom: 8px;
+  box-shadow: var(--glass-shine);
+  margin-bottom: 9px;
   text-align: left;
-  transition: border-color 0.15s ease;
+  transition: transform 0.13s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.schedule-row:active {
+  transform: scale(0.99);
 }
 
 .schedule-row:hover {
   border-color: var(--line-strong);
+  background: var(--surface-hover);
 }
 
 .schedule-time {
@@ -1196,7 +1591,12 @@ a {
   font-size: 13px;
   font-weight: 500;
   color: var(--ink);
-  min-width: 50px;
+  padding: 5px 9px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid var(--line);
+  min-width: 58px;
+  text-align: center;
 }
 
 .schedule-main {
@@ -1224,34 +1624,57 @@ a {
 .kpi-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 8px;
+  gap: 10px;
   margin-bottom: 12px;
 }
 
 .kpi-box {
   background: var(--surface);
   border: 1px solid var(--line);
-  padding: 13px;
+  border-radius: 20px;
+  box-shadow: var(--glass-shine);
+  padding: 16px 15px;
 }
 
 .kpi-label {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: 0.1em;
+  font-size: 9px;
+  font-weight: 500;
+  letter-spacing: 0.22em;
   text-transform: uppercase;
   color: var(--ink-dim);
-  margin-bottom: 6px;
+  margin-bottom: 8px;
 }
 
 .kpi-val {
-  font-family: var(--font-mono);
-  font-size: 20px;
-  font-weight: 500;
-  line-height: 1.2;
+  font-family: var(--font-sans);
+  font-size: clamp(22px, 5.8vw, 27px);
+  font-weight: 200;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.12;
+  letter-spacing: -0.01em;
 }
 
 .kpi-val.accent {
   color: var(--accent);
+}
+
+.metric-bar-track {
+  width: 100%;
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: rgba(244, 240, 235, 0.10);
+  overflow: hidden;
+  margin-top: 8px;
+}
+
+.metric-bar-fill {
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: var(--ink-stone);
+}
+
+.metric-bar-fill.accent {
+  background: var(--accent);
 }
 
 .seg-tabs {
@@ -1264,21 +1687,24 @@ a {
 .seg-tab {
   flex: 1;
   min-width: fit-content;
-  padding: 8px 11px;
+  padding: 8px 13px;
+  border-radius: var(--r-pill);
   font-family: var(--font-mono);
-  font-size: 11px;
-  letter-spacing: 0.05em;
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
   border: 1px solid var(--line);
-  background: var(--bg-elev);
+  background: rgba(36, 36, 39, 0.52);
   color: var(--ink-dim);
   white-space: nowrap;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
 }
 
 .seg-tab.active {
   background: var(--ink);
-  color: var(--bg);
+  color: #0B0B0D;
   border-color: var(--ink);
+  font-weight: 600;
 }
 
 .data-row {
@@ -1291,14 +1717,20 @@ a {
   font-size: 13px;
 }
 
+.data-row .mono {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .data-row:last-child {
   border-bottom: none;
 }
 
-/* ─── Состояния загрузки, пустого списка, ошибок и модальные окна ────────── */
+/* ─── Шторки MAYA (контакты, профиль, досье, смены) и уведомления ────────── */
 
 .state-box {
-  padding: 22px 16px;
+  padding: 24px 16px;
+  border-radius: var(--r-card);
   border: 1px solid var(--line);
   background: var(--bg-elev);
   text-align: center;
@@ -1306,48 +1738,49 @@ a {
 }
 
 .state-box.error {
-  border-color: rgba(226, 109, 100, 0.45);
-  background: rgba(226, 109, 100, 0.07);
+  border-color: rgba(230, 111, 102, 0.42);
+  background: rgba(230, 111, 102, 0.08);
 }
 
 .state-title {
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 14.5px;
+  font-weight: 500;
   margin: 0 0 6px;
 }
 
 .state-desc {
-  font-size: 12px;
+  font-size: 12.5px;
   color: var(--ink-dim);
   margin: 0 0 12px;
-  line-height: 1.5;
+  line-height: 1.55;
 }
 
 .banner {
-  padding: 12px 14px;
+  padding: 13px 15px;
+  border-radius: var(--r-tile);
   border: 1px solid var(--line-strong);
   background: var(--surface);
   margin-bottom: 12px;
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.5;
 }
 
 .banner-accent {
-  border-color: rgba(230, 252, 72, 0.45);
-  background: rgba(230, 252, 72, 0.08);
+  border-color: rgba(223, 255, 0, 0.38);
+  background: rgba(223, 255, 0, 0.07);
 }
 
 .banner-error {
-  border-color: rgba(226, 109, 100, 0.5);
-  background: rgba(226, 109, 100, 0.12);
+  border-color: rgba(230, 111, 102, 0.48);
+  background: rgba(230, 111, 102, 0.11);
 }
 
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.76);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  background: rgba(0, 0, 0, 0.68);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   display: flex;
   align-items: flex-end;
   justify-content: center;
@@ -1359,13 +1792,67 @@ a {
   max-width: none;
   max-height: 88dvh;
   overflow-y: auto;
-  background: #141414;
+  background: rgba(20, 20, 23, 0.96);
+  backdrop-filter: blur(26px);
+  -webkit-backdrop-filter: blur(26px);
   border-top: 1px solid var(--line-strong);
+  border-top-left-radius: 28px;
+  border-top-right-radius: 28px;
+  box-shadow: 0 -16px 48px rgba(0, 0, 0, 0.62);
   padding:
-    18px
+    12px
     max(var(--pad-x), env(safe-area-inset-right, 0px))
-    calc(env(safe-area-inset-bottom, 0px) + 20px)
+    calc(env(safe-area-inset-bottom, 0px) + 22px)
     max(var(--pad-x), env(safe-area-inset-left, 0px));
+}
+
+.sheet-handle {
+  width: 40px;
+  height: 4px;
+  border-radius: var(--r-pill);
+  background: rgba(244, 240, 235, 0.22);
+  margin: 0 auto 14px;
+}
+
+.contact-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  padding: 12px 14px;
+  border-radius: var(--r-tile);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--line);
+  margin-bottom: 9px;
+  text-align: left;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.contact-row:hover {
+  border-color: var(--line-strong);
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.contact-icon-circle {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--ink-stone);
+}
+
+.contact-icon-circle svg {
+  width: 18px;
+  height: 18px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 @media (min-width: 640px) {
@@ -1374,21 +1861,24 @@ a {
   }
 }
 
-/* Просторный ритм для крупных экранов Pro Max / Plus (420px–639px) */
+/* Просторный ритм для крупных экранов iPhone 17 Pro Max / Plus (420px–639px) */
 @media (min-width: 420px) and (max-width: 639px) {
   body {
     font-size: 15px;
   }
   .brand-name {
-    font-size: 12px;
-    letter-spacing: 0.18em;
+    font-size: 11.5px;
+    letter-spacing: 0.2em;
   }
   .brand-sub {
-    font-size: 11px;
+    font-size: 11.5px;
+  }
+  .maya-hero-card {
+    padding: 24px 22px 22px;
   }
   .nav-tab {
-    min-height: 54px;
-    padding: 7px 4px;
+    min-height: 50px;
+    padding: 8px 4px;
   }
   .nav-tab svg {
     width: 21px;
@@ -1403,15 +1893,46 @@ a {
   transform: translateX(-50%);
   width: calc(100% - 32px);
   max-width: 440px;
-  padding: 11px 14px;
-  background: #191919;
+  padding: 12px 16px;
+  border-radius: 16px;
+  background: rgba(22, 22, 25, 0.96);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
   border: 1px solid var(--accent);
   color: var(--ink);
-  font-size: 12px;
+  font-size: 12.5px;
   z-index: 80;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
 }
 
 .toast.error {
   border-color: var(--danger);
+}
+
+/* Ультра-узкие телефоны (320px iPhone SE) — после всех базовых правил */
+@media (max-width: 360px) {
+  .role-chip {
+    display: none;
+  }
+  .bottom-dock-wrap {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+  .nav-tab {
+    padding: 6px 1px;
+  }
+  .nav-tab-label {
+    font-size: 7.2px;
+    letter-spacing: 0.02em;
+  }
+  .quick-tiles-grid {
+    gap: 6px;
+  }
+  .quick-tile {
+    padding: 11px 2px;
+  }
+  .quick-tile-label {
+    font-size: 8.6px;
+    letter-spacing: -0.01em;
+  }
 }

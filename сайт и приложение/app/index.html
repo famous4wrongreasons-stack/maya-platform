@@ -4,7 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="robots" content="noindex, nofollow, noarchive">
-  <meta name="theme-color" content="#000000">
+  <meta name="theme-color" content="#07070a">
+  <meta name="color-scheme" content="dark">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -16,12 +17,11 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/app/icons/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/app/icons/apple-touch-icon.png">
 
-  <link rel="stylesheet" href="/fonts.css">
-  <link rel="stylesheet" href="/app/fonts.css">
+  <link rel="stylesheet" href="/app/fonts.css?v=4">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&display=swap">
-  <link rel="stylesheet" href="/app/app.css?v=3">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="/app/app.css?v=4">
 
   <script>
     // Ранний перехват события установки Android до инициализации основного приложения
@@ -31,12 +31,53 @@
       window.__clubDeferredPrompt = e;
       window.dispatchEvent(new Event('club:installprompt'));
     });
+
+    // Авто-обновление установленного iOS Home Screen PWA при выходе новой сборки на сервере
+    (function () {
+      try {
+        var docUrl = location.href.split('#')[0].split('?')[0];
+        var baseTag = null, checking = false, lastCheck = 0, reloading = false;
+        function readTag(r) {
+          return r.headers.get('ETag') || r.headers.get('Last-Modified') || null;
+        }
+        function canReloadNow() {
+          if (reloading || window.__clubBusy) return false;
+          var a = document.activeElement;
+          if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable)) return false;
+          return true;
+        }
+        function checkDeploy(force) {
+          if (checking) return;
+          var now = Date.now();
+          if (!force && now - lastCheck < 15000) return;
+          lastCheck = now;
+          checking = true;
+          fetch(docUrl + '?_v=' + now, { method: 'HEAD', cache: 'no-store' })
+            .then(function (r) {
+              checking = false;
+              if (!r || !r.ok) return;
+              var t = readTag(r);
+              if (!t) return;
+              if (baseTag === null) { baseTag = t; return; }
+              if (t !== baseTag && canReloadNow()) {
+                reloading = true;
+                location.reload();
+              }
+            })
+            .catch(function () { checking = false; });
+        }
+        checkDeploy(true);
+        document.addEventListener('visibilitychange', function () { if (!document.hidden) checkDeploy(false); });
+        window.addEventListener('focus', function () { checkDeploy(false); });
+        window.addEventListener('pageshow', function (ev) { if (ev && ev.persisted) checkDeploy(true); });
+      } catch (_e) {}
+    })();
   </script>
 </head>
 <body>
   <div id="app" aria-live="polite"></div>
 
-  <script src="/app/qrcode.js?v=3"></script>
-  <script src="/app/app.js?v=3"></script>
+  <script src="/app/qrcode.js?v=4"></script>
+  <script src="/app/app.js?v=4"></script>
 </body>
 </html>
