@@ -512,7 +512,7 @@ PREVIEW_HTML = """<!DOCTYPE html>
       <a class="bench-btn" data-p="ilya" href="/preview/?as=ilya">Мастер · Илья 60%</a>
       <a class="bench-btn" data-p="alexey" href="/preview/?as=alexey">Мастер · Алексей 50%</a>
       <a class="bench-btn" data-p="owner" href="/preview/?as=owner">Руководитель · Стас</a>
-      <a class="bench-btn" href="/" target="_blank">Главный сайт ↗</a>
+      <a class="bench-btn" href="https://malesthetic.pro/" target="_blank" rel="noopener noreferrer">Главный сайт ↗</a>
     </div>
   </div>
   <div class="phone-frame">
@@ -705,7 +705,12 @@ def main():
 
             rel = parsed.path.lstrip("/")
             if parsed.path == "/":
-                file_path = SITE_DIR / "index.html"
+                self._send(
+                    302,
+                    {"Location": "https://malesthetic.pro/", "Cache-Control": "no-store"},
+                    b"",
+                )
+                return
             elif parsed.path in ("/club", "/club/"):
                 file_path = CLUB_DIR / "index.html"
             else:
