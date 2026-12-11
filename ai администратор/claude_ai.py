@@ -227,11 +227,11 @@ TOOLS = [
     },
     {
         "name": "get_available_slots",
-        "description": "Получить свободные слоты для записи у конкретного мастера на дату. ВАЖНО: если клиент выбрал услуги — передай ВСЕ их в service_names. Тогда система учтёт суммарное время комплекса и покажет только те слоты, которые успеют завершиться до закрытия.",
+        "description": "Получить свободные слоты для записи на дату (у конкретного мастера или по всем работающим мастерам салона, если staff_name не указан). ВАЖНО: если клиент выбрал услуги — передай ВСЕ их в service_names, чтобы учесть полное время записи.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "staff_name": {"type": "string", "description": "Имя мастера, например 'Стас Мосин'"},
+                "staff_name": {"type": "string", "description": "Имя мастера, например 'Стас Мосин' (необязательно — если мастер не выбран, вернёт слоты по всем работающим мастерам)"},
                 "date": {
                     "type": "string",
                     "description": "Дата в формате YYYY-MM-DD, например 2026-06-15",
@@ -242,16 +242,16 @@ TOOLS = [
                     "description": "Список всех выбранных услуг — передавай все, чтобы учесть полное время записи (необязательно)",
                 },
             },
-            "required": ["staff_name", "date"],
+            "required": ["date"],
         },
     },
     {
         "name": "find_nearest_slots",
-        "description": "Найти ближайшее свободное время у мастера на ближайшие дни. Используй когда клиент говорит 'ближайшее время', 'скорее', 'когда есть', 'сегодня-завтра', 'на этой неделе' и т.п. Если клиент выбрал услуги — передай ВСЕ их в service_names, чтобы учесть суммарное время комплекса.",
+        "description": "Найти ближайшее свободное время на ближайшие дни (у конкретного мастера или по всем мастерам салона, если staff_name не указан). Используй когда клиент спрашивает про свободные окна, ближайшее время, сегодня-завтра, на этой неделе.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "staff_name": {"type": "string", "description": "Имя мастера, например 'Стас Мосин'"},
+                "staff_name": {"type": "string", "description": "Имя мастера, например 'Стас Мосин' (необязательно — без staff_name проверит всех мастеров)"},
                 "service_names": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -259,7 +259,6 @@ TOOLS = [
                 },
                 "days_ahead": {"type": "integer", "description": "Сколько дней вперёд искать (по умолчанию 7)"},
             },
-            "required": ["staff_name"],
         },
     },
     {
@@ -1794,15 +1793,34 @@ def _execute_tool(tool_name: str, tool_input: dict, user_id: int = None, mode: s
         elif tool_name == "get_masters":
             result = yclients.get_masters()
         elif tool_name == "find_nearest_slots":
-            staff_id = _resolve_staff_id(tool_input["staff_name"])
-            if not staff_id:
-                return json.dumps({"error": f"Мастер '{tool_input['staff_name']}' не найден"})
-            service_ids = _resolve_service_ids(tool_input.get("service_names", []), staff_id)
-            result = yclients.find_nearest_slots(
-                staff_id=staff_id,
-                service_ids=service_ids or None,
-                days_ahead=tool_input.get("days_ahead", 7),
-            )
+            raw_sname = str(tool_input.get("staff_name") or "").strip()
+            is_any = (not raw_sname) or (raw_sname.lower() in ("любой", "любой мастер", "все", "все мастера", "any"))
+            if is_any:
+                all_m = yclients.get_masters() or []
+                by_master = []
+                for m in all_m:
+                    mid = m.get("id")
+                    if not mid:
+                        continue
+                    sids = _resolve_service_ids(tool_input.get("service_names", []), mid)
+                    mslots = yclients.find_nearest_slots(
+                        staff_id=mid,
+                        service_ids=sids or None,
+                        days_ahead=tool_input.get("days_ahead", 3),
+                    )
+                    if mslots:
+                        by_master.append({"master": m.get("name"), "nearest": mslots})
+                result = {"masters": by_master}
+            else:
+                staff_id = _resolve_staff_id(raw_sname)
+                if not staff_id:
+                    return json.dumps({"error": f"Мастер '{raw_sname}' не найден"}, ensure_ascii=False)
+                service_ids = _resolve_service_ids(tool_input.get("service_names", []), staff_id)
+                result = yclients.find_nearest_slots(
+                    staff_id=staff_id,
+                    service_ids=service_ids or None,
+                    days_ahead=tool_input.get("days_ahead", 7),
+                )
         elif tool_name == "get_master_schedule":
             staff_id = _resolve_staff_id(tool_input["staff_name"])
             if not staff_id:
@@ -1846,15 +1864,34 @@ def _execute_tool(tool_name: str, tool_input: dict, user_id: int = None, mode: s
         elif tool_name == "who_works":
             result = yclients.who_works_on(tool_input["date"])
         elif tool_name == "get_available_slots":
-            staff_id = _resolve_staff_id(tool_input["staff_name"])
-            if not staff_id:
-                return json.dumps({"error": f"Мастер '{tool_input['staff_name']}' не найден"})
-            service_ids = _resolve_service_ids(tool_input.get("service_names", []), staff_id)
-            result = yclients.get_available_slots(
-                staff_id=staff_id,
-                date=tool_input["date"],
-                service_ids=service_ids or None,
-            )
+            raw_sname = str(tool_input.get("staff_name") or "").strip()
+            is_any = (not raw_sname) or (raw_sname.lower() in ("любой", "любой мастер", "все", "все мастера", "any"))
+            if is_any:
+                all_m = yclients.get_masters() or []
+                by_master = []
+                for m in all_m:
+                    mid = m.get("id")
+                    if not mid:
+                        continue
+                    sids = _resolve_service_ids(tool_input.get("service_names", []), mid)
+                    mslots = yclients.get_available_slots(
+                        staff_id=mid,
+                        date=tool_input["date"],
+                        service_ids=sids or None,
+                    )
+                    if mslots:
+                        by_master.append({"master": m.get("name"), "slots": mslots})
+                result = {"date": tool_input["date"], "masters": by_master}
+            else:
+                staff_id = _resolve_staff_id(raw_sname)
+                if not staff_id:
+                    return json.dumps({"error": f"Мастер '{raw_sname}' не найден"}, ensure_ascii=False)
+                service_ids = _resolve_service_ids(tool_input.get("service_names", []), staff_id)
+                result = yclients.get_available_slots(
+                    staff_id=staff_id,
+                    date=tool_input["date"],
+                    service_ids=service_ids or None,
+                )
         elif tool_name == "request_booking":
             # Проверяем запись и передаём на backend для сбора контактов.
             # Персональные данные тут НЕ участвуют.
@@ -3686,7 +3723,7 @@ def _grounding_requirement(
         if re.search(r"\b(свободн\w*|ближайш\w*\s+(?:окн|врем)|есть\s+ли\s+(?:окн|мест|врем)|какие\s+окн)\w*", low):
             return _GroundingRequirement(
                 "booking_availability",
-                frozenset({"get_available_slots", "find_nearest_slots"}),
+                frozenset({"get_available_slots", "find_nearest_slots", "who_works"}),
             )
         if re.search(r"\b(сколько\s+стоит|цен\w*|прайс\w*|какие\s+услуг|длительн\w*)\b", low):
             return _GroundingRequirement("service_catalog", frozenset({"get_services"}))
