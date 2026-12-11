@@ -85,6 +85,7 @@ _archive/
 !requirements.txt
 !config.example.py
 !.env.example
+!сайт и приложение/api-proxy.php
 
 # Сканы книги барбера — тяжело (десятки МБ) и уже лежат на Beget; в git не тащим
 ai администратор/barber_knowledge_images/

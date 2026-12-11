@@ -529,7 +529,7 @@ async def _send_master_push(
     master: dict | None,
     title: str,
     body: str,
-    url: str = "/app/?panel=schedule",
+    url: str = "/club/?tab=schedule",
     tag: str = "",
     data: dict | None = None,
 ) -> int:
@@ -13567,6 +13567,19 @@ async def start_webhook_server(bot_app: Application):
     web_app.router.add_options("/api/panel/journal_set_client_name", panel_options_handler)
     web_app.router.add_post("/api/panel/journal_set_client_data", panel_journal_set_client_name_handler)
     web_app.router.add_options("/api/panel/journal_set_client_data", panel_options_handler)
+
+    import club_api
+    club_api.register_club_routes(
+        web_app,
+        yc=_yc,
+        verify_init_data_fn=_verify_telegram_init_data,
+        vapid_private_key=WEBPUSH_VAPID_PRIVATE_KEY or "",
+        save_push_fn=_save_master_push_subscription_sqlite,
+        delete_push_fn=_delete_master_push_subscription_sqlite,
+        push_db_fn=_push_db,
+        get_payment_poller_fn=lambda: _poll_payment_fn,
+        get_sub_poller_fn=lambda: _poll_sub_payment_fn,
+    )
 
     runner = web.AppRunner(web_app)
     await runner.setup()

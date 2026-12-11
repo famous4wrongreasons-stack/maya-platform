@@ -4,9 +4,11 @@ import time
 import logging
 import requests
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from config import YCLIENTS_BASE_URL, YCLIENTS_PARTNER_TOKEN, YCLIENTS_USER_TOKEN, YCLIENTS_COMPANY_ID, YCLIENTS_CASH_ACCOUNT_ID, YCLIENTS_CASHLESS_ACCOUNT_ID, ACTIVE_MASTER_IDS
 
 logger = logging.getLogger("yclients")
+MOSCOW_TZ = ZoneInfo("Europe/Moscow")
 
 SCHEDULE_FILE = os.path.join(os.path.dirname(__file__), "schedule.json")
 
@@ -386,7 +388,7 @@ class YClientsAPI:
             duration = 3600
         duration = max(duration, 60)
         ends_at = starts_at + timedelta(seconds=duration)
-        now = datetime.now(starts_at.tzinfo) if starts_at.tzinfo else datetime.now()
+        now = datetime.now(starts_at.tzinfo) if starts_at.tzinfo else datetime.now(MOSCOW_TZ).replace(tzinfo=None)
         if ends_at <= now:
             return False, None
 
@@ -419,7 +421,7 @@ class YClientsAPI:
             target_date = datetime.strptime(str(date_str or ""), "%Y-%m-%d").date()
         except ValueError:
             return {"success": False, "error": "invalid_date", "message": "Нужна дата YYYY-MM-DD."}
-        if target_date < datetime.now().date():
+        if target_date < datetime.now(MOSCOW_TZ).date():
             return {
                 "success": False,
                 "error": "past_date",
@@ -520,12 +522,33 @@ class YClientsAPI:
         try:
             records = self._records_for_schedule_change(int(staff_id), date_str)
             conflicts = []
+            conflict_records = []
             for record in records:
                 conflicts_with_change, time_label = self._record_conflicts_with_slots(
                     record, date_str, proposed_slots
                 )
                 if conflicts_with_change and time_label:
                     conflicts.append(time_label)
+                    try:
+                        dur_s = max(60, int(record.get("length") or record.get("seance_length") or 3600))
+                        raw_dt = str(record.get("datetime") or record.get("date") or "").strip()
+                        st_dt = datetime.fromisoformat(raw_dt.replace("Z", "+00:00"))
+                        end_lbl = (st_dt + timedelta(seconds=dur_s)).strftime("%H:%M")
+                    except Exception:
+                        end_lbl = ""
+                    c_obj = record.get("client") or {}
+                    svcs = [
+                        str(s.get("title") or "").strip()
+                        for s in (record.get("services") or [])
+                        if isinstance(s, dict) and s.get("title")
+                    ]
+                    conflict_records.append({
+                        "record_id": record.get("id"),
+                        "time": time_label,
+                        "end_time": end_lbl,
+                        "client_name": (c_obj.get("name") or "Гость").strip() or "Гость",
+                        "services": svcs,
+                    })
         except Exception as exc:
             logger.warning("schedule record check failed for staff %s on %s: %s", staff_id, date_str, exc)
             return {
@@ -545,6 +568,7 @@ class YClientsAPI:
             "proposed_slots": proposed_slots,
             "conflict_count": len(conflicts),
             "conflict_times": sorted(set(conflicts)),
+            "conflict_records": conflict_records,
         }
         if conflicts:
             preview.update({
@@ -1000,7 +1024,7 @@ class YClientsAPI:
         low = (message or "").lower()
         if status_code in (429,) or (status_code is not None and status_code >= 500):
             return "yclients_unavailable"
-        if any(x in low for x in ("busy", "занят", "недоступ", "not available", "slot", "seance")):
+        if any(x in low for x in ("busy", "занят", "недоступ", "not available", "slot", "seance", "не работает", "время")):
             return "slot_taken"
         if any(x in low for x in ("phone", "телефон")):
             return "bad_phone"
@@ -1010,6 +1034,8 @@ class YClientsAPI:
             return "bad_service"
         if any(x in low for x in ("staff", "master", "мастер")):
             return "bad_staff"
+        if status_code in (409, 422):
+            return "slot_taken"
         return "booking_failed"
 
     def create_booking(
@@ -1344,27 +1370,81 @@ class YClientsAPI:
             client = rec.get("client") or {}
             staff  = rec.get("staff") or {}
             old_dt = rec.get("datetime", "")
-            old_svc_ids = [s.get("id") for s in (rec.get("services") or [])
-                           if isinstance(s, dict) and s.get("id")]
-            final_svc_ids  = service_ids if service_ids is not None else old_svc_ids
-            final_staff_id = staff_id if staff_id else staff.get("id")
+            raw_services = [
+                s for s in (rec.get("services") or [])
+                if isinstance(s, dict) and s.get("id") is not None
+            ]
+            old_svc_ids = [s.get("id") for s in raw_services]
+            final_staff_id = staff_id if staff_id else (rec.get("staff_id") or staff.get("id"))
+
+            def _preserve_service_entry(src: dict) -> dict:
+                entry = {
+                    "id": src.get("id"),
+                    "amount": src.get("amount") if src.get("amount") is not None else 1,
+                }
+                for key in ("title", "cost", "first_cost", "discount", "cost_to_pay", "manual_cost"):
+                    if key in src and src.get(key) is not None:
+                        entry[key] = src.get(key)
+                if "cost" not in entry and src.get("price_min") is not None:
+                    entry["cost"] = src.get("price_min")
+                if "first_cost" not in entry and "cost" in entry:
+                    entry["first_cost"] = entry["cost"]
+                return entry
+
+            if service_ids is None or list(service_ids) == list(old_svc_ids):
+                services_payload = [_preserve_service_entry(s) for s in raw_services]
+            else:
+                # Если передан новый список услуг: для совпадающих берём исходные цены/скидки из записи,
+                # для новых подтягиваем прайс мастера, чтобы YClients не сбросил услугу без cost.
+                unused_by_id: dict = {}
+                for s in raw_services:
+                    unused_by_id.setdefault(s.get("id"), []).append(s)
+                price_map = {}
+                try:
+                    for s in self.get_services(final_staff_id):
+                        if isinstance(s, dict) and s.get("id") is not None:
+                            price_map[s["id"]] = s.get("price_min") or s.get("price_max") or 0
+                except Exception:
+                    price_map = {}
+                services_payload = []
+                for sid in service_ids:
+                    bucket = unused_by_id.get(sid) or []
+                    if bucket:
+                        services_payload.append(_preserve_service_entry(bucket.pop(0)))
+                    else:
+                        c_val = price_map.get(sid, 0)
+                        services_payload.append({
+                            "id": sid,
+                            "amount": 1,
+                            "cost": c_val,
+                            "first_cost": c_val,
+                            "discount": 0,
+                        })
+
+            client_payload = {
+                "id":    client.get("id"),
+                "phone": client.get("phone", ""),
+                "name":  client.get("name", ""),
+            }
+            for c_key in ("surname", "patronymic", "email"):
+                if client.get(c_key):
+                    client_payload[c_key] = client.get(c_key)
 
             # 2. Обновляем запись НА МЕСТЕ (id не меняется).
             payload = {
                 "staff_id":      final_staff_id,
                 "datetime":      new_datetime_str,
-                "seance_length": rec.get("seance_length", 3600),
+                "seance_length": rec.get("seance_length") or rec.get("length") or 3600,
                 "save_if_busy":  False,   # занятое время не перезаписываем
                 "send_sms":      False,
-                "client": {
-                    "id":    client.get("id"),
-                    "phone": client.get("phone", ""),
-                    "name":  client.get("name", ""),
-                },
-                "services":   [{"id": sid, "amount": 1} for sid in final_svc_ids],
-                "attendance": rec.get("attendance", 0),
-                "comment":    rec.get("comment", ""),
+                "client":        client_payload,
+                "services":      services_payload,
+                "attendance":    rec.get("attendance", 0),
+                "comment":       rec.get("comment", ""),
             }
+            for opt_key in ("notify_by_sms", "custom_color", "api_id", "activity_id"):
+                if rec.get(opt_key) is not None:
+                    payload[opt_key] = rec.get(opt_key)
             upd = self._put(f"record/{self.company_id}/{record_id}", payload)
             if upd.get("success") or upd.get("data"):
                 return {
@@ -1663,7 +1743,9 @@ class YClientsAPI:
                 return {"count": m["cnt"], "total": m["total"]}
         return {"count": 0, "total": 0}
 
-    def get_company_records(self, start_date: str, end_date: str, max_pages: int = 25) -> list[dict]:
+    def get_company_records(
+        self, start_date: str, end_date: str, max_pages: int = 25, raise_on_error: bool = False
+    ) -> list[dict]:
         """Все записи компании за период (с пагинацией и дедупликацией) — для салонной аналитики."""
         out = []
         seen = set()
@@ -1691,9 +1773,13 @@ class YClientsAPI:
                 page += 1
         except Exception as e:
             print(f"YClients get_company_records error: {e}")
+            if raise_on_error:
+                raise
         return out
 
-    def get_company_transactions(self, start_date: str, end_date: str, max_pages: int = 40) -> list[dict]:
+    def get_company_transactions(
+        self, start_date: str, end_date: str, max_pages: int = 40, raise_on_error: bool = False
+    ) -> list[dict]:
         """
         Финансовые операции (касса) компании за период — с пагинацией и дедупликацией.
         Это ровно то, из чего складывается «Выручка» в YClients: услуги + товары +
@@ -1727,6 +1813,47 @@ class YClientsAPI:
                 page += 1
         except Exception as e:
             print(f"YClients get_company_transactions error: {e}")
+            if raise_on_error:
+                raise
+        return out
+
+    def get_all_client_records(
+        self, client_id: int, max_pages: int = 50, raise_on_error: bool = False
+    ) -> list[dict]:
+        """Загружает ВСЕ страницы истории записей клиента из YClients без ограничения окна дат."""
+        out = []
+        seen = set()
+        page = 1
+        count = 200
+        try:
+            while page <= max_pages:
+                data = self._get(
+                    f"records/{self.company_id}",
+                    {"client_id": int(client_id), "count": count, "page": page},
+                )
+                batch = (data or {}).get("data") or []
+                if not batch:
+                    break
+                new = 0
+                for r in batch:
+                    if not isinstance(r, dict):
+                        continue
+                    rid = r.get("id")
+                    if rid is None:
+                        out.append(r)
+                        new += 1
+                    elif rid not in seen:
+                        seen.add(rid)
+                        out.append(r)
+                        new += 1
+                if len(batch) < count or new == 0:
+                    break
+                page += 1
+        except Exception as e:
+            print(f"YClients get_all_client_records error: {e}")
+            if raise_on_error:
+                raise
+        out.sort(key=lambda r: str(r.get("datetime") or r.get("date") or ""), reverse=True)
         return out
 
     def get_client_history(

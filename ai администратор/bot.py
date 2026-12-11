@@ -2951,6 +2951,33 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _anton_expense_awaiting.discard(uid)
         await _save_anton_expenses(update, update.message.text or "")
         return
+    # Ответ живого администратора на сообщение гостя из клубного PWA (/club/)
+    msg = update.message
+    raw_text = (msg.text or "").strip() if msg else ""
+    if uid and raw_text and (database.is_admin(uid) or uid in set(getattr(config, "FOUNDER_IDS", []) or [948205934])):
+        target_client_chat_id = None
+        reply_body = raw_text
+        if msg.reply_to_message:
+            target_client_chat_id = database.resolve_club_admin_reply_target(
+                update.effective_chat.id, msg.reply_to_message.message_id
+            )
+        elif raw_text.startswith("/club_reply "):
+            parts = raw_text.split(maxsplit=2)
+            if len(parts) == 3 and parts[1].lstrip("-").isdigit():
+                target_client_chat_id = int(parts[1])
+                reply_body = parts[2].strip()
+        if target_client_chat_id and reply_body:
+            admin_name = (update.effective_user.first_name or "Администратор").strip() or "Администратор"
+            database.add_club_chat_message(
+                client_chat_id=int(target_client_chat_id),
+                sender_role="admin",
+                sender_name=admin_name,
+                text=reply_body,
+                tg_admin_chat_id=int(update.effective_chat.id),
+                tg_message_id=int(msg.message_id),
+            )
+            await msg.reply_text("✓ Ответ отправлен гостю в чат «Мужская Эстетика».")
+            return
     await process_message(update, context, update.message.text)
 
 
@@ -4535,7 +4562,9 @@ async def _poll_payment(app: Application, code: str, payment_id: str):
             if cert["payment_status"] == "paid":
                 logger.info(f"Сертификат {code} уже помечен paid — выходим")
                 return
-            database.mark_cert_paid(code, yukassa_payment_id=payment_id)
+            if not database.mark_cert_paid(code, yukassa_payment_id=payment_id):
+                logger.info(f"Сертификат {code} уже активирован другим обработчиком — пропуск повтора")
+                return
             await _deliver_paid_cert(app, code)
             return
 
@@ -5091,7 +5120,8 @@ async def _activate_paid_subscription(app: Application, sub_id: int):
         return
     if sub["status"] == "active":
         return  # idempotent
-    database.activate_subscription(sub_id)
+    if not database.activate_subscription(sub_id):
+        return  # уже активирована атомарно другим обработчиком
     plan = subscriptions.get_plan(sub["plan_code"])
     if not plan:
         return

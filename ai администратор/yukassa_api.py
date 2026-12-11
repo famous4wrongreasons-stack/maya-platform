@@ -24,6 +24,7 @@ import uuid
 
 import httpx
 
+import config
 from config import YUKASSA_SHOP_ID, YUKASSA_SECRET_KEY
 
 logger = logging.getLogger(__name__)
@@ -35,9 +36,18 @@ API_URL = "https://api.yookassa.ru/v3"
 DEFAULT_VAT_CODE = 1
 
 
+def is_configured() -> bool:
+    """Проверяет, заданы ли реквизиты магазина ЮKassa на сервере."""
+    shop = getattr(config, "YUKASSA_SHOP_ID", None) or YUKASSA_SHOP_ID
+    secret = getattr(config, "YUKASSA_SECRET_KEY", None) or YUKASSA_SECRET_KEY
+    return bool(str(shop or "").strip() and str(secret or "").strip())
+
+
 def _auth_header() -> str:
     """Basic auth: shop_id:secret_key в base64."""
-    raw = f"{YUKASSA_SHOP_ID}:{YUKASSA_SECRET_KEY}".encode()
+    shop = getattr(config, "YUKASSA_SHOP_ID", None) or YUKASSA_SHOP_ID
+    secret = getattr(config, "YUKASSA_SECRET_KEY", None) or YUKASSA_SECRET_KEY
+    raw = f"{shop}:{secret}".encode()
     return "Basic " + base64.b64encode(raw).decode()
 
 

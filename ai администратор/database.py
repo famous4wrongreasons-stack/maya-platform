@@ -50,6 +50,82 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+def _club_ensure_tables(conn):
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS client_wishes (
+            client_key   TEXT PRIMARY KEY,
+            client_id    INTEGER,
+            chat_id      INTEGER,
+            yc_client_id INTEGER,
+            phone_hash   TEXT,
+            wishes       TEXT NOT NULL DEFAULT '',
+            updated_at   TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_client_wishes_client_id ON client_wishes(client_id);
+        CREATE INDEX IF NOT EXISTS idx_client_wishes_yc_id ON client_wishes(yc_client_id);
+        CREATE INDEX IF NOT EXISTS idx_client_wishes_phone_hash ON client_wishes(phone_hash);
+
+        CREATE TABLE IF NOT EXISTS master_client_notes (
+            staff_id     INTEGER NOT NULL,
+            client_key   TEXT    NOT NULL,
+            yc_client_id INTEGER,
+            phone_hash   TEXT,
+            note         TEXT    NOT NULL DEFAULT '',
+            updated_at   TEXT    NOT NULL,
+            PRIMARY KEY (staff_id, client_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_master_notes_yc ON master_client_notes(staff_id, yc_client_id);
+        CREATE INDEX IF NOT EXISTS idx_master_notes_phone ON master_client_notes(staff_id, phone_hash);
+
+        CREATE TABLE IF NOT EXISTS club_admin_messages (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            client_chat_id   INTEGER NOT NULL,
+            client_id        INTEGER,
+            sender_role      TEXT    NOT NULL,
+            sender_name      TEXT    NOT NULL DEFAULT '',
+            text             TEXT    NOT NULL,
+            client_msg_id    TEXT,
+            tg_admin_chat_id INTEGER,
+            tg_message_id    INTEGER,
+            created_at       TEXT    NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_club_admin_msg_chat
+            ON club_admin_messages(client_chat_id, id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_club_admin_msg_dedupe
+            ON club_admin_messages(client_chat_id, client_msg_id)
+            WHERE client_msg_id IS NOT NULL AND client_msg_id != '';
+
+        CREATE TABLE IF NOT EXISTS club_admin_reply_map (
+            tg_admin_chat_id INTEGER NOT NULL,
+            tg_message_id    INTEGER NOT NULL,
+            client_chat_id   INTEGER NOT NULL,
+            created_at       TEXT    NOT NULL,
+            PRIMARY KEY (tg_admin_chat_id, tg_message_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS club_idempotency (
+            scope         TEXT    NOT NULL,
+            actor_key     TEXT    NOT NULL,
+            request_id    TEXT    NOT NULL,
+            status_code   INTEGER NOT NULL,
+            response_json TEXT    NOT NULL,
+            created_at    TEXT    NOT NULL,
+            PRIMARY KEY (scope, actor_key, request_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS salary_payout_confirmations (
+            staff_id     INTEGER NOT NULL,
+            period_start TEXT    NOT NULL,
+            period_end   TEXT    NOT NULL,
+            amount_rub   INTEGER NOT NULL,
+            confirmed_at TEXT    NOT NULL,
+            confirmed_by INTEGER,
+            note         TEXT    NOT NULL DEFAULT '',
+            PRIMARY KEY (staff_id, period_start, period_end)
+        );
+    """)
+
+
 def init_db():
     """Создаёт таблицы, если их ещё нет. Вызывать один раз при старте бота."""
     with _db() as conn:
@@ -639,6 +715,7 @@ def init_db():
         # Миграция: добавляем зашифрованные колонки в clients и gift_certificates
         _migrate_add_encrypted_columns(conn)
         _backfill_encryption(conn)
+        _club_ensure_tables(conn)
 
 
 def _migrate_add_encrypted_columns(conn):
@@ -3339,14 +3416,16 @@ def get_subscription_by_payment_id(payment_id: str) -> dict | None:
         return dict(row) if row else None
 
 
-def activate_subscription(subscription_id: int):
-    """pending_payment → active + проставляет payment_completed_at."""
+def activate_subscription(subscription_id: int) -> bool:
+    """Атомарно переводит pending_payment → active + проставляет payment_completed_at.
+    Возвращает True только при первом переходе (защита от повторного уведомления ЮKassa)."""
     with _db() as conn:
-        conn.execute(
+        cur = conn.execute(
             "UPDATE subscriptions SET status = 'active', "
-            "payment_completed_at = ? WHERE id = ?",
+            "payment_completed_at = ? WHERE id = ? AND status = 'pending_payment'",
             (_now(), subscription_id),
         )
+        return cur.rowcount > 0
 
 
 def update_subscription_status(subscription_id: int, status: str):
@@ -5205,3 +5284,481 @@ def deactivate_salon_rule(rule_id) -> bool:
             return cur.rowcount > 0
     except Exception:
         return False
+
+
+# ─── Клуб «Мужская Эстетика» (/club/) ─────────────────────────────────────────
+
+def get_gift_certificate_by_payment_id(payment_id: str) -> dict | None:
+    if not payment_id:
+        return None
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT * FROM gift_certificates WHERE yukassa_payment_id = ? LIMIT 1",
+            (payment_id,),
+        ).fetchone()
+        return _cert_row_to_dict(row) if row else None
+
+
+def list_client_gift_certificates(buyer_chat_id: int | None = None, phone_hash: str = "") -> list[dict]:
+    """Возвращает только ОПЛАЧЕННЫЕ сертификаты клиента (покупателя или получателя).
+    Неоплаченные заказы (pending/canceled) в карту клиента не попадают."""
+    clauses = []
+    params = []
+    if buyer_chat_id:
+        clauses.append("buyer_chat_id = ?")
+        params.append(int(buyer_chat_id))
+    if phone_hash:
+        clauses.append("recipient_phone_hash = ?")
+        params.append(str(phone_hash))
+    if not clauses:
+        return []
+    where_owner = "(" + " OR ".join(clauses) + ")"
+    with _db() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM gift_certificates "
+            f"WHERE {where_owner} AND COALESCE(payment_status, 'paid') = 'paid' "
+            f"ORDER BY issued_at DESC, id DESC",
+            tuple(params),
+        ).fetchall()
+        return [_cert_row_to_dict(r) for r in rows]
+
+
+def _canonical_client_key(
+    *,
+    phone_hash: str = "",
+    yc_client_id: int | None = None,
+    client_id: int | None = None,
+    chat_id: int | None = None,
+) -> str:
+    if phone_hash:
+        return f"ph:{phone_hash}"
+    if yc_client_id:
+        return f"yc:{int(yc_client_id)}"
+    if client_id:
+        return f"cid:{int(client_id)}"
+    if chat_id:
+        return f"tg:{int(chat_id)}"
+    return ""
+
+
+def save_client_wishes(
+    wishes: str,
+    *,
+    client_id: int | None = None,
+    chat_id: int | None = None,
+    yc_client_id: int | None = None,
+    phone: str = "",
+    phone_hash: str = "",
+    updated_at: str | None = None,
+) -> dict:
+    ph = phone_hash or (pii_crypto.hash_phone(phone) if phone else "")
+    key = _canonical_client_key(
+        phone_hash=ph, yc_client_id=yc_client_id, client_id=client_id, chat_id=chat_id
+    )
+    if not key:
+        raise ValueError("client_identity_required")
+    clean = (wishes or "").strip()[:1000]
+    ts = updated_at or _now()
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        # Если ранее запись была под cid/tg до привязки телефона — мигрируем на канонический ключ
+        existing = _find_client_wishes_row(
+            conn, client_id=client_id, chat_id=chat_id, yc_client_id=yc_client_id, phone_hash=ph
+        )
+        if existing and existing["client_key"] != key:
+            conn.execute("DELETE FROM client_wishes WHERE client_key = ?", (existing["client_key"],))
+        conn.execute(
+            """
+            INSERT INTO client_wishes (client_key, client_id, chat_id, yc_client_id, phone_hash, wishes, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(client_key) DO UPDATE SET
+                client_id = COALESCE(excluded.client_id, client_wishes.client_id),
+                chat_id = COALESCE(excluded.chat_id, client_wishes.chat_id),
+                yc_client_id = COALESCE(excluded.yc_client_id, client_wishes.yc_client_id),
+                phone_hash = CASE WHEN excluded.phone_hash != '' THEN excluded.phone_hash ELSE client_wishes.phone_hash END,
+                wishes = excluded.wishes,
+                updated_at = excluded.updated_at
+            """,
+            (
+                key,
+                int(client_id) if client_id else None,
+                int(chat_id) if chat_id else None,
+                int(yc_client_id) if yc_client_id else None,
+                ph or "",
+                clean,
+                ts,
+            ),
+        )
+    return {"wishes": clean, "updated_at": ts}
+
+
+def _find_client_wishes_row(
+    conn,
+    *,
+    client_id: int | None = None,
+    chat_id: int | None = None,
+    yc_client_id: int | None = None,
+    phone_hash: str = "",
+):
+    checks = []
+    params = []
+    if phone_hash:
+        checks.append("phone_hash = ?")
+        params.append(phone_hash)
+    if yc_client_id:
+        checks.append("yc_client_id = ?")
+        params.append(int(yc_client_id))
+    if client_id:
+        checks.append("client_id = ?")
+        params.append(int(client_id))
+    if chat_id:
+        checks.append("chat_id = ?")
+        params.append(int(chat_id))
+    if not checks:
+        return None
+    sql = (
+        "SELECT client_key, wishes, updated_at FROM client_wishes "
+        "WHERE " + " OR ".join(checks) + " ORDER BY updated_at DESC LIMIT 1"
+    )
+    return conn.execute(sql, tuple(params)).fetchone()
+
+
+def get_client_wishes(
+    *,
+    client_id: int | None = None,
+    chat_id: int | None = None,
+    yc_client_id: int | None = None,
+    phone: str = "",
+    phone_hash: str = "",
+) -> dict:
+    ph = phone_hash or (pii_crypto.hash_phone(phone) if phone else "")
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        row = _find_client_wishes_row(
+            conn, client_id=client_id, chat_id=chat_id, yc_client_id=yc_client_id, phone_hash=ph
+        )
+        if row:
+            return {"wishes": row["wishes"] or "", "updated_at": row["updated_at"]}
+    return {"wishes": "", "updated_at": None}
+
+
+def save_master_client_note(
+    staff_id: int,
+    note: str,
+    *,
+    yc_client_id: int | None = None,
+    phone: str = "",
+    phone_hash: str = "",
+    fallback_key: str = "",
+    updated_at: str | None = None,
+) -> dict:
+    """Сохраняет личную заметку мастера о клиенте (строго для пары staff_id + клиент)."""
+    sid = int(staff_id)
+    ph = phone_hash or (pii_crypto.hash_phone(phone) if phone else "")
+    key = _canonical_client_key(phone_hash=ph, yc_client_id=yc_client_id) or (
+        f"fb:{fallback_key}" if fallback_key else ""
+    )
+    if not key:
+        raise ValueError("client_identity_required")
+    clean = (note or "").strip()[:2000]
+    ts = updated_at or _now()
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        existing = _find_master_note_row(
+            conn, sid, yc_client_id=yc_client_id, phone_hash=ph, fallback_key=fallback_key
+        )
+        if existing and existing["client_key"] != key:
+            conn.execute(
+                "DELETE FROM master_client_notes WHERE staff_id = ? AND client_key = ?",
+                (sid, existing["client_key"]),
+            )
+        conn.execute(
+            """
+            INSERT INTO master_client_notes (staff_id, client_key, yc_client_id, phone_hash, note, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(staff_id, client_key) DO UPDATE SET
+                yc_client_id = COALESCE(excluded.yc_client_id, master_client_notes.yc_client_id),
+                phone_hash = CASE WHEN excluded.phone_hash != '' THEN excluded.phone_hash ELSE master_client_notes.phone_hash END,
+                note = excluded.note,
+                updated_at = excluded.updated_at
+            """,
+            (
+                sid,
+                key,
+                int(yc_client_id) if yc_client_id else None,
+                ph or "",
+                clean,
+                ts,
+            ),
+        )
+    return {"note": clean, "updated_at": ts}
+
+
+def _find_master_note_row(
+    conn,
+    staff_id: int,
+    *,
+    yc_client_id: int | None = None,
+    phone_hash: str = "",
+    fallback_key: str = "",
+):
+    checks = []
+    params = [int(staff_id)]
+    if phone_hash:
+        checks.append("phone_hash = ?")
+        params.append(phone_hash)
+    if yc_client_id:
+        checks.append("yc_client_id = ?")
+        params.append(int(yc_client_id))
+    if fallback_key:
+        checks.append("client_key = ?")
+        params.append(f"fb:{fallback_key}")
+    if not checks:
+        return None
+    sql = (
+        "SELECT client_key, note, updated_at FROM master_client_notes "
+        "WHERE staff_id = ? AND (" + " OR ".join(checks) + ") "
+        "ORDER BY updated_at DESC LIMIT 1"
+    )
+    return conn.execute(sql, tuple(params)).fetchone()
+
+
+def get_master_client_note(
+    staff_id: int,
+    *,
+    yc_client_id: int | None = None,
+    phone: str = "",
+    phone_hash: str = "",
+    fallback_key: str = "",
+) -> dict:
+    """Читает личную заметку ТОЛЬКО автора staff_id. Другим мастерам и гостю недоступна."""
+    ph = phone_hash or (pii_crypto.hash_phone(phone) if phone else "")
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        row = _find_master_note_row(
+            conn,
+            int(staff_id),
+            yc_client_id=yc_client_id,
+            phone_hash=ph,
+            fallback_key=fallback_key,
+        )
+        if row:
+            return {"note": row["note"] or "", "updated_at": row["updated_at"]}
+    return {"note": "", "updated_at": None}
+
+
+def add_club_chat_message(
+    *,
+    client_chat_id: int,
+    sender_role: str,
+    text: str,
+    sender_name: str = "",
+    client_id: int | None = None,
+    client_msg_id: str | None = None,
+    tg_admin_chat_id: int | None = None,
+    tg_message_id: int | None = None,
+    created_at: str | None = None,
+) -> tuple[dict, bool]:
+    """Сохраняет сообщение диалога гость↔администратор.
+    Возвращает (message_dict, created_new). При повторе client_msg_id возвращает исходное сообщение без дубля."""
+    if sender_role not in ("guest", "admin"):
+        raise ValueError("invalid_sender_role")
+    clean_text = (text or "").strip()[:2000]
+    if not clean_text:
+        raise ValueError("empty_message")
+    dedupe = (client_msg_id or "").strip()[:120] or None
+    ts = created_at or _now()
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        if dedupe:
+            existing = conn.execute(
+                "SELECT id, client_chat_id, sender_role, sender_name, text, client_msg_id, created_at "
+                "FROM club_admin_messages WHERE client_chat_id = ? AND client_msg_id = ? LIMIT 1",
+                (int(client_chat_id), dedupe),
+            ).fetchone()
+            if existing:
+                return dict(existing), False
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO club_admin_messages
+                    (client_chat_id, client_id, sender_role, sender_name, text, client_msg_id,
+                     tg_admin_chat_id, tg_message_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(client_chat_id),
+                    int(client_id) if client_id else None,
+                    sender_role,
+                    (sender_name or "").strip()[:120],
+                    clean_text,
+                    dedupe,
+                    int(tg_admin_chat_id) if tg_admin_chat_id else None,
+                    int(tg_message_id) if tg_message_id else None,
+                    ts,
+                ),
+            )
+            msg_id = int(cur.lastrowid)
+        except sqlite3.IntegrityError:
+            existing = conn.execute(
+                "SELECT id, client_chat_id, sender_role, sender_name, text, client_msg_id, created_at "
+                "FROM club_admin_messages WHERE client_chat_id = ? AND client_msg_id = ? LIMIT 1",
+                (int(client_chat_id), dedupe),
+            ).fetchone()
+            return dict(existing), False
+        row = conn.execute(
+            "SELECT id, client_chat_id, sender_role, sender_name, text, client_msg_id, created_at "
+            "FROM club_admin_messages WHERE id = ?",
+            (msg_id,),
+        ).fetchone()
+        return dict(row), True
+
+
+def list_club_chat_messages(client_chat_id: int, since_id: int = 0, limit: int = 200) -> list[dict]:
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        if since_id and int(since_id) > 0:
+            rows = conn.execute(
+                "SELECT id, client_chat_id, sender_role, sender_name, text, client_msg_id, created_at "
+                "FROM club_admin_messages WHERE client_chat_id = ? AND id > ? "
+                "ORDER BY id ASC LIMIT ?",
+                (int(client_chat_id), int(since_id), int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        rows = conn.execute(
+            "SELECT id, client_chat_id, sender_role, sender_name, text, client_msg_id, created_at "
+            "FROM club_admin_messages WHERE client_chat_id = ? "
+            "ORDER BY id DESC LIMIT ?",
+            (int(client_chat_id), int(limit)),
+        ).fetchall()
+        out = [dict(r) for r in rows]
+        out.reverse()
+        return out
+
+
+def save_club_admin_reply_map(tg_admin_chat_id: int, tg_message_id: int, client_chat_id: int):
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO club_admin_reply_map
+                (tg_admin_chat_id, tg_message_id, client_chat_id, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (int(tg_admin_chat_id), int(tg_message_id), int(client_chat_id), _now()),
+        )
+
+
+def resolve_club_admin_reply_target(tg_admin_chat_id: int, tg_message_id: int) -> int | None:
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        row = conn.execute(
+            "SELECT client_chat_id FROM club_admin_reply_map "
+            "WHERE tg_admin_chat_id = ? AND tg_message_id = ? LIMIT 1",
+            (int(tg_admin_chat_id), int(tg_message_id)),
+        ).fetchone()
+        return int(row["client_chat_id"]) if row else None
+
+
+def club_idempotency_get(scope: str, actor_key: str, request_id: str) -> tuple[int, dict] | None:
+    req_id = (request_id or "").strip()[:120]
+    if not req_id:
+        return None
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        row = conn.execute(
+            "SELECT status_code, response_json FROM club_idempotency "
+            "WHERE scope = ? AND actor_key = ? AND request_id = ? LIMIT 1",
+            (scope, str(actor_key), req_id),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            return int(row["status_code"]), json.loads(row["response_json"])
+        except Exception:
+            return None
+
+
+def club_idempotency_set(scope: str, actor_key: str, request_id: str, status_code: int, payload: dict):
+    req_id = (request_id or "").strip()[:120]
+    if not req_id:
+        return
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO club_idempotency
+                (scope, actor_key, request_id, status_code, response_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                scope,
+                str(actor_key),
+                req_id,
+                int(status_code),
+                json.dumps(payload, ensure_ascii=False),
+                _now(),
+            ),
+        )
+
+
+def get_salary_payout_confirmation(staff_id: int, period_start: str, period_end: str) -> dict | None:
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        row = conn.execute(
+            "SELECT staff_id, period_start, period_end, amount_rub, confirmed_at, confirmed_by, note "
+            "FROM salary_payout_confirmations "
+            "WHERE staff_id = ? AND period_start = ? AND period_end = ? LIMIT 1",
+            (int(staff_id), period_start, period_end),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def list_salary_payout_confirmations(period_start: str, period_end: str) -> dict[int, dict]:
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        rows = conn.execute(
+            "SELECT staff_id, period_start, period_end, amount_rub, confirmed_at, confirmed_by, note "
+            "FROM salary_payout_confirmations WHERE period_start = ? AND period_end = ?",
+            (period_start, period_end),
+        ).fetchall()
+        return {int(r["staff_id"]): dict(r) for r in rows}
+
+
+def confirm_salary_payout(
+    staff_id: int,
+    period_start: str,
+    period_end: str,
+    amount_rub: int,
+    confirmed_by: int | None = None,
+    note: str = "",
+    confirmed_at: str | None = None,
+) -> dict:
+    ts = confirmed_at or _now()
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO salary_payout_confirmations
+                (staff_id, period_start, period_end, amount_rub, confirmed_at, confirmed_by, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(staff_id),
+                period_start,
+                period_end,
+                int(amount_rub),
+                ts,
+                int(confirmed_by) if confirmed_by else None,
+                (note or "").strip()[:300],
+            ),
+        )
+    return {
+        "staff_id": int(staff_id),
+        "period_start": period_start,
+        "period_end": period_end,
+        "amount_rub": int(amount_rub),
+        "confirmed_at": ts,
+        "confirmed_by": int(confirmed_by) if confirmed_by else None,
+        "note": (note or "").strip()[:300],
+    }
