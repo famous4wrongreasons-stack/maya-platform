@@ -57,11 +57,11 @@
   ];
 
   const MASTER_PHOTOS_BY_ID = {
-    1461615: 'https://malesthetic.pro/app/stas-photo.jpg',
-    1461618: 'https://malesthetic.pro/app/alexey-photo.jpg',
-    1460233: 'https://malesthetic.pro/app/ilya-photo.jpg',
-    1461621: 'https://malesthetic.pro/app/max-photo.jpg',
-    3278920: 'https://malesthetic.pro/app/alexander-photo.jpg',
+    1461615: '/app/stas-photo.jpg',
+    1461618: '/app/alexey-photo.jpg',
+    1460233: '/app/ilya-photo.jpg',
+    1461621: '/app/max-photo.jpg',
+    3278920: '/app/alexander-photo.jpg',
   };
 
   const DONUT_PALETTE = ['#181818', '#DFFF00', '#6E6E6A', '#9E9E99', '#BDBDB8'];
@@ -360,15 +360,7 @@
     loginTgLink: '',
     loginAwaitingPhone: false,
     phonePromptShownOnce: false,
-    phoneAuth: {
-      step: 'phone', // 'phone' | 'code'
-      phone: '',
-      code: '',
-      mask: '',
-      busy: false,
-      error: '',
-      watchingTg: false,
-    },
+    watchingTgPhone: false,
 
     me: null,
     activeTab: '',
@@ -513,6 +505,28 @@
 
   // ─── Сетевой слой с защитой сессии ────────────────────────────────────────
 
+  const RETRYABLE_READ_ACTIONS = new Set([
+    'me', 'poll', 'masters', 'services', 'dates', 'slots',
+    'card', 'schedule', 'dossier', 'push_key', 'my_salary', 'report', 'chat_history',
+  ]);
+
+  function fetchWithTimeout(url, opts, timeoutMs) {
+    if (typeof AbortController === 'undefined') {
+      return fetch(url, opts);
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    return fetch(url, Object.assign({}, opts, { signal: ctrl.signal }))
+      .then((res) => {
+        clearTimeout(timer);
+        return res;
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        throw err;
+      });
+  }
+
   async function api(action, payload) {
     const token = safeStorageGet(STORAGE_KEYS.token) || '';
     const headers = {
@@ -527,18 +541,31 @@
       bodyObj.session_token = token;
     }
     const url = API_URL + (API_URL.includes('?') ? '&' : '?') + 'action=' + encodeURIComponent(action);
+    const timeoutMs = (action === 'chat' || action === 'book' || action === 'move') ? 32000 : 12000;
+    const reqOpts = {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(bodyObj),
+      cache: 'no-store',
+    };
     let resp;
     try {
-      resp = await fetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(bodyObj),
-        cache: 'no-store',
-      });
-    } catch (_netErr) {
-      const err = new Error('Нет соединения с сервером. Проверьте интернет и повторите.');
-      err.code = 'network_error';
-      throw err;
+      resp = await fetchWithTimeout(url, reqOpts, timeoutMs);
+    } catch (_firstErr) {
+      if (RETRYABLE_READ_ACTIONS.has(action)) {
+        await new Promise((r) => setTimeout(r, 350));
+        try {
+          resp = await fetchWithTimeout(url, reqOpts, timeoutMs);
+        } catch (_secondErr) {
+          const err = new Error('Нет соединения с сервером. Проверьте интернет и повторите.');
+          err.code = 'network_error';
+          throw err;
+        }
+      } else {
+        const err = new Error('Нет соединения с сервером. Проверьте интернет и повторите.');
+        err.code = 'network_error';
+        throw err;
+      }
     }
 
     let data = {};
@@ -594,100 +621,21 @@
 
   let phoneLinkWatchTimer = null;
 
+  function isNativeTgCapableDevice() {
+    return Boolean(
+      state.standalone ||
+      state.installPlatform === 'ios' ||
+      state.installPlatform === 'android' ||
+      (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 1)
+    );
+  }
+
   function stopPhoneLinkWatcher() {
     if (phoneLinkWatchTimer) {
       clearInterval(phoneLinkWatchTimer);
       phoneLinkWatchTimer = null;
     }
-    state.phoneAuth.watchingTg = false;
-  }
-
-  function extractRuPhoneDigits(raw) {
-    let d = String(raw || '').replace(/\D/g, '');
-    if (!d) return '';
-    if (d[0] === '8') d = '7' + d.slice(1);
-    else if (d[0] === '9') d = '7' + d;
-    else if (d[0] !== '7') d = '7' + d;
-    return d.slice(0, 11);
-  }
-
-  function formatRuPhoneDisplay(raw) {
-    const d = extractRuPhoneDigits(raw);
-    if (!d) return '';
-    if (d.length <= 1) return '+7';
-    let out = '+7 (' + d.slice(1, 4);
-    if (d.length >= 4) out += ') ' + d.slice(4, 7);
-    if (d.length >= 7) out += '-' + d.slice(7, 9);
-    if (d.length >= 9) out += '-' + d.slice(9, 11);
-    return out;
-  }
-
-  async function startPhoneAuthCode() {
-    if (state.phoneAuth.busy) return;
-    const digits = extractRuPhoneDigits(state.phoneAuth.phone);
-    if (digits.length !== 11) {
-      state.phoneAuth.error = 'Введите полный номер телефона (+7 9XX XXX-XX-XX).';
-      render();
-      return;
-    }
-    state.phoneAuth.busy = true;
-    state.phoneAuth.error = '';
-    render();
-    try {
-      const res = await api('login', { mode: 'phone_start', phone: digits });
-      state.phoneAuth.step = 'code';
-      state.phoneAuth.code = '';
-      state.phoneAuth.mask = res.mask || formatRuPhoneDisplay(digits);
-      state.phoneAuth.busy = false;
-      render();
-      setTimeout(() => {
-        const inp = document.getElementById('me-phone-code-input');
-        if (inp) inp.focus();
-      }, 60);
-    } catch (err) {
-      state.phoneAuth.busy = false;
-      state.phoneAuth.error = err.message || 'Не удалось отправить код. Войдите в 1 касание через Telegram.';
-      render();
-    }
-  }
-
-  async function verifyPhoneAuthCode(isLinkMode) {
-    if (state.phoneAuth.busy) return;
-    const digits = extractRuPhoneDigits(state.phoneAuth.phone);
-    const code = String(state.phoneAuth.code || '').replace(/\D/g, '');
-    if (digits.length !== 11 || code.length < 4) {
-      state.phoneAuth.error = 'Введите 4-значный код подтверждения.';
-      render();
-      return;
-    }
-    state.phoneAuth.busy = true;
-    state.phoneAuth.error = '';
-    render();
-    try {
-      const mode = isLinkMode ? 'phone_link' : 'phone_verify';
-      const res = await api('login', { mode, phone: digits, code });
-      state.phoneAuth.busy = false;
-      state.phoneAuth.step = 'phone';
-      state.phoneAuth.code = '';
-      if (isLinkMode) {
-        stopPhoneLinkWatcher();
-        state.modal = null;
-        const freshMe = await api('me', {});
-        state.me = freshMe;
-        showToast('Номер телефона подтверждён!');
-        loadGuestCard(false);
-        render();
-      } else if (res.token) {
-        stopLoginPolling();
-        safeStorageSet(STORAGE_KEYS.loginPending, '');
-        safeStorageSet(STORAGE_KEYS.token, res.token);
-        await bootstrapSession();
-      }
-    } catch (err) {
-      state.phoneAuth.busy = false;
-      state.phoneAuth.error = err.message || 'Неверный код подтверждения.';
-      render();
-    }
+    state.watchingTgPhone = false;
   }
 
   async function checkPhoneLinkedOnce() {
@@ -704,7 +652,7 @@
         if (state.modal && state.modal.type === 'link_phone') {
           state.modal = null;
         }
-        showToast('Номер телефона определён автоматически!');
+        showToast('Номер телефона определён через Telegram!');
         loadGuestCard(false);
         render();
       }
@@ -715,7 +663,7 @@
     const tgUrl = (state.me && state.me.link_phone_tg) || ('tg://resolve?domain=' + BOT_USERNAME + '&start=linkphone');
     const webUrl = (state.me && state.me.link_phone_url) || ('https://t.me/' + BOT_USERNAME + '?start=linkphone');
     stopPhoneLinkWatcher();
-    state.phoneAuth.watchingTg = true;
+    state.watchingTgPhone = true;
     render();
     let ticks = 0;
     phoneLinkWatchTimer = setInterval(() => {
@@ -727,7 +675,7 @@
       }
       checkPhoneLinkedOnce();
     }, 1200);
-    const targetUrl = (state.installPlatform === 'ios' || state.installPlatform === 'android') ? tgUrl : webUrl;
+    const targetUrl = isNativeTgCapableDevice() ? tgUrl : webUrl;
     openExternalTelegramLink(targetUrl, webUrl);
   }
 
@@ -750,7 +698,7 @@
         JSON.stringify({ nonce: actualNonce, deepLink, tgLink, ts: Date.now() })
       );
       render();
-      const targetUrl = (state.installPlatform === 'ios' || state.installPlatform === 'android') ? tgLink : deepLink;
+      const targetUrl = isNativeTgCapableDevice() ? tgLink : deepLink;
       openExternalTelegramLink(targetUrl, deepLink);
       startLoginPolling();
     } catch (err) {
@@ -848,7 +796,7 @@
     state.me = null;
     state.loginAwaitingPhone = false;
     state.phonePromptShownOnce = false;
-    state.phoneAuth = { step: 'phone', phone: '', code: '', mask: '', busy: false, error: '', watchingTg: false };
+    state.watchingTgPhone = false;
     state.card.data = null;
     state.chat.messages = [];
     state.chat.aiMessages = [];
@@ -2275,45 +2223,9 @@
     );
   }
 
-  function renderPhoneVerifyFormHTML(isLinkMode) {
-    const pa = state.phoneAuth;
-    const modeAttr = isLinkMode ? '1' : '0';
-    if (pa.step === 'code') {
-      return (
-        '<div class="phone-auth-card">' +
-        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">' +
-        '<span class="mono" style="font-size:10.5px;color:var(--ink-dim);">Код отправлен на ' + esc(pa.mask || pa.phone) + '</span>' +
-        '<button type="button" class="section-action" data-act="phone-change-num" style="text-decoration:underline;">Изменить</button>' +
-        '</div>' +
-        (pa.error ? '<div class="banner banner-error" style="margin-bottom:9px;">' + esc(pa.error) + '</div>' : '') +
-        '<div class="phone-input-row">' +
-        '<input id="me-phone-code-input" class="phone-field-pill phone-code-pill" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="• • • •" value="' + esc(pa.code) + '">' +
-        '<button type="button" class="btn btn-primary btn-full" data-act="phone-verify-code" data-link="' + modeAttr + '" ' + (pa.busy ? 'disabled' : '') + '>' +
-        (pa.busy ? 'Проверяем…' : 'Подтвердить код') +
-        '</button>' +
-        '</div>' +
-        '</div>'
-      );
-    }
-    return (
-      '<div class="phone-auth-card">' +
-      '<div class="mono" style="font-size:10px;letter-spacing:0.14em;text-transform:uppercase;color:var(--ink-dim);text-align:center;margin-bottom:9px;">' +
-      (isLinkMode ? 'Ввести номер и код из SMS' : 'Вход по номеру телефона') +
-      '</div>' +
-      (pa.error ? '<div class="banner banner-error" style="margin-bottom:9px;">' + esc(pa.error) + '</div>' : '') +
-      '<div class="phone-input-row">' +
-      '<input id="me-phone-input" class="phone-field-pill" type="tel" inputmode="tel" autocomplete="tel" placeholder="+7 (___) ___-__-__" value="' + esc(pa.phone) + '">' +
-      '<button type="button" class="btn btn-primary btn-full" data-act="phone-send-code" data-link="' + modeAttr + '" ' + (pa.busy ? 'disabled' : '') + '>' +
-      (pa.busy ? 'Отправляем код…' : 'Получить код') +
-      '</button>' +
-      '</div>' +
-      '</div>'
-    );
-  }
-
   function renderAuthScreen() {
     let content = '';
-    const openLink = (state.installPlatform === 'ios' || state.installPlatform === 'android')
+    const openLink = isNativeTgCapableDevice()
       ? (state.loginTgLink || state.loginDeepLink)
       : state.loginDeepLink;
     if (state.authStatus === 'checking') {
@@ -2328,27 +2240,25 @@
         '<div class="hero-window-card">' +
         '<p class="eyebrow"><span class="awaiting-pulse-dot"></span>' + (waitPhone ? 'Осталось 1 касание' : 'Ожидание подтверждения') + '</p>' +
         '<div class="hero-window-title" style="font-size:25px;">' +
-        (waitPhone ? 'Поделитесь номером в боте' : 'Подтвердите в Telegram') +
+        (waitPhone ? 'Поделитесь номером в Telegram' : 'Подтвердите в Telegram') +
         '</div>' +
         '<p class="hero-window-sub">' +
         (waitPhone
           ? 'Нажмите кнопку <strong>«📱 Поделиться номером»</strong> внизу экрана в <strong>@malesthetic_bot</strong> — приложение сразу определит ваш номер, подтянет историю YClients и откроет кабинет.'
-          : 'Нажмите <strong>«Запустить / Start»</strong> (и при запросе — <strong>«📱 Поделиться номером»</strong>) в боте <strong>@malesthetic_bot</strong> — кабинет откроется автоматически.') +
+          : 'Нажмите <strong>«Запустить / Start»</strong> (и при запросе — <strong>«📱 Поделиться номером»</strong>) в <strong>@malesthetic_bot</strong> — кабинет откроется автоматически.') +
         '</p>' +
-        '<a class="hero-cta-pill" href="' + esc(openLink) + '" style="margin-bottom:9px;">Открыть @malesthetic_bot <span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></a>' +
+        '<a class="hero-cta-pill" href="' + esc(openLink) + '" style="margin-bottom:9px;">Открыть Telegram <span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></a>' +
         '<button type="button" class="btn btn-surface btn-full" data-act="poll-now" style="margin-bottom:8px;">Я подтвердил — проверить</button>' +
-        '<button type="button" class="btn btn-outline btn-full btn-sm" data-act="cancel-login">Другой способ входа</button>' +
+        '<button type="button" class="btn btn-outline btn-full btn-sm" data-act="cancel-login">Начать заново</button>' +
         '</div>';
     } else if (state.authStatus === 'expired') {
       content =
         '<div class="hero-window-card">' +
         '<p class="eyebrow">Время ссылки истекло</p>' +
         '<div class="hero-window-title" style="font-size:26px;">Повторите вход</div>' +
-        '<p class="hero-window-sub">Код авторизации действует 10 минут. Войдите в 1 касание через Telegram или по номеру телефона.</p>' +
+        '<p class="hero-window-sub">Сессия входа действует 10 минут. Авторизуйтесь в 1 касание через Telegram.</p>' +
         '<button type="button" class="hero-cta-pill" data-act="start-login">Войти через Telegram <span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></button>' +
-        '</div>' +
-        '<div class="auth-or-divider"><span class="auth-or-text">или по номеру</span></div>' +
-        renderPhoneVerifyFormHTML(false);
+        '</div>';
     } else if (state.authStatus === 'error') {
       content =
         '<div class="state-box error">' +
@@ -2360,13 +2270,11 @@
       content =
         (state.authError ? '<div class="banner banner-error">' + esc(state.authError) + '</div>' : '') +
         '<div class="hero-window-card">' +
-        '<p class="eyebrow">Быстрый вход · YClients</p>' +
+        '<p class="eyebrow">Telegram · Авторизация</p>' +
         '<div class="hero-window-title" style="font-size:28px;">Добро пожаловать</div>' +
-        '<p class="hero-window-sub">Вход в 1 касание через <strong>@malesthetic_bot</strong> с мгновенным определением вашего номера и карты клиента.</p>' +
+        '<p class="hero-window-sub">Быстрый вход в 1 касание через Telegram с автоматическим определением вашего номера и карты клиента YClients.</p>' +
         '<button type="button" class="hero-cta-pill" data-act="start-login">Войти через Telegram <span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></button>' +
-        '</div>' +
-        '<div class="auth-or-divider"><span class="auth-or-text">или по номеру</span></div>' +
-        renderPhoneVerifyFormHTML(false);
+        '</div>';
     }
 
     return (
@@ -4253,18 +4161,16 @@
         '<div class="modal-sheet">' +
         '<div class="sheet-handle"></div>' +
         '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">' +
-        '<div><p class="eyebrow">Синхронизация с YClients</p><h3 style="margin:3px 0 0;font-size:19px;font-weight:600;">Определить ваш номер</h3></div>' +
+        '<div><p class="eyebrow">Telegram · YClients</p><h3 style="margin:3px 0 0;font-size:19px;font-weight:600;">Подтвердите ваш номер</h3></div>' +
         '<button type="button" class="back-btn" data-act="close-modal">✕</button>' +
         '</div>' +
-        '<p style="font-size:12.5px;color:var(--ink-dim);margin:0 0 14px;line-height:1.48;">Подтвердите номер один раз — и MAYA сможет записывать вас сразу без вопросов, а история визитов и бонусы YClients подтянутся автоматически.</p>' +
-        '<button type="button" class="hero-cta-pill" data-act="tg-link-phone" style="margin-bottom:8px;">' +
-        (state.phoneAuth.watchingTg ? 'Ожидаем контакт из Telegram…' : 'Определить через Telegram · 1 тап') +
+        '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 16px;line-height:1.5;">Нажмите кнопку ниже и отправьте свой контакт в Telegram одним касанием — приложение сразу определит ваш номер, подтянет историю визитов и бонусы YClients, а MAYA будет записывать вас без лишних вопросов.</p>' +
+        '<button type="button" class="hero-cta-pill" data-act="tg-link-phone" style="margin-bottom:10px;">' +
+        (state.watchingTgPhone ? 'Ожидаем контакт из Telegram…' : 'Поделиться номером через Telegram') +
         ' <span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></button>' +
-        (state.phoneAuth.watchingTg
-          ? '<div class="mono" style="font-size:10.5px;color:var(--ink-dim);text-align:center;margin-bottom:8px;"><span class="awaiting-pulse-dot"></span>Нажмите «📱 Поделиться номером» внизу чата @malesthetic_bot</div>'
+        (state.watchingTgPhone
+          ? '<div class="mono" style="font-size:10.5px;color:var(--ink-dim);text-align:center;margin-bottom:6px;"><span class="awaiting-pulse-dot"></span>Нажмите «📱 Поделиться номером» внизу экрана в Telegram</div>'
           : '') +
-        '<div class="auth-or-divider"><span class="auth-or-text">или кодом из SMS</span></div>' +
-        renderPhoneVerifyFormHTML(true) +
         '</div></div>'
       );
     }
@@ -4386,11 +4292,14 @@
     );
   }
 
-  // ─── Жидкий индикатор нижнего меню (чёрная капсула + салатовый метабол #DFFF00, 60fps) ───
+  // ─── Жидкий КРУГ нижнего меню (чёрная капсула + салатовый круг #DFFF00 46x46, 60fps как на видео) ───
 
   const navLiquid = {
     dockEl: null,
+    trackEl: null,
     headEl: null,
+    b1El: null,
+    b2El: null,
     tailEl: null,
     rimEl: null,
     tabEls: [],
@@ -4407,7 +4316,7 @@
   };
 
   function easeLiquidNav(x) {
-    // cubic-bezier(0.35, 0, 0.15, 1) — покадровая кривая плавного перетекания без рывков
+    // cubic-bezier(0.32, 0, 0.14, 1) — плавное перетекание жидкого круга без рывков
     if (x <= 0) return 0;
     if (x >= 1) return 1;
     let lo = 0;
@@ -4416,7 +4325,7 @@
     for (let i = 0; i < 20; i++) {
       u = (lo + hi) * 0.5;
       const inv = 1 - u;
-      const bx = 3 * inv * inv * u * 0.35 + 3 * inv * u * u * 0.15 + u * u * u;
+      const bx = 3 * inv * inv * u * 0.32 + 3 * inv * u * u * 0.14 + u * u * u;
       if (bx < x) lo = u;
       else hi = u;
     }
@@ -4424,32 +4333,56 @@
     return 3 * inv * u * u + u * u * u;
   }
 
-  function paintLiquidNavFrame(h, tl, motionIntensity) {
-    navLiquid.headPos = h;
-    navLiquid.tailPos = tl;
-    const gap = Math.abs(h - tl);
-    const stretch = Math.min(1, gap / 0.55);
-    const headScaleY = (1 - 0.06 * stretch).toFixed(4);
-    const tailScaleY = (1 - 0.16 * stretch).toFixed(4);
+  function getLiquidTrackStepPx() {
+    const n = Math.max(2, navLiquid.tabEls.length);
+    const trackW = (navLiquid.trackEl && navLiquid.trackEl.clientWidth) || 292;
+    return Math.max(46, (trackW - 46) / (n - 1));
+  }
+
+  function paintLiquidNavFrame(hSlot, tSlot, motionIntensity, jellyBounce) {
+    navLiquid.headPos = hSlot;
+    navLiquid.tailPos = tSlot;
+    const stepPx = getLiquidTrackStepPx();
+    const hx = hSlot * stepPx;
+    const tx = tSlot * stepPx;
+    const dist = Math.abs(hx - tx);
+    const pinch = Math.min(1, dist / 64);
+
+    // При слиянии в финальной точке круг слегка «пружинит» живой каплей
+    const jx = (1 + (jellyBounce || 0) * 0.06).toFixed(4);
+    const jy = (1 - (jellyBounce || 0) * 0.05).toFixed(4);
+    const b1x = tx + (hx - tx) * 0.67;
+    const b2x = tx + (hx - tx) * 0.34;
+    const midScale = (1 - 0.26 * pinch).toFixed(4);
+    const tailScale = (1 - 0.12 * pinch).toFixed(4);
+
     if (navLiquid.headEl) {
-      navLiquid.headEl.style.transform = 'translate3d(' + (h * 100).toFixed(3) + '%,0,0) scaleY(' + headScaleY + ')';
+      navLiquid.headEl.style.transform = 'translate3d(' + hx.toFixed(2) + 'px,0,0) scale(' + jx + ',' + jy + ')';
+    }
+    if (navLiquid.b1El) {
+      navLiquid.b1El.style.transform = 'translate3d(' + b1x.toFixed(2) + 'px,0,0) scale(' + midScale + ')';
+    }
+    if (navLiquid.b2El) {
+      navLiquid.b2El.style.transform = 'translate3d(' + b2x.toFixed(2) + 'px,0,0) scale(' + midScale + ')';
     }
     if (navLiquid.tailEl) {
-      navLiquid.tailEl.style.transform = 'translate3d(' + (tl * 100).toFixed(3) + '%,0,0) scaleY(' + tailScaleY + ')';
+      navLiquid.tailEl.style.transform = 'translate3d(' + tx.toFixed(2) + 'px,0,0) scale(' + tailScale + ')';
     }
     if (navLiquid.rimEl) {
-      const center = (h + tl) * 0.5;
-      navLiquid.rimEl.style.transform = 'translate3d(' + (center * 100).toFixed(3) + '%,0,0)';
-      navLiquid.rimEl.style.opacity = (0.42 + 0.54 * Math.max(stretch, motionIntensity || 0)).toFixed(3);
+      const centerPx = (hx + tx) * 0.5 + 23 - 29;
+      navLiquid.rimEl.style.transform = 'translate3d(' + centerPx.toFixed(2) + 'px,0,0)';
+      navLiquid.rimEl.style.opacity = (0.45 + 0.52 * Math.max(pinch, motionIntensity || 0)).toFixed(3);
     }
-    const lo = Math.min(h, tl);
-    const hi = Math.max(h, tl) + 1;
+
+    const minX = Math.min(hx, tx) + 4;
+    const maxX = Math.max(hx, tx) + 42;
     const n = navLiquid.tabEls.length;
     for (let i = 0; i < n; i++) {
       const btn = navLiquid.tabEls[i];
       if (!btn) continue;
-      const covered = (i + 0.5) > (lo + 0.12) && (i + 0.5) < (hi - 0.12);
-      btn.style.color = covered ? '#111113' : 'rgba(244, 240, 235, 0.72)';
+      const iconCenter = i * stepPx + 23;
+      const covered = iconCenter >= minX && iconCenter <= maxX;
+      btn.style.color = covered ? '#101012' : 'rgba(244, 240, 235, 0.80)';
     }
   }
 
@@ -4470,38 +4403,41 @@
     const wrap = document.createElement('div');
     wrap.id = 'me-bottom-dock';
     wrap.className = 'bottom-bar-wrap';
-    wrap.style.setProperty('--nav-cols', String(tabs.length));
 
     let tabsButtons = '';
     for (const t of tabs) {
       tabsButtons +=
-        '<button type="button" class="nav-tab" data-act="go-tab" data-tab="' + esc(t.id) + '">' +
+        '<button type="button" class="nav-tab" data-act="go-tab" data-tab="' + esc(t.id) + '" aria-label="' + esc(t.label) + '" title="' + esc(t.label) + '">' +
         navIconSVG(t.icon) +
-        '<span class="nav-tab-label">' + esc(t.label) + '</span>' +
         '</button>';
     }
 
     wrap.innerHTML =
       '<svg class="nav-goo-svg" aria-hidden="true">' +
       '<defs>' +
-      '<filter id="me-nav-goo" x="-25%" y="-90%" width="150%" height="280%" color-interpolation-filters="sRGB">' +
+      '<filter id="me-nav-goo" x="-30%" y="-90%" width="160%" height="280%" color-interpolation-filters="sRGB">' +
       '<feGaussianBlur in="SourceGraphic" stdDeviation="6.5" result="navBlur"></feGaussianBlur>' +
-      '<feColorMatrix in="navBlur" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 22 -11"></feColorMatrix>' +
+      '<feColorMatrix in="navBlur" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 24 -11"></feColorMatrix>' +
       '</filter>' +
       '</defs>' +
       '</svg>' +
       '<div class="nav-rim-track" aria-hidden="true"><div class="nav-rim-glow"></div></div>' +
       '<div class="nav-goo-track" aria-hidden="true">' +
-      '<div class="nav-blob nav-blob-tail"></div>' +
-      '<div class="nav-blob nav-blob-head"></div>' +
+      '<div class="nav-circle nav-circle-tail"></div>' +
+      '<div class="nav-circle nav-circle-b2"></div>' +
+      '<div class="nav-circle nav-circle-b1"></div>' +
+      '<div class="nav-circle nav-circle-head"></div>' +
       '</div>' +
-      '<nav class="bottom-nav" style="--nav-cols:' + tabs.length + ';" aria-label="Основная навигация">' +
+      '<nav class="bottom-nav" aria-label="Основная навигация">' +
       tabsButtons +
       '</nav>';
 
     navLiquid.dockEl = wrap;
-    navLiquid.headEl = wrap.querySelector('.nav-blob-head');
-    navLiquid.tailEl = wrap.querySelector('.nav-blob-tail');
+    navLiquid.trackEl = wrap.querySelector('.nav-goo-track');
+    navLiquid.headEl = wrap.querySelector('.nav-circle-head');
+    navLiquid.b1El = wrap.querySelector('.nav-circle-b1');
+    navLiquid.b2El = wrap.querySelector('.nav-circle-b2');
+    navLiquid.tailEl = wrap.querySelector('.nav-circle-tail');
     navLiquid.rimEl = wrap.querySelector('.nav-rim-glow');
     navLiquid.tabEls = Array.from(wrap.querySelectorAll('.nav-tab'));
     return wrap;
@@ -4522,8 +4458,9 @@
       }
       navLiquid.tabsSig = sig;
       navLiquid.activeIdx = targetIdx;
+      navLiquid.headPos = targetIdx;
+      navLiquid.tailPos = targetIdx;
       buildPersistentBottomDock(tabs);
-      paintLiquidNavFrame(targetIdx, targetIdx, 0);
     }
 
     slotEl.replaceWith(navLiquid.dockEl);
@@ -4542,8 +4479,9 @@
       navLiquid.t0 = 0;
       if (navLiquid.rafId) cancelAnimationFrame(navLiquid.rafId);
 
-      const D = 540;
-      const LAG = 88;
+      const D = 460;
+      const LAG = 95;
+      const SETTLE = 140;
       const step = (now) => {
         if (!navLiquid.t0) navLiquid.t0 = now;
         const ms = now - navLiquid.t0;
@@ -4551,22 +4489,27 @@
         const pt = easeLiquidNav(Math.max(0, Math.min(1, (ms - LAG) / D)));
         const h = navLiquid.fromHead + (navLiquid.toIdx - navLiquid.fromHead) * ph;
         let tl = navLiquid.fromTail + (navLiquid.toIdx - navLiquid.fromTail) * pt;
-        // Ограничиваем максимальный разрыв 0.80 ширины ячейки, чтобы жидкая капля никогда не рвалась пополам даже через 3 вкладки
-        if (Math.abs(h - tl) > 0.80) {
-          tl = h > tl ? (h - 0.80) : (h + 0.80);
+        // Максимальное растяжение жидкой перемычки между двумя кругами — 1.04 шага, чтобы капля тянулась восьмёркой и не рвалась
+        if (Math.abs(h - tl) > 1.04) {
+          tl = h > tl ? (h - 1.04) : (h + 1.04);
         }
         const bell = Math.sin(Math.min(1, ms / (D + LAG)) * Math.PI);
-        paintLiquidNavFrame(h, tl, bell);
-        if (ms < D + LAG) {
+        let jelly = 0;
+        if (ms > D) {
+          const st = Math.min(1, (ms - D) / (LAG + SETTLE));
+          jelly = Math.sin(st * Math.PI * 2) * (1 - st);
+        }
+        paintLiquidNavFrame(h, tl, bell, jelly);
+        if (ms < D + LAG + SETTLE) {
           navLiquid.rafId = requestAnimationFrame(step);
         } else {
           navLiquid.rafId = 0;
-          paintLiquidNavFrame(navLiquid.toIdx, navLiquid.toIdx, 0);
+          paintLiquidNavFrame(navLiquid.toIdx, navLiquid.toIdx, 0, 0);
         }
       };
       navLiquid.rafId = requestAnimationFrame(step);
     } else if (!navLiquid.rafId) {
-      paintLiquidNavFrame(targetIdx, targetIdx, 0);
+      paintLiquidNavFrame(targetIdx, targetIdx, 0, 0);
     }
   }
 
@@ -4691,20 +4634,10 @@
       state.authStatus = 'login';
       render();
     } else if (act === 'open-link-phone') {
-      state.phoneAuth.error = '';
       state.modal = { type: 'link_phone', data: {} };
       render();
     } else if (act === 'tg-link-phone') {
       startTelegramPhoneLinkOneTap();
-    } else if (act === 'phone-send-code') {
-      startPhoneAuthCode();
-    } else if (act === 'phone-verify-code') {
-      verifyPhoneAuthCode(btn.getAttribute('data-link') === '1');
-    } else if (act === 'phone-change-num') {
-      state.phoneAuth.step = 'phone';
-      state.phoneAuth.code = '';
-      state.phoneAuth.error = '';
-      render();
     } else if (act === 'retry-session') {
       bootstrapSession();
     } else if (act === 'ask-logout') {
@@ -5027,20 +4960,6 @@
     } else if (t.id === 'shift-start-inp' && state.ownerShifts.editor) {
       state.ownerShifts.editor.workStart = t.value;
       state.ownerShifts.editor.preview = null;
-    } else if (t.id === 'me-phone-input') {
-      const formatted = formatRuPhoneDisplay(t.value);
-      state.phoneAuth.phone = formatted;
-      state.phoneAuth.error = '';
-      if (t.value !== formatted) t.value = formatted;
-    } else if (t.id === 'me-phone-code-input') {
-      const digitsOnly = String(t.value || '').replace(/\D/g, '').slice(0, 6);
-      state.phoneAuth.code = digitsOnly;
-      state.phoneAuth.error = '';
-      if (t.value !== digitsOnly) t.value = digitsOnly;
-      if (digitsOnly.length === 4 && !state.phoneAuth.busy) {
-        const isLinkMode = Boolean(state.me && state.authStatus === 'authed');
-        verifyPhoneAuthCode(isLinkMode);
-      }
     } else if (t.id === 'shift-end-inp' && state.ownerShifts.editor) {
       state.ownerShifts.editor.workEnd = t.value;
       state.ownerShifts.editor.preview = null;
@@ -5070,12 +4989,6 @@
     if (e.target && e.target.id === 'club-chat-input' && e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       sendChatMessage();
-    } else if (e.target && e.target.id === 'me-phone-input' && e.key === 'Enter') {
-      e.preventDefault();
-      startPhoneAuthCode();
-    } else if (e.target && e.target.id === 'me-phone-code-input' && e.key === 'Enter') {
-      e.preventDefault();
-      verifyPhoneAuthCode(Boolean(state.me && state.authStatus === 'authed'));
     }
   });
 

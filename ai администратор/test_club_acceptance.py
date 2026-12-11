@@ -1346,6 +1346,18 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(me_owner["role"], "owner")
         self.assertTrue(me_owner["phone_linked"])
 
+        # D) VAPID public key derivation from a .pem file path (как на боевом сервере /opt/barbershop-bot/vapid_private.pem)
+        with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False, encoding="utf-8") as tf:
+            tf.write(self.vapid_pem)
+            pem_path = tf.name
+        try:
+            pub_from_path = self.club_api.derive_vapid_public_key_b64url(pem_path)
+            pub_from_inline = self.club_api.derive_vapid_public_key_b64url(self.vapid_pem)
+            self.assertTrue(len(pub_from_path) >= 85)
+            self.assertEqual(pub_from_path, pub_from_inline)
+        finally:
+            os.unlink(pem_path)
+
 
 if __name__ == "__main__":
     unittest.main()

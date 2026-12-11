@@ -979,13 +979,25 @@ def calculate_period_finance(
 
 def derive_vapid_public_key_b64url(private_key_raw: str) -> str:
     """Извлекает публичный VAPID-ключ (uncompressed P-256, 65 байт, base64url без '=')
-    напрямую из серверного приватного VAPID-ключа (PEM или raw base64url)."""
+    напрямую из серверного приватного VAPID-ключа (путь к .pem-файлу, PEM-текст или raw base64url)."""
+    import os as _os
     explicit = (getattr(config, "WEBPUSH_VAPID_PUBLIC_KEY", None) or "").strip()
     if explicit:
         return explicit
     raw = (private_key_raw or "").strip()
     if not raw:
+        default_pem = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "vapid_private.pem")
+        if _os.path.isfile(default_pem):
+            raw = default_pem
+    if not raw:
         return ""
+    if "BEGIN" not in raw and ("\n" not in raw) and _os.path.isfile(raw):
+        try:
+            with open(raw, "r", encoding="utf-8") as vf:
+                raw = vf.read().strip()
+        except Exception as read_exc:
+            logger.error("Failed reading VAPID PEM file %s: %s", raw, read_exc)
+            return ""
     try:
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import ec
@@ -3021,7 +3033,12 @@ def register_club_routes(
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         pub_key = derive_vapid_public_key_b64url(vapid_private_key)
-        return _json_response({"ok": bool(pub_key), "public_key": pub_key})
+        if not pub_key:
+            return _json_response(
+                {"ok": False, "error": "vapid_not_configured", "message": "Серверный VAPID-ключ Web Push не найден."},
+                status=503,
+            )
+        return _json_response({"ok": True, "public_key": pub_key})
 
     async def push_handler(request: web.Request) -> web.Response:
         body = await _read_payload(request)

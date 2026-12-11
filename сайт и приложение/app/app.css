@@ -2160,22 +2160,25 @@ a {
   flex-shrink: 0;
 }
 
-/* ─── Нижнее меню: чёрная капсула + жидкий салатовый метабол #DFFF00 как на видео ─── */
+/* ─── Нижнее меню: чёрная капсула + жидкий анимированный салатовый КРУГ #DFFF00 как на видео ─── */
 
 .bottom-bar-wrap {
   position: absolute;
-  left: 14px;
-  right: 14px;
+  left: 50%;
+  right: auto;
   bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)));
+  transform: translate3d(-50%, 0, 0);
+  -webkit-transform: translate3d(-50%, 0, 0);
+  width: min(348px, calc(100% - 28px));
+  height: 60px;
+  padding: 6px;
+  box-sizing: border-box;
   z-index: 30;
-  background: #111113;
+  background: #101012;
   border: 1px solid rgba(255, 255, 255, 0.09);
   border-radius: 999px;
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  padding: 5px;
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   overflow: hidden;
-  -webkit-transform: translateZ(0);
-  transform: translateZ(0);
 }
 
 .app-shell.kbd-open .bottom-bar-wrap {
@@ -2189,7 +2192,7 @@ a {
   pointer-events: none;
 }
 
-/* Салатовый отсвет по нижнему бортику чёрной капсулы (как на видео) */
+/* Салатовый отсвет по нижнему бортику чёрной капсулы прямо под кругом (как на видео) */
 .nav-rim-track {
   position: absolute;
   inset: 0;
@@ -2201,14 +2204,14 @@ a {
 
 .nav-rim-glow {
   position: absolute;
-  left: 0;
-  bottom: -8px;
-  width: calc(100% / var(--nav-cols, 4));
-  height: 18px;
-  background: radial-gradient(ellipse at 50% 100%, rgba(223, 255, 0, 0.90) 0%, rgba(223, 255, 0, 0) 72%);
-  filter: blur(4px);
-  -webkit-filter: blur(4px);
-  opacity: 0.44;
+  left: 6px;
+  bottom: -6px;
+  width: 58px;
+  height: 15px;
+  background: radial-gradient(ellipse at 50% 100%, rgba(223, 255, 0, 0.94) 0%, rgba(223, 255, 0, 0) 72%);
+  filter: blur(3.5px);
+  -webkit-filter: blur(3.5px);
+  opacity: 0.48;
   will-change: transform, opacity;
   pointer-events: none;
 }
@@ -2216,28 +2219,26 @@ a {
 .bottom-nav {
   position: relative;
   z-index: 2;
-  display: grid;
-  grid-template-columns: repeat(var(--nav-cols, 4), minmax(0, 1fr));
+  width: 100%;
+  height: 46px;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
 }
 
-/* Жидкий gooey-слой с двумя блобами (head + tail), растягивающимися каплей при переходе */
+/* Жидкий gooey-слой с круглыми блобами (46x46 круг + перемычки капли), перетекающими между иконками */
 .nav-goo-track {
   position: absolute;
-  inset: 5px;
+  inset: 6px;
   pointer-events: none;
   z-index: 1;
   filter: url(#me-nav-goo);
   -webkit-filter: url(#me-nav-goo);
 }
 
-.nav-blob {
+.nav-circle {
   position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: calc(100% / var(--nav-cols, 4));
-  border-radius: 999px;
+  border-radius: 50%;
   background: #DFFF00;
   will-change: transform;
   backface-visibility: hidden;
@@ -2245,33 +2246,61 @@ a {
   transform-origin: 50% 50%;
 }
 
+.nav-circle-head {
+  top: 0;
+  left: 0;
+  width: 46px;
+  height: 46px;
+}
+
+.nav-circle-b1 {
+  top: 7px;
+  left: 7px;
+  width: 32px;
+  height: 32px;
+}
+
+.nav-circle-b2 {
+  top: 8px;
+  left: 8px;
+  width: 30px;
+  height: 30px;
+}
+
+.nav-circle-tail {
+  top: 3px;
+  left: 3px;
+  width: 40px;
+  height: 40px;
+}
+
 @keyframes meNavIconPop {
   0% { transform: scale(1); }
-  34% { transform: scale(0.85); }
-  70% { transform: scale(1.14); }
+  34% { transform: scale(0.84); }
+  70% { transform: scale(1.15); }
   100% { transform: scale(1); }
 }
 
 .nav-tab {
   position: relative;
   z-index: 2;
-  height: 42px;
-  padding: 2px;
-  border-radius: 999px;
+  width: 46px;
+  height: 46px;
+  padding: 0;
+  border-radius: 50%;
+  flex-shrink: 0;
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 3px;
-  color: rgba(244, 240, 235, 0.72);
+  color: rgba(244, 240, 235, 0.80);
   -webkit-tap-highlight-color: transparent;
 }
 
 .nav-tab svg {
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   stroke: currentColor;
-  stroke-width: 1.65;
+  stroke-width: 1.75;
   fill: none;
   flex-shrink: 0;
 }
@@ -2280,89 +2309,8 @@ a {
   animation: meNavIconPop 0.42s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.nav-tab-label {
-  font-family: var(--font-sans);
-  font-size: 8px;
-  font-weight: 500;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  white-space: nowrap;
-  line-height: 1.1;
-}
-
 .nav-tab.active {
-  color: #111113;
-}
-
-.nav-tab.active .nav-tab-label {
-  font-weight: 600;
-}
-
-/* ─── Вход по номеру телефона и подтверждение номера в 1 касание ────────────── */
-
-.auth-or-divider {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin: 14px 4px;
-}
-
-.auth-or-divider::before,
-.auth-or-divider::after {
-  content: "";
-  flex: 1;
-  height: 1px;
-  background: var(--line-strong);
-}
-
-.auth-or-text {
-  font-family: var(--font-mono);
-  font-size: 9px;
-  letter-spacing: 0.18em;
-  text-transform: uppercase;
-  color: var(--ink-dim);
-  white-space: nowrap;
-}
-
-.phone-auth-card {
-  border-radius: 22px;
-  background: rgba(255, 255, 255, 0.36);
-  border: 1px solid var(--line-strong);
-  padding: 16px 17px;
-  margin-bottom: 14px;
-}
-
-.phone-input-row {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-}
-
-.phone-field-pill {
-  width: 100%;
-  min-height: 48px;
-  border-radius: 999px;
-  border: 1px solid var(--line-strong);
-  background: rgba(255, 255, 255, 0.68);
-  padding: 0 18px;
-  font-family: var(--font-mono);
-  font-size: 16px;
-  font-weight: 500;
-  color: var(--ink-strong);
-  text-align: center;
-  outline: none;
-  box-sizing: border-box;
-}
-
-.phone-field-pill:focus {
-  border-color: var(--ink-strong);
-  background: rgba(255, 255, 255, 0.90);
-}
-
-.phone-code-pill {
-  letter-spacing: 0.34em;
-  font-size: 19px;
-  font-weight: 600;
+  color: #101012;
 }
 
 @keyframes meAwaitPulse {

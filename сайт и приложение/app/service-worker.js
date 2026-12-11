@@ -7,19 +7,19 @@
  * 3. Web Push открывает актуальное расписание мастера в /app/?tab=schedule.
  */
 
-const SHELL_CACHE = 'me-app-shell-v11';
+const SHELL_CACHE = 'me-app-shell-v12';
 const SHELL_ASSETS = [
   '/app/',
   '/app/index.html',
-  '/app/manifest.json?v=11',
-  '/app/fonts.css?v=11',
-  '/app/app.css?v=11',
-  '/app/qrcode.js?v=11',
-  '/app/app.js?v=11',
-  '/app/icons/icon.svg?v=11',
-  '/app/icons/icon-192.png?v=11',
-  '/app/icons/icon-512.png?v=11',
-  '/app/icons/apple-touch-icon.png?v=11',
+  '/app/manifest.json?v=12',
+  '/app/fonts.css?v=12',
+  '/app/app.css?v=12',
+  '/app/qrcode.js?v=12',
+  '/app/app.js?v=12',
+  '/app/icons/icon.svg?v=12',
+  '/app/icons/icon-192.png?v=12',
+  '/app/icons/icon-512.png?v=12',
+  '/app/icons/apple-touch-icon.png?v=12',
 ];
 
 function isSensitiveOrApiRequest(request, url) {
@@ -98,25 +98,40 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first для оболочки: всегда свежая сборка при наличии сети, офлайн-фолбэк на кэш оболочки
-  event.respondWith(
-    fetch(req)
+  // Stale-While-Revalidate + короткий таймаут сети (3.5с): установленное приложение открывается
+  // мгновенно даже без VPN или при переключении сотовой сети, а обновление подтягивается в фоне.
+  const fetchWithTimeout = () => {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
+    return fetch(req, ctrl ? { signal: ctrl.signal } : undefined)
       .then((res) => {
+        if (timer) clearTimeout(timer);
         if (res && res.ok && res.type === 'basic') {
           const copy = res.clone();
           caches.open(SHELL_CACHE).then((cache) => cache.put(req, copy)).catch(() => null);
         }
         return res;
       })
-      .catch(() =>
-        caches.match(req).then((hit) => {
-          if (hit) return hit;
-          if (req.mode === 'navigate') {
-            return caches.match('/app/index.html') || caches.match('/app/');
-          }
-          return Response.error();
-        })
-      )
+      .catch((err) => {
+        if (timer) clearTimeout(timer);
+        throw err;
+      });
+  };
+
+  event.respondWith(
+    caches.match(req).then((cachedHit) => {
+      const netPromise = fetchWithTimeout();
+      if (cachedHit) {
+        netPromise.catch(() => null);
+        return cachedHit;
+      }
+      return netPromise.catch(() => {
+        if (req.mode === 'navigate') {
+          return caches.match('/app/index.html').then((idx) => idx || caches.match('/app/'));
+        }
+        return Response.error();
+      });
+    })
   );
 });
 

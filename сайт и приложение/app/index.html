@@ -13,13 +13,13 @@
   <meta name="format-detection" content="telephone=no">
   <title>Мужская Эстетика</title>
 
-  <link rel="manifest" href="/app/manifest.json?v=11">
-  <link rel="icon" type="image/svg+xml" href="/app/icons/icon.svg?v=11">
-  <link rel="icon" type="image/png" sizes="192x192" href="/app/icons/icon-192.png?v=11">
-  <link rel="apple-touch-icon" sizes="180x180" href="/app/icons/apple-touch-icon.png?v=11">
+  <link rel="manifest" href="/app/manifest.json?v=12">
+  <link rel="icon" type="image/svg+xml" href="/app/icons/icon.svg?v=12">
+  <link rel="icon" type="image/png" sizes="192x192" href="/app/icons/icon-192.png?v=12">
+  <link rel="apple-touch-icon" sizes="180x180" href="/app/icons/apple-touch-icon.png?v=12">
 
-  <link rel="stylesheet" href="/app/fonts.css?v=11">
-  <link rel="stylesheet" href="/app/app.css?v=11">
+  <link rel="stylesheet" href="/app/fonts.css?v=12">
+  <link rel="stylesheet" href="/app/app.css?v=12">
 
   <script>
     // Замер полной высоты экрана от края до края (включая нижнюю safe-area на iPhone Pro Max)
@@ -81,8 +81,11 @@
           if (!force && now - lastCheck < 15000) return;
           lastCheck = now;
           checking = true;
-          fetch(docUrl + '?_v=' + now, { method: 'HEAD', cache: 'no-store' })
+          var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          var tmr = ctrl ? setTimeout(function () { ctrl.abort(); }, 4000) : null;
+          fetch(docUrl + '?_v=' + now, { method: 'HEAD', cache: 'no-store', signal: ctrl ? ctrl.signal : undefined })
             .then(function (r) {
+              if (tmr) clearTimeout(tmr);
               checking = false;
               if (!r || !r.ok) return;
               var t = readTag(r);
@@ -93,7 +96,7 @@
                 location.reload();
               }
             })
-            .catch(function () { checking = false; });
+            .catch(function () { if (tmr) clearTimeout(tmr); checking = false; });
         }
         checkDeploy(true);
         document.addEventListener('visibilitychange', function () { if (!document.hidden) checkDeploy(false); });
@@ -107,7 +110,7 @@
   <div id="me-bg" aria-hidden="true"></div>
   <div id="app" aria-live="polite"></div>
 
-  <script src="/app/qrcode.js?v=11"></script>
-  <script src="/app/app.js?v=11"></script>
+  <script src="/app/qrcode.js?v=12"></script>
+  <script src="/app/app.js?v=12"></script>
 </body>
 </html>
