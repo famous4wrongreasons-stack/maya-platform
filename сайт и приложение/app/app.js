@@ -1,18 +1,14 @@
-/* app.js — Мобильное PWA-приложение «Мужская Эстетика» (/app/)
+/* app.js — Единое мобильное PWA-приложение «Мужская Эстетика» (/app/)
  *
- * Визуальная архитектура: оригинальное старое приложение MAYA (AuroraShell,
- * жидкое стекло Glass / ATile, переключатель День/Ночь ☀/☾, центрированный знак
- * |M| + МУЖСКАЯ ЭСТЕТИКА, тонкие заголовки Montserrat 200, стеклянная кнопка BookBtn,
- * объёмные 3D squircle-плитки, пошаговый BookingShell с месячной сеткой календаря
- * ABookDate и слотами ABookTime, журнальная сетка расписания по часам ALiveSchedule,
- * аналитика руководителя ALivePanel и парящий док AuroraTab со скользящей капсулой),
- * выполненное строго в палитре и шрифтах сайта https://malesthetic.pro/.
- *
- * Интеграции и правила:
- * - В обычном браузере показывается только экран установки (Android / iOS / Desktop QR).
- * - Установленный режим: display-mode: standalone или navigator.standalone === true.
- * - Вход через @malesthetic_bot; роль определяется только сервером (guest | master | owner).
- * - Филиал YClients 503759, Ставрополь, ул. Лермонтова, 343, 10:00–21:00, Europe/Moscow, ₽.
+ * Архитектура:
+ * - Единое приложение для всех ролей в эталонном светлом дизайне MAYA
+ *   в палитре и шрифтах сайта https://malesthetic.pro/ (#D6D6D4, #242424, #181818, #DFFF00,
+ *   Montserrat + IBM Plex Mono), растянутое на 100% физического экрана от края до края
+ *   без нижней чёрной полосы на всех моделях iPhone (включая iPhone 17 Pro Max) и Android.
+ * - Гость: Запись, Моя карта, Чат.
+ * - Мастер: те же единые разделы + личный График (в привычной сетке YClients + досье + Push) и Зарплата.
+ * - Руководитель: полный доступ ко всему — единые разделы + многоколоночная сетка YClients по всем мастерам
+ *   и личному приёму, Обзор (выручка и загрузка), Зарплаты (Чт–Ср + личная выручка отдельно от ФОТ) и Смены.
  */
 (function () {
   'use strict';
@@ -21,7 +17,6 @@
   const MAIN_SITE_URL = 'https://malesthetic.pro/';
   const BOT_USERNAME = 'malesthetic_bot';
   const STORAGE_KEYS = {
-    theme: 'me_app_theme_v1',
     token: 'me_club_session_token_v1',
     loginPending: 'me_club_login_pending_v1',
     chatDraft: 'me_club_chat_draft_v1',
@@ -31,6 +26,7 @@
 
   const API_URL = window.__CLUB_API_URL || '/app/api-proxy.php';
 
+  // Единая нижняя навигация: базовое приложение у всех одно, у мастеров добавлены График и Зарплата, у руководителя — полный доступ
   const ROLE_TABS = {
     guest: [
       { id: 'book', label: 'Запись', icon: 'calendar' },
@@ -38,16 +34,24 @@
       { id: 'chat', label: 'Чат', icon: 'chat' },
     ],
     master: [
-      { id: 'schedule', label: 'Расписание', icon: 'clock' },
+      { id: 'book', label: 'Запись', icon: 'calendar' },
+      { id: 'schedule', label: 'График', icon: 'clock' },
       { id: 'salary', label: 'Зарплата', icon: 'ruble' },
-      { id: 'notifications', label: 'Уведомления', icon: 'bell' },
+      { id: 'card', label: 'Моя карта', icon: 'card' },
     ],
     owner: [
+      { id: 'book', label: 'Запись', icon: 'calendar' },
+      { id: 'schedule', label: 'График', icon: 'clock' },
       { id: 'overview', label: 'Обзор', icon: 'chart' },
-      { id: 'schedule', label: 'Расписание', icon: 'clock' },
       { id: 'salaries', label: 'Зарплаты', icon: 'ruble' },
       { id: 'shifts', label: 'Смены', icon: 'shifts' },
     ],
+  };
+
+  const ROLE_ALLOWED_VIEWS = {
+    guest: ['book', 'card', 'chat'],
+    master: ['book', 'schedule', 'salary', 'card', 'chat', 'notifications'],
+    owner: ['book', 'schedule', 'overview', 'salaries', 'shifts', 'card', 'chat', 'notifications'],
   };
 
   const ROLE_TITLES = {
@@ -55,6 +59,14 @@
     master: 'Мастер',
     owner: 'Руководитель',
   };
+
+  const STAFF_CATALOG = [
+    { id: 1461615, name: 'Стас Мосин', short: 'Стас', rank: 'Топ-мастер', initials: 'СМ' },
+    { id: 1460233, name: 'Илья Третьяков', short: 'Илья', rank: 'Топ-мастер', initials: 'ИТ' },
+    { id: 1461618, name: 'Алексей Дарма', short: 'Алексей', rank: 'Старший мастер', initials: 'АД' },
+    { id: 1461621, name: 'Максим Чурсинов', short: 'Максим', rank: 'Старший мастер', initials: 'МЧ' },
+    { id: 3278920, name: 'Александр Киянский', short: 'Александр', rank: 'Старший мастер', initials: 'АК' },
+  ];
 
   const MASTER_PHOTOS_BY_ID = {
     1461615: 'https://malesthetic.pro/app/stas-photo.jpg',
@@ -64,7 +76,14 @@
     3278920: 'https://malesthetic.pro/app/alexander-photo.jpg',
   };
 
-  const DONUT_PALETTE = ['#DFFF00', '#F4F0EB', '#B7B7B2', '#7E7E79', '#4B4B48'];
+  const DONUT_PALETTE = ['#181818', '#DFFF00', '#6E6E6A', '#9E9E99', '#BDBDB8'];
+
+  const HOME_SERVICE_CHIPS = [
+    { key: 'haircut', label: 'Стрижка' },
+    { key: 'beard', label: 'Борода' },
+    { key: 'care', label: 'Уход' },
+    { key: 'camo', label: 'Камуфляж' },
+  ];
 
   const SERVICE_CATEGORIES = [
     { key: 'all', label: 'Все' },
@@ -75,11 +94,16 @@
   ];
 
   const RU_MONTHS_SHORT = ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+  const RU_MONTHS_GEN = [
+    'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
+    'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря',
+  ];
   const RU_MONTHS_FULL = [
     'Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь',
     'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь',
   ];
   const RU_DOW_SHORT = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'];
+  const RU_DOW_FULL = ['воскресенье', 'понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота'];
   const RU_CAL_HEAD = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
 
   function matchesServiceCategory(title, catKey) {
@@ -92,10 +116,18 @@
     return true;
   }
 
-  // Фирменная монограмма |M| с главного сайта malesthetic.pro
+  function shortServiceLabel(s) {
+    return String(s || '')
+      .replace('Мужская стрижка', 'Мужская')
+      .replace('Детская стрижка', 'Детская')
+      .replace('Моделирование бороды', 'Борода')
+      .replace('Восковая коррекция', 'Воск');
+  }
+
+  // Фирменная монограмма |M| с сайта malesthetic.pro
   function monogramSVG(color, size) {
     const fill = color || 'currentColor';
-    const px = size || 28;
+    const px = size || 24;
     return (
       '<svg class="brand-monogram" width="' + px + '" height="' + px + '" viewBox="290 330 458 380" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
       '<g fill="' + fill + '">' +
@@ -107,15 +139,16 @@
     );
   }
 
-  // Линейные иконки старого приложения MAYA
   function navIconSVG(name) {
     switch (name) {
       case 'calendar':
-        return '<svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="16" rx="3"/><path d="M3.5 9.5h17M8 3v4M16 3v4"/></svg>';
+        return '<svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="16" rx="3"/><path d="M3.5 9.5h17M8 3v4M16 3v4M12 13v4M10 15h4"/></svg>';
       case 'card':
         return '<svg viewBox="0 0 24 24"><rect x="3" y="5.5" width="18" height="13" rx="2.5"/><path d="M3 10h18M7 14.5h4.5"/></svg>';
       case 'chat':
-        return '<svg viewBox="0 0 24 24"><path d="M21 11.5a8.5 8.5 0 0 1-12.3 7.6L3 21l1.9-5.7A8.5 8.5 0 1 1 21 11.5z"/></svg>';
+        return '<svg viewBox="0 0 24 24"><path d="M21 11.5a8.5 8.5 0 0 1-12.3 7.6L3 21l1.9-5.7A8.5 8.5 0 1 1 21 11.5z"/><path d="M8.5 11.5h7M8.5 14.5h4.5"/></svg>';
+      case 'chat-fab':
+        return '<svg viewBox="0 0 24 24"><path d="M4.5 5.5h15v10.5H9.5L5 19.5V16H4.5z" stroke-linejoin="round"/></svg>';
       case 'clock':
         return '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.8"/><path d="M12 7.2v5l3.4 2"/></svg>';
       case 'ruble':
@@ -126,116 +159,25 @@
         return '<svg viewBox="0 0 24 24"><path d="M4 19.5h16M7.5 19.5v-6.5M12 19.5V7.5M16.5 19.5v-9"/></svg>';
       case 'shifts':
         return '<svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="17" r="2"/></svg>';
+      case 'user':
+        return '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.8"/><path d="M4.8 19.8c1.6-3.8 12.8-3.8 14.4 0"/></svg>';
+      case 'bag':
+        return '<svg viewBox="0 0 24 24"><path d="M6.2 8.2h11.6l-1 11.8H7.2l-1-11.8z"/><path d="M9 8.2a3 3 0 0 1 6 0"/></svg>';
+      case 'gift':
+        return '<svg viewBox="0 0 24 24"><rect x="3.5" y="9" width="17" height="11.5" rx="2"/><path d="M12 9v11.5M3.5 13h17M12 9H8.5a2.3 2.3 0 1 1 0-4.6C10.8 4.4 12 9 12 9zm0 0h3.5a2.3 2.3 0 1 0 0-4.6C13.2 4.4 12 9 12 9z"/></svg>';
       case 'pin':
-        return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.8c3.8-4.3 6.8-7.4 6.8-10.7a6.8 6.8 0 1 0-13.6 0c0 3.3 3 6.4 6.8 10.7z"/><circle cx="12" cy="10" r="2.4"/></svg>';
+        return '<svg viewBox="0 0 24 24"><path d="M12 20.8c3.8-4.3 6.8-7.4 6.8-10.7a6.8 6.8 0 1 0-13.6 0c0 3.3 3 6.4 6.8 10.7z"/><circle cx="12" cy="10" r="2.4"/></svg>';
       case 'phone':
         return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6.3 3.5h3l1.4 3.9-1.9 1.5a10.8 10.8 0 0 0 4.9 4.9l1.5-1.9 3.9 1.4v3c0 1-.8 1.7-1.8 1.6-6.5-.9-14.2-8.6-14.4-15.1-.1-1 .7-1.8 1.7-1.8z"/></svg>';
       case 'globe':
         return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.8"/><path d="M3.3 12h17.4"/><path d="M12 3.3c2.5 2.6 3.8 5.7 3.8 8.7s-1.3 6.1-3.8 8.7c-2.5-2.6-3.8-5.7-3.8-8.7s1.3-6.1 3.8-8.7z"/></svg>';
-      case 'chat-sm':
-        return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.5 8.5 0 0 1-12.3 7.6L3 21l1.9-5.7A8.5 8.5 0 1 1 21 11.5z"/></svg>';
       case 'arrow':
-        return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>';
+        return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>';
       case 'check':
-        return '<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+        return '<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
       default:
         return '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>';
     }
-  }
-
-  // Объёмные 3D squircle-плитки старого приложения MAYA в палитре сайта (#242424 / #D2D2D2 / #F4F0EB / #DFFF00)
-  function squircleArtSVG(kind, badgeText) {
-    if (kind === 'card') {
-      return (
-        '<svg viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
-        '<g class="squircle-bob">' +
-        '<rect x="20" y="34" width="80" height="52" rx="11" transform="rotate(-7 60 60)" fill="#D2D2D2" stroke="rgba(255,255,255,0.65)" stroke-width="1"/>' +
-        '<rect x="27" y="43" width="18" height="13" rx="3.5" transform="rotate(-7 36 49)" fill="#242424"/>' +
-        '<rect x="29" y="67" width="38" height="4.5" rx="2.2" transform="rotate(-7 48 69)" fill="#242424" opacity="0.72"/>' +
-        '<rect x="30" y="75" width="24" height="3.5" rx="1.7" transform="rotate(-7 42 77)" fill="#242424" opacity="0.4"/>' +
-        '<circle cx="84" cy="46" r="11" fill="#DFFF00"/>' +
-        '<text x="84" y="49.5" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="8.5" font-weight="600" fill="#141414">5%</text>' +
-        '</g>' +
-        '<path class="squircle-spark" d="M92 22l2 5 5 2-5 2-2 5-2-5-5-2 5-2z" fill="#DFFF00"/>' +
-        '</svg>'
-      );
-    }
-    if (kind === 'shop') {
-      return (
-        '<svg viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
-        '<g class="squircle-bob">' +
-        '<path d="M45 45V38a15 15 0 0 1 30 0v7" fill="none" stroke="#F4F0EB" stroke-width="3.2" stroke-linecap="round"/>' +
-        '<rect x="29" y="43" width="62" height="52" rx="13" fill="#26262B" stroke="rgba(244,240,235,0.28)" stroke-width="1.2"/>' +
-        '<rect x="29" y="59" width="62" height="8" fill="#DFFF00"/>' +
-        '<rect x="56" y="43" width="8" height="52" fill="#D2D2D2" opacity="0.88"/>' +
-        '<circle cx="60" cy="63" r="6.5" fill="#141414" stroke="#DFFF00" stroke-width="2"/>' +
-        '</g>' +
-        '</svg>'
-      );
-    }
-    if (kind === 'chat') {
-      return (
-        '<svg viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
-        '<g class="squircle-bob">' +
-        '<rect x="22" y="30" width="58" height="38" rx="14" fill="#2A2A30" stroke="rgba(244,240,235,0.24)" stroke-width="1.1"/>' +
-        '<rect x="33" y="43" width="32" height="4" rx="2" fill="#F4F0EB" opacity="0.78"/>' +
-        '<rect x="33" y="51" width="22" height="4" rx="2" fill="#F4F0EB" opacity="0.42"/>' +
-        '<path d="M42 54h44a13 13 0 0 1 13 13v11a13 13 0 0 1-13 13H61l-12 9 2-9h-9a13 13 0 0 1-13-13V67a13 13 0 0 1 13-13z" fill="#D2D2D2"/>' +
-        '<circle cx="56" cy="72.5" r="3" fill="#242424"/>' +
-        '<circle cx="66" cy="72.5" r="3" fill="#242424"/>' +
-        '<circle cx="76" cy="72.5" r="3" fill="#242424"/>' +
-        '</g>' +
-        '<circle class="squircle-pulse" cx="92" cy="33" r="6.5" fill="#DFFF00"/>' +
-        '</svg>'
-      );
-    }
-    if (kind === 'radar') {
-      const lbl = esc(badgeText || 'ДЕНЬ');
-      return (
-        '<svg viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
-        '<circle cx="60" cy="54" r="31" fill="none" stroke="rgba(244,240,235,0.14)" stroke-width="1.2"/>' +
-        '<circle cx="60" cy="54" r="20" fill="none" stroke="rgba(244,240,235,0.22)" stroke-width="1.2"/>' +
-        '<g class="squircle-radar">' +
-        '<path d="M60 54 L60 23 A31 31 0 0 1 87 39 Z" fill="rgba(223,255,0,0.24)"/>' +
-        '<line x1="60" y1="54" x2="60" y2="23" stroke="#DFFF00" stroke-width="2" stroke-linecap="round"/>' +
-        '</g>' +
-        '<circle cx="60" cy="54" r="4.5" fill="#DFFF00"/>' +
-        '<rect x="26" y="89" width="68" height="17" rx="8.5" fill="rgba(255,255,255,0.08)" stroke="rgba(244,240,235,0.18)" stroke-width="0.9"/>' +
-        '<text x="60" y="100.5" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="8.5" font-weight="600" fill="#F4F0EB">' + lbl + '</text>' +
-        '</svg>'
-      );
-    }
-    // payout / analytics bars
-    const pLbl = esc(badgeText || 'ЧТ–СР');
-    return (
-      '<svg viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">' +
-      '<rect x="27" y="56" width="12" height="24" rx="4" fill="#D2D2D2" opacity="0.42"/>' +
-      '<rect x="45" y="46" width="12" height="34" rx="4" fill="#D2D2D2" opacity="0.66"/>' +
-      '<rect x="63" y="37" width="12" height="43" rx="4" fill="#F4F0EB" opacity="0.88"/>' +
-      '<rect x="81" y="26" width="12" height="54" rx="4" fill="#DFFF00"/>' +
-      '<circle class="squircle-pulse" cx="87" cy="21" r="4" fill="#DFFF00"/>' +
-      '<rect x="24" y="89" width="72" height="17" rx="8.5" fill="rgba(255,255,255,0.08)" stroke="rgba(244,240,235,0.18)" stroke-width="0.9"/>' +
-      '<text x="60" y="100.5" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="8.5" font-weight="600" fill="#F4F0EB">' + pLbl + '</text>' +
-      '</svg>'
-    );
-  }
-
-  function renderSquircleTile(opts) {
-    const tone = opts.tone || 'tone-obsidian';
-    const delay = opts.delay || '0s';
-    const extraAttrs = opts.attrs || '';
-    return (
-      '<button type="button" class="squircle-item" data-act="' + esc(opts.act) + '" ' + extraAttrs + '>' +
-      '<span class="squircle-frame">' +
-      '<span class="squircle-core ' + esc(tone) + '">' +
-      squircleArtSVG(opts.kind, opts.badge) +
-      '<span class="squircle-sheen"></span>' +
-      '<span class="squircle-sweep" style="animation-delay:' + esc(delay) + ';"></span>' +
-      '</span>' +
-      '</span>' +
-      '<span class="squircle-caption">' + esc(opts.caption) + '</span>' +
-      '</button>'
-    );
   }
 
   function esc(val) {
@@ -262,6 +204,12 @@
     const d = parseISODate(iso);
     if (!d) return String(iso || '');
     return d.getDate() + ' ' + RU_MONTHS_SHORT[d.getMonth()] + ' ' + d.getFullYear();
+  }
+
+  function fmtDateJournalHeader(iso) {
+    const d = parseISODate(iso);
+    if (!d) return String(iso || '');
+    return d.getDate() + ' ' + RU_MONTHS_GEN[d.getMonth()] + ', ' + RU_DOW_FULL[d.getDay()];
   }
 
   function fmtDateShort(iso) {
@@ -349,6 +297,14 @@
     return clean.split(/\s+/)[0];
   }
 
+  function recWord(n) {
+    const a = Math.abs(n) % 10;
+    const b = Math.abs(n) % 100;
+    if (a === 1 && b !== 11) return 'запись';
+    if (a >= 2 && a <= 4 && (b < 12 || b > 14)) return 'записи';
+    return 'записей';
+  }
+
   function newReqId(prefix) {
     const arr = new Uint8Array(12);
     if (window.crypto && window.crypto.getRandomValues) {
@@ -376,27 +332,6 @@
     } catch (_e) {}
   }
 
-  // ─── Тема День / Ночь (ThemeToggle из старого приложения) ─────────────────
-
-  function detectInitialTheme() {
-    const saved = safeStorageGet(STORAGE_KEYS.theme);
-    if (saved === 'light' || saved === 'dark') return saved;
-    const attr = document.documentElement.getAttribute('data-theme');
-    return attr === 'light' ? 'light' : 'dark';
-  }
-
-  function applyThemeToDOM(theme) {
-    const next = theme === 'light' ? 'light' : 'dark';
-    const bgHex = next === 'light' ? '#D6D6D4' : '#08080A';
-    document.documentElement.setAttribute('data-theme', next);
-    document.documentElement.style.background = bgHex;
-    const tc = document.getElementById('me-theme-color');
-    if (tc) tc.setAttribute('content', bgHex);
-    const cs = document.getElementById('me-color-scheme');
-    if (cs) cs.setAttribute('content', next);
-    safeStorageSet(STORAGE_KEYS.theme, next);
-  }
-
   // ─── Определение standalone-режима и платформы установки ──────────────────
 
   function isStandaloneMode() {
@@ -422,14 +357,9 @@
   // ─── Глобальное состояние приложения ──────────────────────────────────────
 
   const state = {
-    theme: detectInitialTheme(),
     standalone: isStandaloneMode(),
     installPlatform: detectInstallPlatform(),
     keyboardOpen: false,
-    navPopTab: '',
-    navShrunk: false,
-    scrolledTop: false,
-    scrolledMore: false,
 
     authStatus: 'checking', // checking | login | polling | expired | authed | error
     authError: '',
@@ -442,13 +372,16 @@
     toast: null,
     modal: null,
 
-    // Гость: запись в 3 нажатия + пошаговый BookingShell старого приложения
+    // Единый главный экран + запись в 3 нажатия
     booking: {
       wizardOpen: false,
-      step: 1, // 1: мастер, 2: услуга, 3: дата/время, 4: подтверждено
+      showAllMastersOnHome: false,
+      nearestLabel: '',
+      nearestLoading: false,
+      step: 1,
       multiMode: false,
       serviceCategory: 'all',
-      calendarOpen: true,
+      calendarOpen: false,
       calendarMonth: todayMoscowISO().slice(0, 7),
       masters: [],
       mastersLoading: false,
@@ -469,7 +402,7 @@
       rescheduleRecord: null,
     },
 
-    // Гость: Моя карта, пожелания, ЮKassa
+    // Моя карта, пожелания, ЮKassa
     card: {
       loading: false,
       error: '',
@@ -477,13 +410,13 @@
       wishesDraft: null,
       wishesSaving: false,
       wishesSavedAt: '',
-      purchaseTab: 'cert', // cert | sub
+      purchaseTab: 'cert',
       purchaseBusy: false,
       purchaseReqId: '',
       orderCheck: null,
     },
 
-    // Гость: личный чат с онлайн-администратором
+    // Личный чат с онлайн-администратором
     chat: {
       loading: false,
       error: '',
@@ -494,14 +427,15 @@
       sendError: '',
     },
 
-    // Мастер: расписание (Сетка дня 10:00–21:00 / Список) и досье клиента
+    // График в стиле сетки YClients (для мастера — его колонка, для руководителя — все мастера в смене + фильтр по мастеру)
     masterSchedule: {
       date: todayMoscowISO(),
-      staffId: null,
+      staffFilter: 'all', // 'all' (для owner) либо конкретный staff_id (число)
       viewMode: 'grid', // grid | list
       loading: false,
       error: '',
       data: null,
+      columns: [], // [{ staff_id, master_name, short_name, photo, initials, is_working, shift_slots, records }]
     },
     dossier: {
       open: false,
@@ -554,15 +488,7 @@
   let loginPollTimer = null;
   let chatPollTimer = null;
   let toastTimer = null;
-  let navPopTimer = null;
   let lastViewKey = '';
-  let lastScrollY = 0;
-
-  function toggleTheme() {
-    state.theme = state.theme === 'light' ? 'dark' : 'light';
-    applyThemeToDOM(state.theme);
-    render();
-  }
 
   function showToast(msg, isError) {
     state.toast = { text: msg, error: Boolean(isError) };
@@ -721,7 +647,7 @@
         render();
       }
     } catch (_err) {
-      // Временный обрыв сети при переключении из Telegram не сбрасывает ожидание
+      // Временный обрыв сети при возврате из Telegram не сбрасывает ожидание
     } finally {
       pollInFlight = false;
     }
@@ -755,6 +681,7 @@
     state.card.data = null;
     state.chat.messages = [];
     state.masterSchedule.data = null;
+    state.masterSchedule.columns = [];
     state.masterSalary.data = null;
     state.masterPush.subscribed = false;
     state.ownerOverview.data = null;
@@ -765,7 +692,7 @@
     render();
   }
 
-  // ─── Инициализация сессии и ролевой маршрутизации ─────────────────────────
+  // ─── Инициализация единой сессии и маршрутизация ──────────────────────────
 
   async function bootstrapSession() {
     if (!state.standalone) {
@@ -802,8 +729,14 @@
         state.ownerShifts.dateFrom = me.salon.today;
         state.booking.calendarMonth = me.salon.today.slice(0, 7);
       }
+      if (me.role === 'master' && me.staff_id) {
+        state.masterSchedule.staffFilter = Number(me.staff_id);
+      } else if (me.role === 'owner') {
+        state.masterSchedule.staffFilter = 'all';
+      }
+
       state.authStatus = 'authed';
-      const roleTabs = ROLE_TABS[me.role] || ROLE_TABS.guest;
+      const allowedViews = ROLE_ALLOWED_VIEWS[me.role] || ROLE_ALLOWED_VIEWS.guest;
 
       const params = new URLSearchParams(window.location.search);
       const urlTab = params.get('tab');
@@ -816,30 +749,32 @@
         if (urlDate && /^\d{4}-\d{2}-\d{2}$/.test(urlDate)) {
           state.masterSchedule.date = urlDate;
         }
-      } else if (me.role === 'guest' && orderType && orderId) {
+      } else if (orderType && orderId) {
         state.activeTab = 'card';
-      } else if (!roleTabs.some((t) => t.id === state.activeTab)) {
-        state.activeTab = roleTabs[0].id;
+      } else if (urlTab && allowedViews.includes(urlTab)) {
+        state.activeTab = urlTab;
+      } else if (!allowedViews.includes(state.activeTab)) {
+        // Единый стартовый главный экран для всех («Ближайшее окно · Записаться»)
+        state.activeTab = 'book';
       }
 
       render();
       onTabActivated(state.activeTab);
 
-      if (me.role === 'guest') {
-        loadGuestCard(true);
-        if (orderType && orderId) {
-          cleanOrderQueryParams();
-          checkReturnedOrder(orderType, orderId);
-        } else {
-          const savedOrder = safeStorageGet(STORAGE_KEYS.pendingOrder);
-          if (savedOrder) {
-            try {
-              const parsed = JSON.parse(savedOrder);
-              if (parsed && parsed.orderType && parsed.orderId) {
-                checkReturnedOrder(parsed.orderType, parsed.orderId);
-              }
-            } catch (_e) {}
-          }
+      // Подгружаем карту для всех ролей в фоне, чтобы на главном экране отображались баллы, ваш мастер и ближайший визит
+      loadGuestCard(true);
+      if (orderType && orderId) {
+        cleanOrderQueryParams();
+        checkReturnedOrder(orderType, orderId);
+      } else {
+        const savedOrder = safeStorageGet(STORAGE_KEYS.pendingOrder);
+        if (savedOrder) {
+          try {
+            const parsed = JSON.parse(savedOrder);
+            if (parsed && parsed.orderType && parsed.orderId) {
+              checkReturnedOrder(parsed.orderType, parsed.orderId);
+            }
+          } catch (_e) {}
         }
       }
     } catch (err) {
@@ -864,23 +799,9 @@
 
   function switchTab(tabId) {
     if (!state.me) return;
-    const allowed = ROLE_TABS[state.me.role] || [];
-    if (!allowed.some((t) => t.id === tabId)) return;
-    const changed = state.activeTab !== tabId;
+    const allowed = ROLE_ALLOWED_VIEWS[state.me.role] || ROLE_ALLOWED_VIEWS.guest;
+    if (!allowed.includes(tabId)) return;
     state.activeTab = tabId;
-    state.navShrunk = false;
-    state.scrolledTop = false;
-    state.scrolledMore = false;
-    lastScrollY = 0;
-    if (changed) {
-      state.navPopTab = tabId;
-      if (navPopTimer) clearTimeout(navPopTimer);
-      navPopTimer = setTimeout(() => {
-        state.navPopTab = '';
-        const popEl = document.querySelector('.nav-tab.pop');
-        if (popEl) popEl.classList.remove('pop');
-      }, 560);
-    }
     if (tabId !== 'chat') stopChatPolling();
     render();
     onTabActivated(tabId);
@@ -889,40 +810,39 @@
   function onTabActivated(tabId) {
     if (!state.me) return;
     const role = state.me.role;
-    if (role === 'guest') {
-      if (tabId === 'book') {
-        if (!state.booking.masters.length && !state.booking.mastersLoading) {
-          loadBookingMasters();
-        }
-        if (!state.card.data && !state.card.loading) {
-          loadGuestCard(true);
-        }
-      } else if (tabId === 'card') {
-        loadGuestCard(false);
-      } else if (tabId === 'chat') {
-        loadChatMessages(false);
-        startChatPolling();
+
+    if (tabId === 'book') {
+      if (!state.booking.masters.length && !state.booking.mastersLoading) {
+        loadBookingMasters();
       }
-    } else if (role === 'master') {
+      if (!state.card.data && !state.card.loading) {
+        loadGuestCard(true);
+      }
+      return;
+    }
+    if (tabId === 'card') {
+      loadGuestCard(false);
+      return;
+    }
+    if (tabId === 'chat') {
+      loadChatMessages(false);
+      startChatPolling();
+      return;
+    }
+
+    if (role === 'master' || role === 'owner') {
       if (tabId === 'schedule') {
         loadMasterSchedule();
-        if (!state.masterSalary.data && !state.masterSalary.loading) {
-          loadMasterSalary();
-        }
+        syncMasterPushStatus();
       } else if (tabId === 'salary') {
         loadMasterSalary();
       } else if (tabId === 'notifications') {
         syncMasterPushStatus();
       }
-    } else if (role === 'owner') {
+    }
+    if (role === 'owner') {
       if (tabId === 'overview') {
         loadOwnerOverview();
-      } else if (tabId === 'schedule') {
-        if (!state.masterSchedule.staffId && state.me && state.me.staff_id) {
-          state.masterSchedule.staffId = Number(state.me.staff_id);
-        }
-        loadMasterSchedule();
-        syncMasterPushStatus();
       } else if (tabId === 'salaries') {
         loadOwnerSalaries();
       } else if (tabId === 'shifts') {
@@ -931,7 +851,7 @@
     }
   }
 
-  // ─── Сценарии ГОСТЯ: Запись в 3 нажатия, Повтор, Перенос, Отмена ─────────
+  // ─── Единый раздел ЗАПИСЬ: ближайшее окно YClients + 3 нажатия + перенос ──
 
   async function loadBookingMasters() {
     state.booking.mastersLoading = true;
@@ -940,11 +860,47 @@
     try {
       const res = await api('masters', {});
       state.booking.masters = res.masters || [];
+      refreshNearestWindowHint();
     } catch (err) {
       state.booking.mastersError = err.message || 'Не удалось загрузить мастеров.';
     } finally {
       state.booking.mastersLoading = false;
       render();
+    }
+  }
+
+  async function refreshNearestWindowHint() {
+    if (state.booking.nearestLoading || state.booking.nearestLabel) return;
+    const masters = state.booking.masters || [];
+    if (!masters.length) return;
+    const usual = findUsualMaster();
+    const targetMaster = usual || masters[0];
+    if (!targetMaster) return;
+    state.booking.nearestLoading = true;
+    try {
+      const sRes = await api('services', { staff_id: targetMaster.id });
+      const svcs = sRes.services || [];
+      const firstSvc = svcs[0];
+      if (!firstSvc) return;
+      const dRes = await api('dates', {
+        staff_id: targetMaster.id,
+        service_ids: [Number(firstSvc.id)],
+      });
+      const fDate = dRes.first_available_date || (dRes.dates && dRes.dates[0]) || '';
+      const fSlot = (Array.isArray(dRes.first_date_slots) && dRes.first_date_slots[0]) || '';
+      if (fDate) {
+        const today = (state.me && state.me.salon && state.me.salon.today) || todayMoscowISO();
+        const tomorrow = addDaysISO(today, 1);
+        let dayWord = fmtDateShort(fDate).day;
+        if (fDate === today) dayWord = 'Сегодня';
+        else if (fDate === tomorrow) dayWord = 'Завтра';
+        state.booking.nearestLabel = fSlot ? (dayWord + ', ' + fSlot) : dayWord;
+        render();
+      }
+    } catch (_e) {
+      // Фолбэк «Сегодня, 10:00–21:00» остаётся без ошибки
+    } finally {
+      state.booking.nearestLoading = false;
     }
   }
 
@@ -995,7 +951,6 @@
       render();
       return;
     }
-    // Основной путь в 3 нажатия: Нажатие 2 (Услуга) сразу открывает первую доступную дату и слоты!
     state.booking.selectedServiceIds = [sid];
     state.booking.activeRequestId = '';
     await proceedToSlotsStep();
@@ -1270,7 +1225,7 @@
     }
   }
 
-  // ─── Сценарии ГОСТЯ: Моя карта, Пожелания, ЮKassa и Чат ──────────────────
+  // ─── Моя карта, Пожелания, ЮKassa и Чат ───────────────────────────────────
 
   async function loadGuestCard(silent) {
     if (!silent) {
@@ -1287,6 +1242,9 @@
       if (state.me && data.profile) {
         state.me.phone_linked = Boolean(data.profile.phone_linked);
         state.me.phone_masked = data.profile.phone_masked || state.me.phone_masked;
+      }
+      if (state.booking.masters.length && !state.booking.nearestLabel) {
+        refreshNearestWindowHint();
       }
     } catch (err) {
       state.card.error = err.message || 'Не удалось загрузить карту гостя.';
@@ -1487,7 +1445,7 @@
   function startChatPolling() {
     stopChatPolling();
     chatPollTimer = setInterval(() => {
-      if (state.me && state.me.role === 'guest' && state.activeTab === 'chat' && !document.hidden) {
+      if (state.me && state.activeTab === 'chat' && !document.hidden) {
         loadChatMessages(true);
       }
     }, 4500);
@@ -1536,21 +1494,52 @@
     }
   }
 
-  // ─── Сценарии МАСТЕРА: Расписание, Досье + Заметка, Зарплата, Push ────────
+  // ─── Сетка расписания YClients (одна колонка у мастера / все колонки у руководителя) ─
 
-  async function loadMasterSchedule(newDate, newStaffId) {
+  function normalizeScheduleColumn(res, fallbackMeta) {
+    const sid = Number((res && res.staff_id) || (fallbackMeta && fallbackMeta.id) || 0);
+    const cat = STAFF_CATALOG.find((x) => x.id === sid) || fallbackMeta || {};
+    return {
+      staff_id: sid,
+      master_name: (res && res.master_name) || cat.name || 'Мастер',
+      short_name: cat.short || firstNameOf((res && res.master_name) || cat.name, 'Мастер'),
+      initials: cat.initials || 'МЭ',
+      photo: MASTER_PHOTOS_BY_ID[sid] || '',
+      is_working: Boolean(res && res.is_working),
+      shift_slots: (res && res.shift_slots) || [],
+      records: (res && res.records) || [],
+    };
+  }
+
+  async function loadMasterSchedule(newDate, newFilter) {
     if (newDate) state.masterSchedule.date = newDate;
-    if (newStaffId) state.masterSchedule.staffId = Number(newStaffId);
+    if (newFilter !== undefined && newFilter !== null) {
+      state.masterSchedule.staffFilter = newFilter === 'all' ? 'all' : Number(newFilter);
+    }
+    const isOwner = Boolean(state.me && state.me.role === 'owner');
+    const dateStr = state.masterSchedule.date;
+
     state.masterSchedule.loading = true;
     state.masterSchedule.error = '';
     render();
+
     try {
-      const payload = { date: state.masterSchedule.date };
-      if (state.me && state.me.role === 'owner' && state.masterSchedule.staffId) {
-        payload.staff_id = Number(state.masterSchedule.staffId);
+      if (isOwner) {
+        // Руководителю загружаем сразу всех 5 мастеров филиала параллельно для многоколоночной сетки YClients
+        const results = await Promise.all(
+          STAFF_CATALOG.map((st) => api('schedule', { date: dateStr, staff_id: st.id }))
+        );
+        const cols = results.map((res, idx) => normalizeScheduleColumn(res, STAFF_CATALOG[idx]));
+        state.masterSchedule.columns = cols;
+        const ownSid = Number((state.me && state.me.staff_id) || 1461615);
+        const chosenSid = state.masterSchedule.staffFilter === 'all' ? ownSid : Number(state.masterSchedule.staffFilter);
+        state.masterSchedule.data = results.find((r) => Number(r.staff_id) === chosenSid) || results[0] || null;
+      } else {
+        const res = await api('schedule', { date: dateStr });
+        const col = normalizeScheduleColumn(res, null);
+        state.masterSchedule.columns = [col];
+        state.masterSchedule.data = res;
       }
-      const res = await api('schedule', payload);
-      state.masterSchedule.data = res;
     } catch (err) {
       state.masterSchedule.error = err.message || 'Не удалось загрузить расписание из YClients.';
     } finally {
@@ -1669,7 +1658,7 @@
       state.masterPush.permission = perm;
       if (perm !== 'granted') {
         state.masterPush.subscribed = false;
-        state.masterPush.info = 'Push-уведомления отключены. Ваше расписание остаётся полностью доступным во вкладке «Расписание».';
+        state.masterPush.info = 'Push-уведомления отключены. График остаётся полностью доступным.';
         state.masterPush.busy = false;
         render();
         return;
@@ -1689,7 +1678,7 @@
       }
       await api('push', { mode: 'subscribe', subscription: sub.toJSON() });
       state.masterPush.subscribed = true;
-      state.masterPush.info = 'Устройство подключено: уведомления о новой записи, переносе и отмене будут открывать ваше расписание.';
+      state.masterPush.info = 'Устройство подключено: уведомления о новой записи, переносе и отмене открывают ваш график.';
     } catch (err) {
       state.masterPush.error = err.message || 'Не удалось подключить Web Push.';
     } finally {
@@ -1721,7 +1710,7 @@
     }
   }
 
-  // ─── Сценарии РУКОВОДИТЕЛЯ: Обзор, Зарплаты, Смены ────────────────────────
+  // ─── Руководитель: Обзор, Зарплаты, Смены ─────────────────────────────────
 
   async function loadOwnerOverview(period, dateStr) {
     if (period) state.ownerOverview.period = period;
@@ -1881,73 +1870,49 @@
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  ОБЩИЕ ЭЛЕМЕНТЫ ОБОЛОЧКИ СТАРОГО ПРИЛОЖЕНИЯ MAYA (AuroraShell)
+  //  ШАПКА, СКРЫТАЯ УСТАНОВКА И ЭКРАН ВХОДА
   // ═══════════════════════════════════════════════════════════════════════════
 
-  function renderAuroraBackdrop() {
+  function renderTopbar(me) {
+    const subLine = me ? 'Ставрополь' : 'Ставрополь · Лермонтова, 343';
+    let rightHTML = '';
+    if (me) {
+      const staffPhoto = me.staff_id ? MASTER_PHOTOS_BY_ID[Number(me.staff_id)] : '';
+      const cleanName = String(me.display_name || 'Гость').trim();
+      const initial = (cleanName.charAt(0) || 'М').toUpperCase();
+      const roleBadge =
+        me.role === 'owner'
+          ? '<span class="role-pill-tag">Руководитель</span>'
+          : (me.role === 'master' ? '<span class="role-pill-tag">Мастер</span>' : '');
+      const avatarInner = staffPhoto
+        ? '<img src="' + esc(staffPhoto) + '" alt="" loading="lazy" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'inline\';">' +
+          '<span style="display:none;">' + esc(initial) + '</span>'
+        : esc(initial);
+      rightHTML =
+        '<div class="topbar-right">' +
+        roleBadge +
+        '<button type="button" class="avatar-btn" data-act="ask-logout" title="Профиль и выход" aria-label="Профиль">' +
+        avatarInner +
+        '</button>' +
+        '</div>';
+    } else {
+      rightHTML =
+        '<a class="role-pill-tag" href="' + esc(MAIN_SITE_URL) + '">malesthetic.pro</a>';
+    }
+
     return (
-      '<div class="aurora-backdrop" aria-hidden="true">' +
-      '<div class="aurora-rings"></div>' +
-      '<div class="aurora-watermark">M</div>' +
-      '<div class="aurora-grain"></div>' +
+      '<header class="app-topbar">' +
+      '<div class="brand-lockup">' +
+      monogramSVG('#242424', 24) +
+      '<div class="brand-titles">' +
+      '<div class="brand-title">Мужская Эстетика</div>' +
+      '<div class="brand-city">' + esc(subLine) + '</div>' +
       '</div>' +
-      '<div class="scroll-blur-top" aria-hidden="true"></div>' +
-      '<div class="scroll-blur-bot" aria-hidden="true"></div>'
+      '</div>' +
+      rightHTML +
+      '</header>'
     );
   }
-
-  function renderThemeToggle() {
-    const knobChar = state.theme === 'light' ? '☀' : '☾';
-    return (
-      '<button type="button" class="theme-toggle" data-act="toggle-theme" aria-label="Переключить тему День / Ночь" title="День / Ночь">' +
-      '<span class="theme-toggle-icons"><span>☀</span><span>☾</span></span>' +
-      '<span class="theme-toggle-knob">' + knobChar + '</span>' +
-      '</button>'
-    );
-  }
-
-  function renderOldBrandCenter(compact) {
-    return (
-      '<div class="old-brand-center' + (compact ? ' compact' : '') + '">' +
-      monogramSVG('currentColor', compact ? 34 : 46) +
-      '<div class="old-wordmark">Мужская Эстетика</div>' +
-      '</div>'
-    );
-  }
-
-  function renderHeaderProfilePill(me) {
-    const staffPhoto = me && me.staff_id ? MASTER_PHOTOS_BY_ID[Number(me.staff_id)] : '';
-    const cleanName = String((me && me.display_name) || 'Гость').trim();
-    const initial = (cleanName.charAt(0) || 'М').toUpperCase();
-    const roleLabel = ROLE_TITLES[(me && me.role) || 'guest'] || 'Гость';
-    const avatarInner = staffPhoto
-      ? '<img src="' + esc(staffPhoto) + '" alt="" loading="lazy" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'inline\';">' +
-        '<span style="display:none;">' + esc(initial) + '</span>'
-      : esc(initial);
-
-    return (
-      '<button type="button" class="header-profile-pill" data-act="ask-logout" title="Профиль и выход">' +
-      '<span class="header-avatar-circle">' + avatarInner + '</span>' +
-      '<span class="header-profile-meta">' +
-      '<span class="header-profile-role">' + esc(roleLabel) + '</span>' +
-      '<span class="header-profile-name">' + esc(firstNameOf(cleanName, roleLabel)) + '</span>' +
-      '</span>' +
-      '</button>'
-    );
-  }
-
-  function shellClassList() {
-    const cls = ['app-shell'];
-    if (state.keyboardOpen) cls.push('kbd-open');
-    if (state.navShrunk) cls.push('nav-shrunk');
-    if (state.scrolledTop) cls.push('scrolled-top');
-    if (state.scrolledMore) cls.push('scrolled-more');
-    return cls.join(' ');
-  }
-
-  // ═══════════════════════════════════════════════════════════════════════════
-  //  СКРЫТАЯ УСТАНОВКА И ВХОД ЧЕРЕЗ @malesthetic_bot
-  // ═══════════════════════════════════════════════════════════════════════════
 
   function renderInstallGate() {
     const platform = state.installPlatform;
@@ -1957,65 +1922,58 @@
       const hasPrompt = Boolean(window.__clubDeferredPrompt);
       bodyHTML =
         '<div class="atile strong card-accent-border">' +
-        '<p class="old-eyebrow">Android · Закрытое приложение</p>' +
-        '<h2 class="old-display-h1 compact">Установите на экран телефона</h2>' +
+        '<p class="eyebrow">Android · Установка приложения</p>' +
+        '<h2 class="page-title" style="margin-top:8px;">На главный экран</h2>' +
         (hasPrompt
-          ? '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 16px;">Добавьте «Мужскую Эстетику» на главный экран смартфона, чтобы открыть вход через @malesthetic_bot.</p>' +
-            '<button type="button" class="btn btn-accent btn-full" data-act="android-install">Установить приложение ' + navIconSVG('arrow') + '</button>'
-          : '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 10px;">Установите приложение через меню браузера и откройте его с новой иконки:</p>' +
+          ? '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 16px;">Добавьте «Мужскую Эстетику» на экран телефона, чтобы открыть вход через @malesthetic_bot.</p>' +
+            '<button type="button" class="hero-cta-pill" data-act="android-install">Установить приложение <span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></button>'
+          : '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 10px;">Установите приложение через меню браузера и откройте его с иконки:</p>' +
             '<div class="install-steps">' +
-            '<div class="install-step"><span class="install-step-num">01</span><div class="install-step-text">Нажмите меню браузера <strong>⋮</strong> в правом верхнем углу экрана.</div></div>' +
+            '<div class="install-step"><span class="install-step-num">01</span><div class="install-step-text">Откройте меню браузера <strong>⋮</strong> в правом верхнем углу экрана.</div></div>' +
             '<div class="install-step"><span class="install-step-num">02</span><div class="install-step-text">Выберите <strong>«Установить приложение»</strong> или <strong>«Добавить на гл. экран»</strong>.</div></div>' +
-            '<div class="install-step"><span class="install-step-num">03</span><div class="install-step-text">Откройте «Мужскую Эстетику» с иконки <strong>|M|</strong> на главном экране.</div></div>' +
+            '<div class="install-step"><span class="install-step-num">03</span><div class="install-step-text">Откройте «Мужскую Эстетику» с новой иконки <strong>|M|</strong>.</div></div>' +
             '</div>') +
         '</div>';
     } else if (platform === 'ios') {
       bodyHTML =
         '<div class="atile strong card-accent-border">' +
-        '<p class="old-eyebrow">iPhone и iPad · Safari</p>' +
-        '<h2 class="old-display-h1 compact">На экран «Домой»</h2>' +
-        '<p style="font-size:13px;color:var(--ink-dim);margin:0;">Личный кабинет открывается с установленной иконки на экране «Домой»:</p>' +
+        '<p class="eyebrow">iPhone и iPad · Safari</p>' +
+        '<h2 class="page-title" style="margin-top:8px;">На экран «Домой»</h2>' +
+        '<p style="font-size:13px;color:var(--ink-dim);margin:0;">Добавьте приложение на экран «Домой», чтобы оно открывалось на весь экран:</p>' +
         '<div class="install-steps">' +
-        '<div class="install-step"><span class="install-step-num">01</span><div class="install-step-text">Откройте эту страницу в <strong>Safari</strong> и нажмите <strong>«Поделиться»</strong> внизу экрана.</div></div>' +
+        '<div class="install-step"><span class="install-step-num">01</span><div class="install-step-text">Нажмите кнопку <strong>«Поделиться»</strong> в нижней панели Safari.</div></div>' +
         '<div class="install-step"><span class="install-step-num">02</span><div class="install-step-text">Выберите пункт <strong>«На экран «Домой»»</strong>.</div></div>' +
-        '<div class="install-step"><span class="install-step-num">03</span><div class="install-step-text">Нажмите <strong>«Добавить»</strong> и запустите приложение с иконки <strong>|M|</strong>.</div></div>' +
+        '<div class="install-step"><span class="install-step-num">03</span><div class="install-step-text">Нажмите <strong>«Добавить»</strong> и откройте приложение с иконки <strong>|M|</strong>.</div></div>' +
         '</div>' +
         '</div>';
     } else {
       const qrSvg = window.ClubQR
-        ? window.ClubQR.toSVG(APP_URL, { size: 176, dark: '#141414', light: '#F4F0EB', margin: 2 })
+        ? window.ClubQR.toSVG(APP_URL, { size: 176, dark: '#181818', light: '#FFFFFF', margin: 2 })
         : '';
       bodyHTML =
         '<div class="atile strong qr-box">' +
-        '<p class="old-eyebrow">Мобильное приложение</p>' +
-        '<h2 class="old-display-h1 compact" style="margin-bottom:8px;">Откройте на смартфоне</h2>' +
-        '<p style="font-size:13px;color:var(--ink-dim);max-width:320px;margin:0;">Наведите камеру телефона на QR-код, чтобы установить «Мужскую Эстетику» на iPhone или Android.</p>' +
+        '<p class="eyebrow">Мобильное приложение</p>' +
+        '<h2 class="page-title" style="margin:8px 0;">Откройте на телефоне</h2>' +
+        '<p style="font-size:13px;color:var(--ink-dim);max-width:320px;margin:0;">Наведите камеру смартфона на QR-код, чтобы установить «Мужскую Эстетику» на iPhone или Android.</p>' +
         '<div class="qr-frame">' + qrSvg + '</div>' +
         '<div class="qr-url">' + esc(APP_URL) + '</div>' +
         '</div>';
     }
 
     return (
-      '<div class="' + shellClassList() + '">' +
-      renderAuroraBackdrop() +
-      '<header class="aurora-header">' +
-      '<a class="header-profile-pill" href="' + esc(MAIN_SITE_URL) + '" style="padding-left:12px;">' +
-      '<span class="header-profile-meta"><span class="header-profile-role">Сайт салона</span><span class="header-profile-name">malesthetic.pro</span></span>' +
-      '</a>' +
-      renderThemeToggle() +
-      '</header>' +
+      '<div class="app-shell">' +
+      renderTopbar(null) +
       '<main class="screen-scroll no-nav">' +
       '<div class="gate-wrap">' +
       '<div>' +
-      renderOldBrandCenter(false) +
-      '<div style="text-align:center;margin-bottom:18px;">' +
-      '<div class="gate-monogram-tile">' + monogramSVG('#141414', 34) + '</div>' +
-      '<p class="old-eyebrow">Ставрополь · Лермонтова, 343</p>' +
-      '<p style="font-size:13px;color:var(--ink-dim);max-width:330px;margin:8px auto 0;">Запись к вашему мастеру в три нажатия, карта постоянного гостя и прямой чат с администратором.</p>' +
+      '<div style="text-align:center;margin:6px 0 18px;">' +
+      '<div class="gate-monogram-tile">' + monogramSVG('#141414', 32) + '</div>' +
+      '<p class="eyebrow">Барбершоп · Ставрополь</p>' +
+      '<p style="font-size:13px;color:var(--ink-dim);max-width:330px;margin:8px auto 0;">Онлайн-запись к мастеру за минуту, карта постоянного гостя и прямой чат с администратором.</p>' +
       '</div>' +
       bodyHTML +
       '</div>' +
-      '<div class="mono" style="font-size:10.5px;color:var(--ink-faint);text-align:center;padding-top:6px;">Ежедневно 10:00–21:00 · Ставрополь</div>' +
+      '<div class="mono" style="font-size:10.5px;color:var(--ink-faint);text-align:center;">Ежедневно 10:00–21:00 · ул. Лермонтова, 343</div>' +
       '</div>' +
       '</main>' +
       '</div>'
@@ -2032,21 +1990,21 @@
         '</div>';
     } else if (state.authStatus === 'polling') {
       content =
-        '<div class="atile strong card-accent-border">' +
-        '<p class="old-eyebrow">Ожидание подтверждения</p>' +
-        '<h2 class="old-display-h1 compact">Подтвердите в Telegram</h2>' +
-        '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 18px;">Нажмите <strong>«Запустить / Start»</strong> в официальном боте <strong>@malesthetic_bot</strong> и вернитесь в приложение — кабинет откроется автоматически.</p>' +
-        '<a class="btn btn-accent btn-full" href="' + esc(state.loginDeepLink) + '" target="_blank" rel="noopener" style="margin-bottom:9px;">Открыть @malesthetic_bot ' + navIconSVG('arrow') + '</a>' +
+        '<div class="hero-window-card">' +
+        '<p class="eyebrow">Ожидание подтверждения</p>' +
+        '<div class="hero-window-title" style="font-size:26px;">Подтвердите в Telegram</div>' +
+        '<p class="hero-window-sub">Нажмите <strong>«Запустить / Start»</strong> в боте <strong>@malesthetic_bot</strong> и вернитесь в приложение — вход завершится автоматически.</p>' +
+        '<a class="hero-cta-pill" href="' + esc(state.loginDeepLink) + '" target="_blank" rel="noopener" style="margin-bottom:9px;">Открыть @malesthetic_bot <span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></a>' +
         '<button type="button" class="btn btn-surface btn-full" data-act="poll-now" style="margin-bottom:8px;">Я подтвердил — проверить</button>' +
         '<button type="button" class="btn btn-outline btn-full btn-sm" data-act="cancel-login">Начать заново</button>' +
         '</div>';
     } else if (state.authStatus === 'expired') {
       content =
-        '<div class="atile strong">' +
-        '<p class="old-eyebrow">Ссылка истекла</p>' +
-        '<h2 class="old-display-h1 compact">Повторите вход</h2>' +
-        '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 18px;">Код авторизации действует 10 минут. Запустите новый вход через @malesthetic_bot.</p>' +
-        '<button type="button" class="btn btn-accent btn-full" data-act="start-login">Войти через @malesthetic_bot ' + navIconSVG('arrow') + '</button>' +
+        '<div class="hero-window-card">' +
+        '<p class="eyebrow">Время ссылки истекло</p>' +
+        '<div class="hero-window-title" style="font-size:26px;">Повторите вход</div>' +
+        '<p class="hero-window-sub">Код авторизации действует 10 минут. Откройте новую ссылку в @malesthetic_bot.</p>' +
+        '<button type="button" class="hero-cta-pill" data-act="start-login">Войти через @malesthetic_bot <span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></button>' +
         '</div>';
     } else if (state.authStatus === 'error') {
       content =
@@ -2058,28 +2016,21 @@
     } else {
       content =
         (state.authError ? '<div class="banner banner-error">' + esc(state.authError) + '</div>' : '') +
-        '<div class="atile strong">' +
-        '<p class="old-eyebrow">Авторизация</p>' +
-        '<h2 class="old-display-h1 compact">Вход в личный кабинет</h2>' +
-        '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 18px;">Вход выполняется через Telegram-бота салона <strong>@malesthetic_bot</strong> без паролей и SMS.</p>' +
-        '<button type="button" class="btn btn-accent btn-full" data-act="start-login">Войти через @malesthetic_bot ' + navIconSVG('arrow') + '</button>' +
+        '<div class="hero-window-card">' +
+        '<p class="eyebrow">Авторизация</p>' +
+        '<div class="hero-window-title" style="font-size:28px;">Добро пожаловать</div>' +
+        '<p class="hero-window-sub">Вход через официального Telegram-бота салона <strong>@malesthetic_bot</strong> без паролей и SMS.</p>' +
+        '<button type="button" class="hero-cta-pill" data-act="start-login">Войти через @malesthetic_bot <span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></button>' +
         '</div>';
     }
 
     return (
-      '<div class="' + shellClassList() + '">' +
-      renderAuroraBackdrop() +
-      '<header class="aurora-header">' +
-      '<span class="mono" style="font-size:9.5px;letter-spacing:0.18em;text-transform:uppercase;color:var(--ink-faint);">10:00–21:00 МСК</span>' +
-      renderThemeToggle() +
-      '</header>' +
+      '<div class="app-shell">' +
+      renderTopbar(null) +
       '<main class="screen-scroll no-nav">' +
       '<div class="gate-wrap">' +
-      '<div>' +
-      renderOldBrandCenter(false) +
-      content +
-      '</div>' +
-      '<div class="mono" style="font-size:10.5px;color:var(--ink-faint);text-align:center;">Ставрополь · ул. Лермонтова, 343</div>' +
+      '<div>' + content + '</div>' +
+      '<div class="mono" style="font-size:10.5px;color:var(--ink-faint);text-align:center;">Ежедневно 10:00–21:00 · Ставрополь, ул. Лермонтова, 343</div>' +
       '</div>' +
       '</main>' +
       '</div>'
@@ -2087,7 +2038,7 @@
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  КАБИНЕТ ГОСТЯ: Запись (AClientHome + BookingShell), Моя карта, Чат
+  //  ЕДИНЫЙ ГЛАВНЫЙ ЭКРАН (по эталонному скриншоту) + ЗАПИСЬ В 3 НАЖАТИЯ
   // ═══════════════════════════════════════════════════════════════════════════
 
   function renderPhoneLinkBanner() {
@@ -2097,22 +2048,46 @@
       '<div class="banner banner-accent">' +
       '<div style="font-weight:600;margin-bottom:4px;">Подтвердите номер для карты YClients</div>' +
       '<div style="color:var(--ink-dim);margin-bottom:10px;">Для записи в три нажатия и загрузки вашей истории посещений отправьте контакт в @malesthetic_bot.</div>' +
-      '<a href="' + esc(link) + '" target="_blank" rel="noopener" class="btn btn-accent btn-sm btn-full">Подтвердить номер в @malesthetic_bot</a>' +
+      '<a href="' + esc(link) + '" target="_blank" rel="noopener" class="btn btn-primary btn-sm btn-full">Подтвердить номер в @malesthetic_bot</a>' +
       '</div>'
     );
   }
 
-  function renderMasterAvatar(photo, initials, name, round) {
-    const cls = 'master-avatar' + (round ? ' round' : '');
+  function renderMasterAvatar(photo, initials, name) {
     if (photo) {
       return (
-        '<div class="' + cls + '">' +
+        '<div class="master-avatar">' +
         '<img src="' + esc(photo) + '" alt="' + esc(name || '') + '" loading="lazy" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'block\';">' +
         '<span class="master-initials" style="display:none;">' + esc(initials || 'МЭ') + '</span>' +
         '</div>'
       );
     }
-    return '<div class="' + cls + '"><span class="master-initials">' + esc(initials || 'МЭ') + '</span></div>';
+    return '<div class="master-avatar"><span class="master-initials">' + esc(initials || 'МЭ') + '</span></div>';
+  }
+
+  function findUsualMaster() {
+    const cd = state.card.data;
+    const masters = state.booking.masters || [];
+    if (!masters.length) return null;
+    if (cd) {
+      const upcoming = cd.upcoming || [];
+      if (upcoming.length > 0 && upcoming[0].staff_id) {
+        const m = masters.find((x) => Number(x.id) === Number(upcoming[0].staff_id));
+        if (m) return m;
+      }
+      const hist = cd.history || [];
+      for (const h of hist) {
+        if (h.status !== 'cancelled' && h.staff_id) {
+          const m = masters.find((x) => Number(x.id) === Number(h.staff_id));
+          if (m) return m;
+        }
+      }
+    }
+    if (state.me && state.me.staff_id) {
+      const selfM = masters.find((x) => Number(x.id) === Number(state.me.staff_id));
+      if (selfM) return selfM;
+    }
+    return null;
   }
 
   function renderUpcomingVisitCard(v, idx) {
@@ -2122,16 +2097,16 @@
       '<div class="atile ' + (idx === 0 ? 'strong card-accent-border' : '') + '">' +
       '<div class="visit-card-head">' +
       '<div>' +
-      '<p class="old-eyebrow">Ближайший визит</p>' +
+      '<p class="eyebrow">Ваш ближайший визит</p>' +
       '<div class="visit-datetime">' + esc(fmtDateHuman(v.date)) + ' · ' + esc(v.time) + '</div>' +
       '</div>' +
       '<div class="visit-cost">' + esc(fmtRub(v.total_cost)) + '</div>' +
       '</div>' +
       '<div class="visit-master-row">' +
-      renderMasterAvatar(photoUrl, v.master_initials, v.master_name, false) +
+      renderMasterAvatar(photoUrl, v.master_initials, v.master_name) +
       '<div style="min-width:0;">' +
       '<div style="font-weight:600;font-size:14px;">' + esc(v.master_name) + '</div>' +
-      '<div class="mono" style="font-size:10.5px;color:var(--ink-dim);text-transform:uppercase;letter-spacing:0.08em;">' + esc(v.master_rank || 'Мастер') + '</div>' +
+      '<div class="mono" style="font-size:10.5px;color:var(--ink-dim);">' + esc(v.master_rank || 'Мастер') + '</div>' +
       '</div>' +
       '</div>' +
       (svcs ? '<div class="visit-services">' + esc(svcs) + '</div>' : '') +
@@ -2143,34 +2118,9 @@
     );
   }
 
-  function findUsualMasterId() {
-    const cd = state.card.data;
-    if (!cd) return null;
-    const upcoming = cd.upcoming || [];
-    if (upcoming.length > 0 && upcoming[0].staff_id) return Number(upcoming[0].staff_id);
-    const hist = cd.history || [];
-    for (const h of hist) {
-      if (h.status !== 'cancelled' && h.staff_id) return Number(h.staff_id);
-    }
-    return null;
-  }
-
-  function renderServiceCategoryChips() {
-    const cur = state.booking.serviceCategory || 'all';
-    let out = '<div class="chip-row">';
-    for (const cat of SERVICE_CATEGORIES) {
-      out +=
-        '<button type="button" class="maya-chip ' + (cur === cat.key ? 'active' : '') + '" data-act="filter-svc-cat" data-cat="' + esc(cat.key) + '">' +
-        esc(cat.label) +
-        '</button>';
-    }
-    out += '</div>';
-    return out;
-  }
-
-  function renderMasterListCards(b) {
+  function renderMasterListCards(b, usualId) {
     if (b.mastersLoading) {
-      return '<div class="state-box"><p class="state-title">Загружаем команду мастеров…</p></div>';
+      return '<div class="state-box"><p class="state-title">Загружаем мастеров…</p></div>';
     }
     if (b.mastersError) {
       return (
@@ -2181,21 +2131,20 @@
         '</div>'
       );
     }
-    const usualId = findUsualMasterId();
     let out = '<div class="master-list">';
     for (const m of b.masters) {
       const mid = Number(m.id);
       const isSel = b.selectedMaster && Number(b.selectedMaster.id) === mid;
-      const isUsual = usualId && usualId === mid;
+      const isUsual = usualId && Number(usualId) === mid;
       const photoUrl = m.photo || MASTER_PHOTOS_BY_ID[mid] || '';
       out +=
-        '<button type="button" class="master-card ' + (isSel ? 'selected ' : '') + (isUsual ? 'usual-master' : '') + '" data-act="pick-master" data-mid="' + esc(m.id) + '">' +
-        renderMasterAvatar(photoUrl, m.initials, m.name, false) +
+        '<button type="button" class="master-card ' + (isSel ? 'selected' : '') + '" data-act="pick-master" data-mid="' + esc(m.id) + '">' +
+        renderMasterAvatar(photoUrl, m.initials, m.name) +
         '<div class="master-info">' +
         '<div class="master-name">' + esc(m.name) + (isUsual ? ' <span class="master-usual-tag">· ваш мастер</span>' : '') + '</div>' +
-        '<div class="master-rank">' + esc(m.rank) + '</div>' +
+        '<div class="master-rank">' + esc(m.rank) + ' · рейтинг 5.0</div>' +
         '</div>' +
-        '<span class="master-chevron">' + navIconSVG('arrow') + '</span>' +
+        '<span class="master-arrow">' + navIconSVG('arrow') + '</span>' +
         '</button>';
     }
     out += '</div>';
@@ -2212,7 +2161,6 @@
     const monthIdx = Number(parts[1]) - 1;
     const firstDay = new Date(year, monthIdx, 1);
     const daysInMonth = new Date(year, monthIdx + 1, 0).getDate();
-    // Пн = 0 ... Вс = 6
     const startOffset = (firstDay.getDay() + 6) % 7;
 
     let cells = '';
@@ -2250,19 +2198,17 @@
 
   function renderBookingWizard(b) {
     let html = '';
+    const usual = findUsualMaster();
 
-    // Хлебные крошки BookingShell старого приложения: МАСТЕР › УСЛУГА › ДАТА › ВРЕМЯ
     if (!b.rescheduleRecord && b.step <= 3) {
       const s = b.step;
       html +=
         '<div class="booking-breadcrumb">' +
-        '<button type="button" class="booking-crumb ' + (s === 1 ? 'active' : 'done') + '" data-act="book-step" data-step="1">Мастер</button>' +
-        '<span class="booking-crumb-sep">›</span>' +
-        '<button type="button" class="booking-crumb ' + (s === 2 ? 'active' : (s > 2 ? 'done' : '')) + '" data-act="book-step" data-step="2" ' + (!b.selectedMaster ? 'disabled' : '') + '>Услуга</button>' +
-        '<span class="booking-crumb-sep">›</span>' +
-        '<button type="button" class="booking-crumb ' + (s === 3 && b.calendarOpen ? 'active' : (s === 3 ? 'done' : '')) + '" data-act="toggle-calendar" ' + (s < 3 ? 'disabled' : '') + '>Дата</button>' +
-        '<span class="booking-crumb-sep">›</span>' +
-        '<span class="booking-crumb ' + (s === 3 ? 'active' : '') + '">Время</span>' +
+        '<button type="button" class="booking-crumb ' + (s === 1 ? 'active' : 'done') + '" data-act="book-step" data-step="1">01 Мастер</button>' +
+        '<span class="booking-crumb">›</span>' +
+        '<button type="button" class="booking-crumb ' + (s === 2 ? 'active' : (s > 2 ? 'done' : '')) + '" data-act="book-step" data-step="2" ' + (!b.selectedMaster ? 'disabled' : '') + '>02 Услуга</button>' +
+        '<span class="booking-crumb">›</span>' +
+        '<span class="booking-crumb ' + (s === 3 ? 'active' : '') + '">03 Время</span>' +
         '</div>';
     }
 
@@ -2271,11 +2217,11 @@
         '<div class="book-head">' +
         '<button type="button" class="book-back-circle" data-act="close-book-wizard" aria-label="На главную">←</button>' +
         '<div class="book-head-main">' +
-        '<div class="book-head-lbl">Онлайн-запись · Шаг 1 из 3</div>' +
+        '<div class="book-head-lbl">Онлайн-запись · 3 нажатия</div>' +
         '<div class="book-head-val">Выберите мастера</div>' +
         '</div>' +
         '</div>' +
-        renderMasterListCards(b);
+        renderMasterListCards(b, usual && usual.id);
       return html;
     }
 
@@ -2285,7 +2231,7 @@
       html +=
         '<div class="book-head">' +
         '<button type="button" class="book-back-circle" data-act="book-back" data-to="1" aria-label="Назад к мастерам">←</button>' +
-        renderMasterAvatar(mPhoto, m.initials, m.name, false) +
+        renderMasterAvatar(mPhoto, m.initials, m.name) +
         '<div class="book-head-main">' +
         '<div class="book-head-lbl">' + esc(m.rank || 'Мастер') + '</div>' +
         '<div class="book-head-val">' + esc(m.name || '') + '</div>' +
@@ -2294,10 +2240,16 @@
         (b.multiMode ? '✓ Несколько' : '+ Несколько') +
         '</button>' +
         '</div>' +
-        renderServiceCategoryChips();
+        '<div class="chip-row">' +
+        SERVICE_CATEGORIES.map((cat) =>
+          '<button type="button" class="service-pill-chip ' + (b.serviceCategory === cat.key ? 'active' : '') + '" data-act="filter-svc-cat" data-cat="' + esc(cat.key) + '">' +
+          esc(cat.label) +
+          '</button>'
+        ).join('') +
+        '</div>';
 
       if (b.servicesLoading) {
-        html += '<div class="state-box"><p class="state-title">Загружаем прайс мастера из YClients…</p></div>';
+        html += '<div class="state-box"><p class="state-title">Загружаем услуги из YClients…</p></div>';
       } else if (b.servicesError) {
         html +=
           '<div class="state-box error">' +
@@ -2331,8 +2283,8 @@
           const sum = selSvcs.reduce((a, x) => a + Number(x.price_min || 0), 0);
           html +=
             '<div style="margin-top:14px;">' +
-            '<button type="button" class="btn btn-accent btn-full" data-act="proceed-multi">Выбрать время · ' +
-            esc(selSvcs.length) + ' усл. · ' + esc(fmtRub(sum)) + ' ' + navIconSVG('arrow') +
+            '<button type="button" class="hero-cta-pill" data-act="proceed-multi">Выбрать время · ' +
+            esc(selSvcs.length) + ' усл. · ' + esc(fmtRub(sum)) + ' <span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span>' +
             '</button></div>';
         }
       }
@@ -2357,13 +2309,13 @@
         '<div class="book-head-lbl">' + esc(b.rescheduleRecord ? ('Перенос записи #' + b.rescheduleRecord.record_id) : (m.name || 'Выбор времени')) + '</div>' +
         '<div class="book-head-val">' + esc(chosenSvcs.map((s) => s.title).join(', ') || (m.name || '')) + '</div>' +
         '</div>' +
-        '<span class="mono" style="font-size:13.5px;font-weight:600;color:var(--ink);flex-shrink:0;">' + esc(fmtRub(sumCost)) + '</span>' +
+        '<span class="mono" style="font-size:13.5px;font-weight:600;">' + esc(fmtRub(sumCost)) + '</span>' +
         '</div>';
 
       if (b.rescheduleRecord) {
         html +=
           '<div class="banner banner-accent">' +
-          'Мастер <strong>' + esc(b.rescheduleRecord.master_name) + '</strong>, состав услуг и стоимость со скидкой сохраняются в исходной записи.' +
+          'Мастер <strong>' + esc(b.rescheduleRecord.master_name) + '</strong>, состав услуг и фактическая стоимость со скидкой сохраняются.' +
           '</div>';
       }
 
@@ -2380,8 +2332,8 @@
       if (b.dates.length > 0) {
         html +=
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">' +
-          '<span class="section-label">Дата визита · ' + esc(fmtDateHuman(b.selectedDate)) + '</span>' +
-          '<button type="button" class="back-btn" data-act="toggle-calendar">' + (b.calendarOpen ? 'Скрыть сетку' : 'Календарь') + '</button>' +
+          '<span class="section-label">Дата · ' + esc(fmtDateHuman(b.selectedDate)) + '</span>' +
+          '<button type="button" class="back-btn" data-act="toggle-calendar">' + (b.calendarOpen ? 'Скрыть календарь' : 'Календарь') + '</button>' +
           '</div>' +
           '<div class="date-strip">';
         for (const ds of b.dates) {
@@ -2394,7 +2346,6 @@
             '</button>';
         }
         html += '</div>';
-
         if (b.calendarOpen) {
           html += renderMonthlyCalendarCard(b);
         }
@@ -2405,23 +2356,21 @@
       }
 
       if (b.slotsLoading) {
-        html += '<div class="state-box"><p class="state-title">Ищем свободные слоты по графику мастера…</p></div>';
+        html += '<div class="state-box"><p class="state-title">Загружаем свободные окна по графику мастера…</p></div>';
       } else if (!b.dates.length) {
         html +=
           '<div class="state-box">' +
           '<p class="state-title">Свободных дат в ближайшие 30 дней нет</p>' +
-          '<p class="state-desc">Попробуйте выбрать другого мастера или напишите администратору в чат.</p>' +
+          '<p class="state-desc">Выберите другого мастера или напишите администратору в чат.</p>' +
           '</div>';
       } else if (!b.slots.length) {
         html +=
           '<div class="state-box">' +
           '<p class="state-title">На ' + esc(fmtDateHuman(b.selectedDate)) + ' свободных окон нет</p>' +
-          '<p class="state-desc">Выберите другую дату в ленте или календаре выше.</p>' +
+          '<p class="state-desc">Выберите другую дату выше.</p>' +
           '</div>';
       } else {
-        html +=
-          '<div class="section-head-row" style="margin-top:6px;"><span class="section-label">Свободное время · ' + esc(b.slots.length) + '</span><span class="section-rule"></span></div>' +
-          '<div class="slots-grid">';
+        html += '<div class="slots-grid">';
         for (const sl of b.slots) {
           html +=
             '<button type="button" class="slot-btn" data-act="commit-slot" data-time="' + esc(sl) + '" ' +
@@ -2440,16 +2389,16 @@
         '<div class="atile strong card-accent-border">' +
         '<div class="confirm-celebration">' +
         '<div class="confirm-check-circle">' + navIconSVG('check') + '</div>' +
-        '<p class="old-eyebrow">' + (cv.kind === 'moved' ? 'Перенос выполнен' : 'Запись создана') + '</p>' +
-        '<h2 class="old-display-h1 compact" style="margin-bottom:4px;">Ждём вас в салоне</h2>' +
+        '<p class="eyebrow">' + (cv.kind === 'moved' ? 'Перенос выполнен' : 'Запись подтверждена') + '</p>' +
+        '<h2 class="page-title" style="margin-bottom:4px;">Ждём вас в салоне</h2>' +
         '</div>' +
         '<div class="data-row"><span style="color:var(--ink-dim);">Дата и время</span><span class="mono">' + esc(fmtDateHuman(cv.date)) + ' · ' + esc(cv.time) + '</span></div>' +
         '<div class="data-row"><span style="color:var(--ink-dim);">Мастер</span><span>' + esc(cv.master_name) + '</span></div>' +
         '<div class="data-row"><span style="color:var(--ink-dim);">Услуги</span><span>' + esc(cv.services_label) + '</span></div>' +
         '<div class="data-row"><span style="color:var(--ink-dim);">Стоимость</span><span class="mono">' + esc(fmtRub(cv.total_cost)) + '</span></div>' +
         '<div class="data-row"><span style="color:var(--ink-dim);">Адрес</span><span>Ставрополь, ул. Лермонтова, 343</span></div>' +
-        '<div style="display:flex;gap:9px;margin-top:16px;">' +
-        '<button type="button" class="btn btn-accent" style="flex:1;" data-act="go-tab" data-tab="card">Моя карта</button>' +
+        '<div style="display:flex;gap:8px;margin-top:14px;">' +
+        '<button type="button" class="btn btn-primary" style="flex:1;" data-act="go-tab" data-tab="card">Моя карта</button>' +
         '<button type="button" class="btn btn-surface" style="flex:1;" data-act="new-booking">На главную</button>' +
         '</div>' +
         '</div>'
@@ -2459,159 +2408,145 @@
     return html;
   }
 
-  function renderGuestBookTab() {
+  function renderUnifiedHomeTab() {
     const b = state.booking;
     const cd = state.card.data;
     const upcoming = (cd && cd.upcoming) || [];
+    const role = (state.me && state.me.role) || 'guest';
     let html = renderPhoneLinkBanner();
 
-    // Пошаговый мастер записи BookingShell (при выборе мастера, переносе или нажатии BookBtn)
     if (b.wizardOpen || b.step > 1 || b.rescheduleRecord) {
-      return html + renderOldBrandCenter(true) + renderBookingWizard(b);
+      return html + renderBookingWizard(b);
     }
 
-    // Главный экран гостя из старого приложения MAYA (AClientHome) в цветах и шрифтах сайта
-    const mskMin = currentMoscowMinutes();
-    const salonOpenNow = mskMin >= 10 * 60 && mskMin < 21 * 60;
-    const guestFirst = state.me && state.me.display_name ? firstNameOf(state.me.display_name, '') : '';
-
+    // 1. Карточка «БЛИЖАЙШЕЕ ОКНО» с капсулой «ЗАПИСАТЬСЯ →» (в точности по эталонному скрину)
+    const windowTitle = b.nearestLabel || 'Сегодня, 10:00–21:00';
     html +=
-      renderOldBrandCenter(false) +
-      '<p class="old-eyebrow">' + (guestFirst ? ('Добро пожаловать · ' + esc(guestFirst)) : 'Добро пожаловать') + '</p>' +
-      '<h1 class="old-display-h1">Место,<br>куда хочется<br>возвращаться</h1>';
+      '<div class="hero-window-card">' +
+      '<p class="eyebrow">Ближайшее окно</p>' +
+      '<div class="hero-window-title">' + esc(windowTitle) + '</div>' +
+      '<p class="hero-window-sub">Онлайн-запись за минуту</p>' +
+      '<button type="button" class="hero-cta-pill" data-act="open-book-wizard">' +
+      '<span>Записаться</span>' +
+      '<span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span>' +
+      '</button>' +
+      '</div>';
 
-    // Фирменная кнопка BookBtn старого приложения с лаймовой заливкой #DFFF00
-    html +=
-      '<button type="button" class="old-book-btn" data-act="open-book-wizard">' +
-      '<span class="old-book-emblem">' + monogramSVG('#141414', 24) + '</span>' +
-      '<span class="old-book-copy">' +
-      '<span class="old-book-title">Записаться</span>' +
-      '<span class="old-book-sub">Онлайн-запись в три нажатия · 10:00–21:00</span>' +
-      '</span>' +
-      '<span class="old-book-arrow">' + navIconSVG('arrow') + '</span>' +
-      '</button>';
-
-    // У гостя на главном экране сразу виден ближайший визит (если есть) и действие «Записаться»
+    // Если есть предстоящая запись — сразу показываем под карточкой записи
     if (upcoming.length > 0) {
       html += renderUpcomingVisitCard(upcoming[0], 0);
     }
 
-    // 3 объёмные 3D squircle-плитки старого приложения (перекрашены в палитру сайта)
+    // 2. Пилюли «УСЛУГИ» (Стрижка / Борода / Уход / Камуфляж)
     html +=
-      '<div class="bento-squircles-3">' +
-      renderSquircleTile({
-        act: 'go-tab',
-        attrs: 'data-tab="card"',
-        kind: 'card',
-        caption: 'Моя карта',
-        tone: 'tone-obsidian',
-        delay: '0s',
-      }) +
-      renderSquircleTile({
-        act: 'jump-card-section',
-        attrs: 'data-target="guest-shop-section"',
-        kind: 'shop',
-        caption: 'Магазин',
-        tone: 'tone-stone',
-        delay: '1.4s',
-      }) +
-      renderSquircleTile({
-        act: 'go-tab',
-        attrs: 'data-tab="chat"',
-        kind: 'chat',
-        caption: 'Чат',
-        tone: 'tone-obsidian',
-        delay: '2.8s',
-      }) +
-      '</div>';
+      '<div class="section-head-row" style="margin-top:6px;">' +
+      '<span class="section-label">Услуги</span>' +
+      '</div>' +
+      '<div class="chip-row">';
+    for (const ch of HOME_SERVICE_CHIPS) {
+      html +=
+        '<button type="button" class="service-pill-chip" data-act="home-service-chip" data-cat="' + esc(ch.key) + '">' +
+        esc(ch.label) +
+        '</button>';
+    }
+    html += '</div>';
 
-    // Прямой выбор мастера с главного экрана — настоящая запись в 3 нажатия (Мастер → Услуга → Слот)
-    html +=
-      '<div id="club-book-wizard">' +
-      '<div class="section-head-row">' +
-      '<h2 class="section-label">Команда мастеров</h2>' +
-      '<span class="section-rule"></span>' +
-      '<span class="section-action">3 нажатия</span>' +
-      '</div>' +
-      renderMasterListCards(b) +
-      '</div>';
+    // 3. Карточка «Ваш мастер» + разворот всех 5 мастеров для записи в 3 нажатия
+    const usual = findUsualMaster();
+    if (usual && !b.showAllMastersOnHome) {
+      const uPhoto = usual.photo || MASTER_PHOTOS_BY_ID[Number(usual.id)] || '';
+      html +=
+        '<button type="button" class="master-card" data-act="pick-master" data-mid="' + esc(usual.id) + '">' +
+        renderMasterAvatar(uPhoto, usual.initials, usual.name) +
+        '<div class="master-info">' +
+        '<div class="master-name">' + esc(usual.name) + ' <span class="master-usual-tag">· ваш мастер</span></div>' +
+        '<div class="master-rank">Постоянный мастер · рейтинг 5.0</div>' +
+        '</div>' +
+        '<span class="master-arrow">' + navIconSVG('arrow') + '</span>' +
+        '</button>' +
+        '<div style="display:flex;justify-content:flex-end;margin:6px 4px 2px;">' +
+        '<button type="button" class="section-action" data-act="toggle-home-masters">Все мастера (5) →</button>' +
+        '</div>';
+    } else {
+      html +=
+        '<div class="section-head-row" style="margin-top:6px;">' +
+        '<span class="section-label">Команда мастеров</span>' +
+        (usual
+          ? '<button type="button" class="section-action" data-act="toggle-home-masters">Свернуть</button>'
+          : '<span class="section-action">5 мастеров</span>') +
+        '</div>' +
+        renderMasterListCards(b, usual && usual.id);
+    }
 
-    // 4-колоночная полоса показателей из старого приложения
+    // 4. Полоса бонусов и кэшбэка 5% (в точности по эталонному скрину)
+    const bal = Math.max(0, Math.round(Number((cd && cd.loyalty && cd.loyalty.balance) || 0)));
+    const rate = Number((cd && cd.loyalty && cd.loyalty.rate_pct) || 5);
+    const pct = bal > 0 ? Math.max(10, Math.min(100, Math.round((bal / 2000) * 100))) : 12;
     html +=
-      '<div class="atile no-pad" style="margin-top:16px;">' +
-      '<div class="old-stats-strip">' +
-      '<div class="old-stat-cell"><div class="old-stat-num">6+</div><div class="old-stat-lbl">Лет</div></div>' +
-      '<div class="old-stat-cell"><div class="old-stat-num">5</div><div class="old-stat-lbl">Мастеров</div></div>' +
-      '<div class="old-stat-cell"><div class="old-stat-num">5.0</div><div class="old-stat-lbl">Рейтинг</div></div>' +
-      '<div class="old-stat-cell"><div class="old-stat-num">98%</div><div class="old-stat-lbl">Возврат</div></div>' +
-      '</div>' +
-      '</div>';
-
-    // Часы работы и о салоне (композиция старого приложения)
-    html +=
-      '<div class="atile" style="display:flex;align-items:center;justify-content:space-between;gap:12px;">' +
-      '<div>' +
-      '<p class="old-eyebrow" style="margin-bottom:4px;">Часы работы · МСК</p>' +
-      '<div style="font-weight:500;font-size:14px;">Ежедневно · 10:00 — 21:00</div>' +
-      '</div>' +
-      '<span class="badge ' + (salonOpenNow ? 'badge-accent' : '') + '">' + (salonOpenNow ? 'Открыто' : 'С 10:00') + '</span>' +
-      '</div>' +
-      '<div class="atile">' +
-      '<p class="old-eyebrow" style="margin-bottom:6px;">О пространстве</p>' +
-      '<div style="font-size:13px;color:var(--ink-dim);line-height:1.55;">' +
-      'Барбершоп «Мужская Эстетика» в Ставрополе на ул. Лермонтова, 343. Точная архитектура стрижки, оформление бороды и внимание к деталям без лишнего шума.' +
-      '</div>' +
-      '</div>';
-
-    // Контакты салона с объёмными бейджами (ссылка на главный сайт строго https://malesthetic.pro/)
-    html +=
-      '<div class="section-head-row"><h3 class="section-label">Контакты</h3><span class="section-rule"></span></div>' +
-      '<a class="old-contact-card" href="tel:+79624476747">' +
-      '<span class="old-contact-badge">' + navIconSVG('phone') + '</span>' +
-      '<div style="flex:1;min-width:0;"><div style="font-weight:600;font-size:13.5px;">+7 962 447-67-47</div><div class="mono" style="font-size:10.5px;color:var(--ink-dim);">Позвонить в салон</div></div>' +
-      '<span class="master-chevron">' + navIconSVG('arrow') + '</span>' +
-      '</a>' +
-      '<a class="old-contact-card" href="https://yandex.com/maps/org/cuts_shaves/20695024342/" target="_blank" rel="noopener">' +
-      '<span class="old-contact-badge">' + navIconSVG('pin') + '</span>' +
-      '<div style="flex:1;min-width:0;"><div style="font-weight:600;font-size:13.5px;">ул. Лермонтова, 343</div><div class="mono" style="font-size:10.5px;color:var(--ink-dim);">Ставрополь · Яндекс Карты</div></div>' +
-      '<span class="master-chevron">' + navIconSVG('arrow') + '</span>' +
-      '</a>' +
-      '<a class="old-contact-card" href="' + esc(MAIN_SITE_URL) + '" target="_blank" rel="noopener">' +
-      '<span class="old-contact-badge">' + navIconSVG('globe') + '</span>' +
-      '<div style="flex:1;min-width:0;"><div style="font-weight:600;font-size:13.5px;">malesthetic.pro</div><div class="mono" style="font-size:10.5px;color:var(--ink-dim);">Главный сайт салона</div></div>' +
-      '<span class="master-chevron">' + navIconSVG('arrow') + '</span>' +
-      '</a>' +
-      '<button type="button" class="old-contact-card" data-act="go-tab" data-tab="chat">' +
-      '<span class="old-contact-badge accent">' + navIconSVG('chat-sm') + '<span class="old-contact-dot"></span></span>' +
-      '<div style="flex:1;min-width:0;"><div style="font-weight:600;font-size:13.5px;">Онлайн-администратор</div><div class="mono" style="font-size:10.5px;color:var(--ink-dim);">Личный чат в приложении</div></div>' +
-      '<span class="master-chevron">' + navIconSVG('arrow') + '</span>' +
+      '<button type="button" class="home-loyalty-row" data-act="go-tab" data-tab="card">' +
+      '<span class="home-loyalty-track"><span class="home-loyalty-fill" style="width:' + pct + '%;"></span></span>' +
+      '<span class="home-loyalty-text">' + esc(fmtRub(bal)) + ' · кэшбэк ' + esc(rate) + '%</span>' +
       '</button>';
 
-    // Оценки гостей
+    // 5. Ряд из 4 контурных быстрых карточек (Кабинет / Магазин / Пожелания / Контакты)
     html +=
-      '<div class="section-head-row"><h3 class="section-label">Оценки гостей</h3><span class="section-rule"></span></div>' +
-      '<div class="ratings-grid">' +
-      '<div class="atile rating-tile">' +
-      '<div class="rating-mark">Я</div>' +
-      '<div class="old-eyebrow">Яндекс Карты</div>' +
-      '<div class="rating-score">5.0</div>' +
-      '<div class="mono" style="font-size:10px;color:var(--ink-dim);letter-spacing:0.16em;">★★★★★</div>' +
-      '</div>' +
-      '<div class="atile rating-tile">' +
-      '<div class="rating-mark">2Г</div>' +
-      '<div class="old-eyebrow">2ГИС</div>' +
-      '<div class="rating-score">5.0</div>' +
-      '<div class="mono" style="font-size:10px;color:var(--ink-dim);letter-spacing:0.16em;">★★★★★</div>' +
-      '</div>' +
+      '<div class="quick-4-grid">' +
+      '<button type="button" class="quick-4-tile" data-act="go-tab" data-tab="card">' +
+      navIconSVG('user') +
+      '<span class="quick-4-label">Моя карта</span>' +
+      '</button>' +
+      '<button type="button" class="quick-4-tile" data-act="jump-card-section" data-target="guest-shop-section">' +
+      navIconSVG('bag') +
+      '<span class="quick-4-label">Магазин</span>' +
+      '</button>' +
+      '<button type="button" class="quick-4-tile" data-act="jump-card-section" data-target="guest-wishes-section">' +
+      navIconSVG('gift') +
+      '<span class="quick-4-label">Пожелания</span>' +
+      '</button>' +
+      '<button type="button" class="quick-4-tile" data-act="open-contacts">' +
+      navIconSVG('pin') +
+      '<span class="quick-4-label">Контакты</span>' +
+      '</button>' +
       '</div>';
+
+    // 6. Дополнительный рабочий блок на едином главном экране для Мастера и Руководителя
+    if (role === 'master') {
+      html +=
+        '<div class="atile" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">' +
+        '<div>' +
+        '<p class="eyebrow">Доступ мастера</p>' +
+        '<div style="font-weight:600;font-size:13.5px;margin-top:3px;">Ваш график YClients и зарплата</div>' +
+        '</div>' +
+        '<div style="display:flex;gap:6px;">' +
+        '<button type="button" class="btn btn-primary btn-sm" data-act="go-tab" data-tab="schedule">График</button>' +
+        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="salary">ЗП</button>' +
+        '</div>' +
+        '</div>';
+    } else if (role === 'owner') {
+      html +=
+        '<div class="atile">' +
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">' +
+        '<div><p class="eyebrow">Доступ руководителя</p><div style="font-weight:600;font-size:13.5px;margin-top:2px;">Управление салоном и сетка YClients</div></div>' +
+        '<span class="badge badge-accent">Полный доступ</span>' +
+        '</div>' +
+        '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">' +
+        '<button type="button" class="btn btn-primary btn-sm" data-act="go-tab" data-tab="schedule">Сетка YClients</button>' +
+        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="overview">Обзор и касса</button>' +
+        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="salaries">Зарплаты Чт–Ср</button>' +
+        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="shifts">Смены мастеров</button>' +
+        '</div>' +
+        '</div>';
+    }
 
     return html;
   }
 
-  // ─── Вкладка ГОСТЯ 2: Моя карта (AClientCabinet + AShop) ──────────────────
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  МОЯ КАРТА И МАГАЗИН ЮKASSA (доступны всем ролям в едином приложении)
+  // ═══════════════════════════════════════════════════════════════════════════
 
   function renderGuestCardTab() {
-    let html = renderPhoneLinkBanner() + renderOldBrandCenter(true);
+    let html = renderPhoneLinkBanner();
 
     if (state.card.orderCheck) {
       const oc = state.card.orderCheck;
@@ -2626,7 +2561,7 @@
     }
 
     if (state.card.loading && !state.card.data) {
-      return html + '<div class="state-box"><p class="state-title">Загружаем карту гостя…</p></div>';
+      return html + '<div class="state-box"><p class="state-title">Загружаем карту…</p></div>';
     }
     if (state.card.error && !state.card.data) {
       return (
@@ -2645,37 +2580,21 @@
     const isRegular = p.status_code === 'regular';
     const balance = Math.max(0, Math.round(Number((d.loyalty && d.loyalty.balance) || 0)));
     const ratePct = Number((d.loyalty && d.loyalty.rate_pct) || 5);
-    const barPct = balance > 0 ? Math.max(10, Math.min(100, Math.round((balance / 2000) * 100))) : 8;
 
-    html +=
-      '<p class="old-eyebrow">Личный кабинет</p>' +
-      '<h1 class="old-display-h1 compact">' + esc(p.name || 'Моя карта') + '</h1>';
-
-    // Герой-карточка бонусного баланса из старого приложения AClientCabinet (46px thin)
-    html +=
-      '<div class="loyalty-hero-tile">' +
-      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
-      '<span class="old-eyebrow" style="color:inherit;opacity:0.7;">Бонусный баланс · кэшбэк ' + esc(ratePct) + '%</span>' +
-      '<span class="mono" style="font-size:10px;opacity:0.75;">1 оплата = 1 начисление</span>' +
-      '</div>' +
-      '<div class="loyalty-big-num">' + esc(fmtRub(balance)) + '</div>' +
-      '<div class="loyalty-bar-track"><div class="loyalty-bar-fill" style="width:' + barPct + '%;"></div></div>' +
-      '</div>';
-
-    // Фирменная каменная карта постоянного гостя (#D2D2D2)
+    // Фирменная графитовая карта гостя с лаймовым статусом
     html +=
       '<div class="club-pass">' +
       '<div class="club-pass-top">' +
       '<div class="club-pass-brand">' +
-      monogramSVG('currentColor', 26) +
+      monogramSVG('#F4F0EB', 26) +
       '<div>' +
       '<div class="club-pass-brand-title">Мужская Эстетика</div>' +
       '<div class="club-pass-brand-sub">Карта гостя · Ставрополь</div>' +
       '</div></div>' +
       '<span class="club-status-pill ' + (isRegular ? 'is-regular' : '') + '">' + esc(p.status_label || 'Новенький') + '</span>' +
       '</div>' +
-      '<h2 class="club-pass-owner">' + esc(p.name || 'Гость') + '</h2>' +
-      '<div class="club-pass-phone">' + esc(p.phone_masked || (state.me && state.me.phone_masked) || 'Ставрополь · Лермонтова, 343') + '</div>' +
+      '<h2 class="club-pass-owner">' + esc(p.name || (state.me && state.me.display_name) || 'Гость') + '</h2>' +
+      '<div class="club-pass-phone">' + esc(p.phone_masked || (state.me && state.me.phone_masked) || 'Ставрополь · ул. Лермонтова, 343') + '</div>' +
       '<div class="club-pass-metrics">' +
       '<div>' +
       '<div class="club-pass-metric-label">Завершённых визитов</div>' +
@@ -2683,9 +2602,9 @@
       '<div class="club-pass-metric-note">' + (isRegular ? 'Статус «Постоянник»' : 'Со 2-го визита — «Постоянник»') + '</div>' +
       '</div>' +
       '<div>' +
-      '<div class="club-pass-metric-label">Ставка начисления</div>' +
-      '<div class="club-pass-metric-val">' + esc(ratePct) + '%</div>' +
-      '<div class="club-pass-metric-note">С оплаченных услуг</div>' +
+      '<div class="club-pass-metric-label">Бонусный баланс</div>' +
+      '<div class="club-pass-metric-val">' + esc(fmtRub(balance)) + '</div>' +
+      '<div class="club-pass-metric-note">Кэшбэк ' + esc(ratePct) + '% с оплаты</div>' +
       '</div>' +
       '</div>' +
       '</div>';
@@ -2696,7 +2615,7 @@
       html +=
         '<div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">' +
         '<span style="color:var(--ink-dim);font-size:13px;">Предстоящих записей нет</span>' +
-        '<button type="button" class="btn btn-accent btn-sm" data-act="go-tab" data-tab="book">Записаться</button>' +
+        '<button type="button" class="btn btn-primary btn-sm" data-act="go-tab" data-tab="book">Записаться</button>' +
         '</div>';
     } else {
       d.upcoming.forEach((v, idx) => {
@@ -2704,7 +2623,7 @@
       });
     }
 
-    // Пожелания клиента (видны мастеру в досье)
+    // Пожелания к визиту
     html +=
       '<div id="guest-wishes-section" class="section-head-row"><h3 class="section-label">Пожелания к визиту</h3><span class="section-rule"></span><span class="section-action">Видит мастер</span></div>' +
       '<div class="atile">' +
@@ -2720,7 +2639,7 @@
       '</button>' +
       '</div></div>';
 
-    // Действующие сертификаты и абонементы гостя
+    // Сертификаты и абонементы
     html += '<div class="section-head-row"><h3 class="section-label">Сертификаты и абонементы</h3><span class="section-rule"></span></div>';
     if ((!d.certificates || !d.certificates.length) && (!d.subscriptions || !d.subscriptions.length)) {
       html += '<div class="card-subtle" style="color:var(--ink-dim);font-size:13px;">Активных сертификатов и абонементов пока нет.</div>';
@@ -2748,13 +2667,13 @@
           '<span style="font-weight:600;">Сертификат ' + esc(fmtRub(c.amount)) + '</span>' +
           '<span class="badge ' + (c.status === 'active' ? 'badge-accent' : '') + '">' + esc(c.status_label) + '</span>' +
           '</div>' +
-          '<div class="mono" style="font-size:12px;color:var(--ink);">Код: ' + esc(c.code) + '</div>' +
+          '<div class="mono" style="font-size:12px;">Код: ' + esc(c.code) + '</div>' +
           '<div class="mono" style="font-size:11px;color:var(--ink-dim);margin-top:3px;">Действует до ' + esc(fmtDateHuman(c.expires_at)) + '</div>' +
           '</div>';
       }
     }
 
-    // Магазин онлайн · ЮKassa (AShop старого приложения)
+    // Магазин онлайн · ЮKassa
     const cat = d.catalog || { certificates: [], subscriptions: [] };
     html +=
       '<div id="guest-shop-section" class="section-head-row"><h3 class="section-label">Магазин · ЮKassa</h3><span class="section-rule"></span></div>' +
@@ -2766,13 +2685,13 @@
     if (state.card.purchaseTab === 'cert') {
       html +=
         '<div class="atile">' +
-        '<div style="font-size:12.5px;color:var(--ink-dim);margin-bottom:12px;">Электронный сертификат действует 12 месяцев и активируется в карте сразу после подтверждения оплаты в ЮKassa.</div>' +
+        '<div style="font-size:12.5px;color:var(--ink-dim);margin-bottom:12px;">Электронный сертификат действует 12 месяцев и появляется в карте сразу после подтверждения оплаты в ЮKassa.</div>' +
         '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;">';
       for (const item of (cat.certificates || [])) {
         html +=
           '<button type="button" class="btn btn-surface" style="flex-direction:column;padding:12px 6px;border-radius:16px;min-height:58px;" data-act="buy-cert" data-amount="' + esc(item.amount) + '" ' + (state.card.purchaseBusy ? 'disabled' : '') + '>' +
-          '<span class="mono" style="font-size:13px;letter-spacing:0.04em;">' + esc(fmtRub(item.amount)) + '</span>' +
-          '<span style="font-size:8.5px;color:var(--ink-dim);margin-top:3px;">Оформить</span>' +
+          '<span class="mono" style="font-size:13px;">' + esc(fmtRub(item.amount)) + '</span>' +
+          '<span style="font-size:8.5px;color:var(--ink-dim);margin-top:3px;">Купить</span>' +
           '</button>';
       }
       html += '</div></div>';
@@ -2784,14 +2703,14 @@
           '<div style="font-weight:600;font-size:14px;">' + esc(subItem.title) + ' · ' + esc(subItem.visits_total) + ' визита</div>' +
           '<div class="mono" style="font-size:11px;color:var(--ink-dim);margin-top:2px;">' + esc(subItem.tier_label) + ' · ' + esc(subItem.duration_days) + ' дней</div>' +
           '</div>' +
-          '<button type="button" class="btn btn-accent btn-sm mono" data-act="buy-sub" data-plan="' + esc(subItem.plan) + '" data-tier="' + esc(subItem.tier) + '" data-price="' + esc(subItem.price_rub) + '" ' + (state.card.purchaseBusy ? 'disabled' : '') + '>' +
+          '<button type="button" class="btn btn-primary btn-sm mono" data-act="buy-sub" data-plan="' + esc(subItem.plan) + '" data-tier="' + esc(subItem.tier) + '" data-price="' + esc(subItem.price_rub) + '" ' + (state.card.purchaseBusy ? 'disabled' : '') + '>' +
           esc(fmtRub(subItem.price_rub)) +
           '</button>' +
           '</div>';
       }
     }
 
-    // Полная история посещений от новых к старым
+    // История посещений
     html +=
       '<div class="section-head-row">' +
       '<h3 class="section-label">История посещений</h3>' +
@@ -2829,7 +2748,9 @@
     return html;
   }
 
-  // ─── Вкладка ГОСТЯ 3: Личный чат с онлайн-администратором (AChat) ─────────
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  ЛИЧНЫЙ ЧАТ С ОНЛАЙН-АДМИНИСТРАТОРОМ
+  // ═══════════════════════════════════════════════════════════════════════════
 
   function renderGuestChatTab() {
     let msgsHTML = '';
@@ -2844,14 +2765,14 @@
         '</div>';
     } else if (!state.chat.messages.length) {
       msgsHTML =
-        '<div class="atile" style="margin-top:8px;">' +
-        '<p class="old-eyebrow" style="margin-bottom:6px;">Прямая линия салона</p>' +
+        '<div class="atile" style="margin-top:6px;">' +
+        '<p class="eyebrow" style="margin-bottom:6px;">Прямая линия салона</p>' +
         '<div style="font-weight:600;font-size:15px;margin-bottom:6px;">Онлайн-администратор</div>' +
         '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 12px;line-height:1.5;">Напишите вопрос по записи, переносу визита, парковке на Лермонтова, 343 или сертификатам — администратор ответит в этот диалог.</p>' +
         '<div class="chip-row" style="margin-bottom:0;">' +
-        '<button type="button" class="maya-chip" data-act="chat-quick" data-text="Здравствуйте! Подскажите свободные окна на сегодня.">Окна сегодня</button>' +
-        '<button type="button" class="maya-chip" data-act="chat-quick" data-text="Подскажите, где удобнее припарковаться у салона?">Парковка</button>' +
-        '<button type="button" class="maya-chip" data-act="chat-quick" data-text="Хочу уточнить детали по подарочному сертификату.">Сертификат</button>' +
+        '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Здравствуйте! Подскажите свободные окна на сегодня.">Окна сегодня</button>' +
+        '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Подскажите, где удобнее припарковаться у салона?">Парковка</button>' +
+        '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Хочу уточнить детали по подарочному сертификату.">Сертификат</button>' +
         '</div>' +
         '</div>';
     } else {
@@ -2873,7 +2794,7 @@
       '<span class="chat-online-dot"></span>' +
       '<div style="flex:1;min-width:0;">' +
       '<div style="font-weight:600;font-size:13px;">Администратор · Мужская Эстетика</div>' +
-      '<div class="mono" style="font-size:10px;color:var(--ink-faint);">Ежедневно 10:00–21:00 МСК</div>' +
+      '<div class="mono" style="font-size:10px;color:var(--ink-dim);">Ежедневно 10:00–21:00 МСК</div>' +
       '</div>' +
       '</div>' +
       '<div id="club-chat-messages" class="chat-messages">' +
@@ -2895,125 +2816,171 @@
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  КАБИНЕТ МАСТЕРА: Расписание (ALiveSchedule + Список), Зарплата, Уведомления
+  //  СЕТКА РАСПИСАНИЯ В ПРИВЫЧНОМ СТИЛЕ ЖУРНАЛА YCLIENTS (10:00–21:00)
   // ═══════════════════════════════════════════════════════════════════════════
 
-  const OWNER_SCHEDULE_STAFF_LIST = [
-    { id: 1461615, short: 'Моё · Стас' },
-    { id: 1460233, short: 'Илья' },
-    { id: 1461618, short: 'Алексей' },
-    { id: 1461621, short: 'Максим' },
-    { id: 3278920, short: 'Александр' },
-  ];
-
-  function renderHourlyJournalGrid(d, isToday) {
+  function renderYClientsJournalGrid(visibleCols, isToday) {
     const START_H = 10;
     const END_H = 21;
-    const HOUR_PX = 64;
+    const HOUR_PX = 66;
+    const GUTTER_PX = 46;
     const startMin = START_H * 60;
     const endMin = END_H * 60;
     const canvasH = (END_H - START_H) * HOUR_PX + 20;
-    const records = (d.records || []).slice();
+    const nCols = Math.max(1, visibleCols.length);
+    const minColPx = nCols === 1 ? 260 : 114;
+    const innerMinW = GUTTER_PX + nCols * minColPx;
 
-    let inner = '';
+    // 1. Шапка колонок мастеров (как в журнале YClients: портрет + имя + часы смены)
+    let colHeadersHTML = '<div class="yc-col-headers">';
+    for (const col of visibleCols) {
+      const shiftHrs =
+        col.is_working && col.shift_slots && col.shift_slots.length
+          ? col.shift_slots[0].from + '–' + col.shift_slots[col.shift_slots.length - 1].to
+          : 'Выходной';
+      const avInner = col.photo
+        ? '<img src="' + esc(col.photo) + '" alt="" loading="lazy" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'inline\';"><span style="display:none;">' + esc(col.initials) + '</span>'
+        : esc(col.initials);
+      colHeadersHTML +=
+        '<div class="yc-col-head ' + (nCols === 1 ? 'single' : '') + '">' +
+        '<span class="yc-col-avatar">' + avInner + '</span>' +
+        '<div class="yc-col-meta">' +
+        '<div class="yc-col-name">' + esc(nCols === 1 ? col.master_name : col.short_name) + '</div>' +
+        '<div class="yc-col-hours">' + esc(shiftHrs) + ' · ' + esc((col.records || []).length) + ' зап.</div>' +
+        '</div>' +
+        '</div>';
+    }
+    colHeadersHTML += '</div>';
+
+    // 2. Часовая шкала слева + часовые и получасовые линии YClients
+    let canvasInner = '<div class="yc-gutter-bg"></div>';
     for (let h = START_H; h <= END_H; h++) {
       const top = 10 + (h - START_H) * HOUR_PX;
       const lbl = String(h).padStart(2, '0') + ':00';
-      inner +=
-        '<div class="journal-hour-label" style="top:' + top + 'px;">' + lbl + '</div>' +
-        '<div class="journal-hour-line" style="top:' + top + 'px;"></div>';
-    }
-
-    // Нормализуем интервалы записей для расчёта высоты и свободных окон
-    const intervals = [];
-    for (const r of records) {
-      const sMin = parseHHMMToMin(r.time);
-      if (sMin === null) continue;
-      let eMin = parseHHMMToMin(r.end_time);
-      if (eMin === null || eMin <= sMin) {
-        const dur = Number(r.duration_min || 60);
-        eMin = sMin + (dur > 15 ? dur : 60);
+      canvasInner +=
+        '<div class="yc-hour-label" style="top:' + top + 'px;">' + lbl + '</div>' +
+        '<div class="yc-hour-line" style="top:' + top + 'px;"></div>';
+      if (h < END_H) {
+        const halfTop = Math.round(top + HOUR_PX / 2);
+        canvasInner += '<div class="yc-half-line" style="top:' + halfTop + 'px;"></div>';
       }
-      intervals.push({
-        rec: r,
-        sMin: Math.max(startMin, Math.min(endMin - 15, sMin)),
-        eMin: Math.max(startMin + 20, Math.min(endMin, eMin)),
-      });
     }
-    intervals.sort((a, b) => a.sMin - b.sMin);
 
-    // Пунктирные свободные окна (+ ОКНО) по рабочему интервалу смены, как в ALiveSchedule
-    if (d.is_working) {
-      const shiftRanges =
-        d.shift_slots && d.shift_slots.length
-          ? d.shift_slots.map((s) => ({
-              from: Math.max(startMin, parseHHMMToMin(s.from) || startMin),
-              to: Math.min(endMin, parseHHMMToMin(s.to) || endMin),
-            }))
-          : [{ from: startMin, to: endMin }];
+    // 3. Колонки мастеров с штриховкой нерабочих часов, свободными окнами и карточками записей YClients
+    visibleCols.forEach((col, cIdx) => {
+      const colLeftCalc = 'calc(' + GUTTER_PX + 'px + (100% - ' + GUTTER_PX + 'px) * ' + cIdx + ' / ' + nCols + ')';
+      const colWidthCalc = 'calc((100% - ' + GUTTER_PX + 'px) / ' + nCols + ')';
+      let trackInner = '';
 
-      for (const sr of shiftRanges) {
-        let cursor = sr.from;
+      // Штриховка до начала смены и после конца смены
+      if (col.is_working && col.shift_slots && col.shift_slots.length) {
+        const wStart = Math.max(startMin, parseHHMMToMin(col.shift_slots[0].from) || startMin);
+        const wEnd = Math.min(endMin, parseHHMMToMin(col.shift_slots[col.shift_slots.length - 1].to) || endMin);
+        if (wStart > startMin) {
+          const hPx = Math.round(((wStart - startMin) / 60) * HOUR_PX);
+          trackInner += '<div class="yc-off-band" style="top:10px;height:' + hPx + 'px;"></div>';
+        }
+        if (wEnd < endMin) {
+          const tPx = Math.round(10 + ((wEnd - startMin) / 60) * HOUR_PX);
+          const hPx = Math.round(((endMin - wEnd) / 60) * HOUR_PX);
+          trackInner += '<div class="yc-off-band" style="top:' + tPx + 'px;height:' + hPx + 'px;"></div>';
+        }
+      }
+
+      const intervals = [];
+      for (const r of (col.records || [])) {
+        const sMin = parseHHMMToMin(r.time);
+        if (sMin === null) continue;
+        let eMin = parseHHMMToMin(r.end_time);
+        if (eMin === null || eMin <= sMin) eMin = sMin + 60;
+        intervals.push({
+          rec: r,
+          sMin: Math.max(startMin, Math.min(endMin - 15, sMin)),
+          eMin: Math.max(startMin + 20, Math.min(endMin, eMin)),
+        });
+      }
+      intervals.sort((a, b) => a.sMin - b.sMin);
+
+      // Пунктирные свободные окна >= 45 мин внутри рабочей смены
+      if (col.is_working) {
+        const wFrom = col.shift_slots && col.shift_slots.length
+          ? Math.max(startMin, parseHHMMToMin(col.shift_slots[0].from) || startMin)
+          : startMin;
+        const wTo = col.shift_slots && col.shift_slots.length
+          ? Math.min(endMin, parseHHMMToMin(col.shift_slots[col.shift_slots.length - 1].to) || endMin)
+          : endMin;
+        let cursor = wFrom;
         for (const iv of intervals) {
-          if (iv.eMin <= sr.from || iv.sMin >= sr.to) continue;
+          if (iv.eMin <= wFrom || iv.sMin >= wTo) continue;
           if (iv.sMin - cursor >= 45) {
-            const gTop = 10 + ((cursor - startMin) / 60) * HOUR_PX + 3;
-            const gHeight = Math.max(26, ((iv.sMin - cursor) / 60) * HOUR_PX - 6);
-            inner +=
-              '<div class="journal-gap-slot" style="top:' + Math.round(gTop) + 'px;height:' + Math.round(gHeight) + 'px;">' +
-              '<span>Свободно ' + minToHHMM(cursor) + '–' + minToHHMM(iv.sMin) + '</span>' +
+            const gTop = Math.round(10 + ((cursor - startMin) / 60) * HOUR_PX + 2);
+            const gH = Math.max(22, Math.round(((iv.sMin - cursor) / 60) * HOUR_PX - 4));
+            trackInner +=
+              '<div class="yc-free-gap" style="top:' + gTop + 'px;height:' + gH + 'px;">' +
+              (nCols <= 2 ? ('Свободно ' + minToHHMM(cursor) + '–' + minToHHMM(iv.sMin)) : (minToHHMM(cursor))) +
               '</div>';
           }
           cursor = Math.max(cursor, iv.eMin);
         }
-        if (sr.to - cursor >= 45) {
-          const gTop = 10 + ((cursor - startMin) / 60) * HOUR_PX + 3;
-          const gHeight = Math.max(26, ((sr.to - cursor) / 60) * HOUR_PX - 6);
-          inner +=
-            '<div class="journal-gap-slot" style="top:' + Math.round(gTop) + 'px;height:' + Math.round(gHeight) + 'px;">' +
-            '<span>Свободно ' + minToHHMM(cursor) + '–' + minToHHMM(sr.to) + '</span>' +
+        if (wTo - cursor >= 45) {
+          const gTop = Math.round(10 + ((cursor - startMin) / 60) * HOUR_PX + 2);
+          const gH = Math.max(22, Math.round(((wTo - cursor) / 60) * HOUR_PX - 4));
+          trackInner +=
+            '<div class="yc-free-gap" style="top:' + gTop + 'px;height:' + gH + 'px;">' +
+            (nCols <= 2 ? ('Свободно ' + minToHHMM(cursor) + '–' + minToHHMM(wTo)) : (minToHHMM(cursor))) +
             '</div>';
         }
       }
-    }
 
-    // Живая линия текущего московского времени
+      // Блоки записей YClients (клик открывает досье гостя)
+      for (const iv of intervals) {
+        const r = iv.rec;
+        const isReg = r.guest_status_code === 'regular';
+        const isAtt = Number(r.attendance) === 1;
+        const top = Math.round(10 + ((iv.sMin - startMin) / 60) * HOUR_PX + 1);
+        const height = Math.max(38, Math.round(((iv.eMin - iv.sMin) / 60) * HOUR_PX - 3));
+        const showSvc = height >= 48;
+        const timeText = nCols <= 2 && r.end_time ? (r.time + '–' + r.end_time) : r.time;
+        const badgeShort = nCols > 2 ? (isReg ? 'Пост.' : 'Нов.') : (r.guest_status_label || 'Новенький');
+
+        trackInner +=
+          '<button type="button" class="yc-appt ' + (isReg ? 'is-regular ' : '') + (isAtt ? 'is-attended' : '') + '" style="top:' + top + 'px;height:' + height + 'px;" data-act="open-dossier" data-rid="' + esc(r.record_id) + '">' +
+          '<div class="yc-appt-top">' +
+          '<span class="yc-appt-time">' + esc(timeText) + '</span>' +
+          '<span class="yc-appt-tag ' + (isReg ? 'regular' : '') + '">' + esc(badgeShort) + '</span>' +
+          '</div>' +
+          '<div class="yc-appt-client">' + esc(r.client_name) + '</div>' +
+          (showSvc ? '<div class="yc-appt-svc">' + esc(shortServiceLabel(r.services_label)) + '</div>' : '') +
+          '</button>';
+      }
+
+      canvasInner +=
+        '<div class="yc-col-track ' + (!col.is_working ? 'off-day' : '') + '" style="left:' + colLeftCalc + ';width:' + colWidthCalc + ';">' +
+        trackInner +
+        '</div>';
+    });
+
+    // 4. Красная линия текущего времени как в журнале YClients
     if (isToday) {
       const nowMin = currentMoscowMinutes();
       if (nowMin >= startMin && nowMin <= endMin) {
         const nowTop = Math.round(10 + ((nowMin - startMin) / 60) * HOUR_PX);
-        inner +=
-          '<div class="journal-now-line" style="top:' + nowTop + 'px;">' +
-          '<span class="journal-now-badge">' + esc(minToHHMM(nowMin)) + '</span>' +
+        canvasInner +=
+          '<div class="yc-now-line" style="top:' + nowTop + 'px;">' +
+          '<span class="yc-now-badge">' + esc(minToHHMM(nowMin)) + '</span>' +
           '</div>';
       }
     }
 
-    // Карточки записей (открывают досье клиента)
-    for (let i = 0; i < intervals.length; i++) {
-      const iv = intervals[i];
-      const r = iv.rec;
-      const isReg = r.guest_status_code === 'regular';
-      const top = Math.round(10 + ((iv.sMin - startMin) / 60) * HOUR_PX + 2);
-      const rawH = Math.round(((iv.eMin - iv.sMin) / 60) * HOUR_PX - 4);
-      const height = Math.max(46, rawH);
-      inner +=
-        '<button type="button" class="journal-rec-block" style="top:' + top + 'px;height:' + height + 'px;" data-act="open-dossier" data-rid="' + esc(r.record_id) + '">' +
-        '<div style="min-width:0;flex:1;">' +
-        '<div style="display:flex;align-items:center;gap:6px;">' +
-        '<span class="mono" style="font-size:11px;font-weight:600;color:var(--ink);">' + esc(r.time) + '</span>' +
-        '<span style="font-size:12.5px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(r.client_name) + '</span>' +
-        '</div>' +
-        '<div style="font-size:11px;color:var(--ink-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(r.services_label) + '</div>' +
-        '</div>' +
-        '<span class="badge ' + (isReg ? 'badge-accent' : '') + '">' + esc(r.guest_status_label) + '</span>' +
-        '</button>';
-    }
-
     return (
-      '<div id="master-journal-anchor" class="journal-card">' +
-      '<div class="journal-canvas" style="height:' + canvasH + 'px;">' +
-      inner +
+      '<div class="yc-journal-shell">' +
+      '<div class="yc-grid-scroll">' +
+      '<div class="yc-grid-inner" style="min-width:' + innerMinW + 'px;">' +
+      colHeadersHTML +
+      '<div class="yc-canvas" style="height:' + canvasH + 'px;">' +
+      canvasInner +
+      '</div>' +
+      '</div>' +
       '</div>' +
       '</div>'
     );
@@ -3023,74 +2990,45 @@
     const ms = state.masterSchedule;
     const isOwner = Boolean(state.me && state.me.role === 'owner');
     const ownSid = Number((state.me && state.me.staff_id) || 1461615);
-    const activeSid = isOwner ? Number(ms.staffId || ownSid) : ownSid;
     const today = (state.me && state.me.salon && state.me.salon.today) || todayMoscowISO();
+    const mp = state.masterPush;
+
+    const allCols = ms.columns || [];
+    let visibleCols = allCols;
+    if (isOwner) {
+      if (ms.staffFilter === 'all') {
+        const workingCols = allCols.filter((c) => c.is_working || (c.records && c.records.length > 0));
+        visibleCols = workingCols.length ? workingCols : allCols;
+      } else {
+        visibleCols = allCols.filter((c) => Number(c.staff_id) === Number(ms.staffFilter));
+      }
+    }
+
+    const totalRecs = visibleCols.reduce((sum, c) => sum + ((c.records || []).length), 0);
+    const workingCount = allCols.filter((c) => c.is_working).length;
+    const subSummary = isOwner && ms.staffFilter === 'all'
+      ? (workingCount + ' в смене · ' + totalRecs + ' ' + recWord(totalRecs))
+      : (totalRecs + ' ' + recWord(totalRecs) + ' · YClients');
+
+    let html =
+      '<div class="yc-toolbar">' +
+      '<div class="yc-date-nav">' +
+      '<button type="button" class="yc-arrow-btn" data-act="master-date" data-date="' + esc(addDaysISO(ms.date, -1)) + '" aria-label="Предыдущий день">‹</button>' +
+      '<div class="yc-date-center">' +
+      '<div class="yc-date-title">' + esc(fmtDateJournalHeader(ms.date)) + '</div>' +
+      '<div class="yc-date-sub">' + esc(subSummary) + '</div>' +
+      '</div>' +
+      '<button type="button" class="yc-arrow-btn" data-act="master-date" data-date="' + esc(addDaysISO(ms.date, 1)) + '" aria-label="Следующий день">›</button>' +
+      '</div>' +
+      '<button type="button" class="back-btn" data-act="master-date" data-date="' + esc(today) + '">Сегодня</button>' +
+      '</div>';
+
+    // Полоса выбора даты + Push + вид Сетка / Список
     const stripDates = [];
     for (let i = -1; i <= 5; i++) stripDates.push(addDaysISO(today, i));
     if (!stripDates.includes(ms.date)) stripDates.unshift(ms.date);
 
-    const recCount = ms.data && Array.isArray(ms.data.records) ? ms.data.records.length : 0;
-    const salData = state.masterSalary.data;
-    const salBadge = salData && typeof salData.salary === 'number' ? fmtRub(salData.salary) : 'ЧТ–СР';
-
-    let html = renderOldBrandCenter(true);
-
-    if (isOwner) {
-      const mp = state.masterPush;
-      const pushBtn = mp.subscribed
-        ? '<button type="button" class="btn btn-surface btn-sm" data-act="disable-push" ' + (mp.busy ? 'disabled' : '') + '>Push вкл</button>'
-        : '<button type="button" class="btn btn-accent btn-sm" data-act="enable-push" ' + (mp.busy ? 'disabled' : '') + '>' + (mp.busy ? '…' : 'Включить push') + '</button>';
-      html +=
-        '<p class="old-eyebrow">Руководитель · Мастер</p>' +
-        '<h1 class="old-display-h1 compact">' + (activeSid === ownSid ? 'Моё расписание' : 'Расписание мастера') + '</h1>' +
-        '<div class="atile" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 15px;">' +
-        '<div><div class="old-eyebrow" style="margin-bottom:2px;">Личные оповещения</div>' +
-        '<div style="font-size:12.5px;">' + (mp.subscribed ? 'Web Push о ваших записях активны' : 'Push о новой записи, переносе и отмене') + '</div></div>' +
-        pushBtn +
-        '</div>' +
-        (mp.error ? '<div class="banner banner-error">' + esc(mp.error) + '</div>' : '') +
-        (mp.info ? '<div class="banner banner-accent">' + esc(mp.info) + '</div>' : '') +
-        '<div class="date-strip" style="margin-bottom:12px;">' +
-        OWNER_SCHEDULE_STAFF_LIST.map((st) =>
-          '<button type="button" class="seg-tab ' + (activeSid === st.id ? 'active' : '') + '" style="flex:0 0 auto;" data-act="owner-sched-staff" data-sid="' + st.id + '">' +
-          esc(st.short) +
-          '</button>'
-        ).join('') +
-        '</div>';
-    } else {
-      const mFirst = firstNameOf(state.me && state.me.display_name, 'Мастер');
-      html +=
-        '<p class="old-eyebrow">Рабочий кабинет · Мастер</p>' +
-        '<h1 class="old-display-h1 compact">Добрый день, ' + esc(mFirst) + '</h1>' +
-        '<div class="bento-squircles-2">' +
-        renderSquircleTile({
-          act: 'focus-journal',
-          kind: 'radar',
-          badge: recCount + ' ЗАП.',
-          caption: 'Записи дня',
-          tone: 'tone-obsidian',
-          delay: '0s',
-        }) +
-        renderSquircleTile({
-          act: 'go-tab',
-          attrs: 'data-tab="salary"',
-          kind: 'payout',
-          badge: salBadge,
-          caption: 'Личная зарплата',
-          tone: 'tone-stone',
-          delay: '1.6s',
-        }) +
-        '</div>';
-    }
-
-    html +=
-      '<div class="section-head-row" style="margin-top:4px;">' +
-      '<h2 class="section-label">' + esc(fmtDateHuman(ms.date)) + '</h2>' +
-      '<span class="section-rule"></span>' +
-      '<input type="date" id="master-date-picker" class="input mono" style="width:auto;padding:5px 9px;font-size:11px;" value="' + esc(ms.date) + '">' +
-      '</div>' +
-      '<div class="date-strip">';
-
+    html += '<div class="date-strip" style="margin-bottom:9px;">';
     for (const ds of stripDates) {
       const p = fmtDateShort(ds);
       html +=
@@ -3101,8 +3039,38 @@
     }
     html += '</div>';
 
+    // Для руководителя: фильтр «Все в смене (многоколоночная сетка YClients)» либо конкретный мастер
+    if (isOwner) {
+      html +=
+        '<div class="chip-row" style="margin-bottom:9px;">' +
+        '<button type="button" class="service-pill-chip ' + (ms.staffFilter === 'all' ? 'active' : '') + '" data-act="owner-sched-filter" data-filter="all">Все в смене</button>' +
+        STAFF_CATALOG.map((st) => {
+          const label = st.id === ownSid ? ('Моё · ' + st.short) : st.short;
+          const act = Number(ms.staffFilter) === st.id ? 'active' : '';
+          return '<button type="button" class="service-pill-chip ' + act + '" data-act="owner-sched-filter" data-filter="' + st.id + '">' + esc(label) + '</button>';
+        }).join('') +
+        '</div>';
+    }
+
+    // Компактная панель: календарь, переключатель Сетка YClients / Список и Web Push
+    html +=
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:10px;flex-wrap:wrap;">' +
+      '<div style="display:flex;gap:5px;">' +
+      '<button type="button" class="back-btn" style="' + (ms.viewMode === 'grid' ? 'background:var(--pill-dark);color:var(--pill-dark-ink);border-color:var(--pill-dark);' : '') + '" data-act="sched-view" data-mode="grid">Сетка YClients</button>' +
+      '<button type="button" class="back-btn" style="' + (ms.viewMode === 'list' ? 'background:var(--pill-dark);color:var(--pill-dark-ink);border-color:var(--pill-dark);' : '') + '" data-act="sched-view" data-mode="list">Список</button>' +
+      '</div>' +
+      '<div style="display:flex;align-items:center;gap:6px;">' +
+      (mp.subscribed
+        ? '<button type="button" class="back-btn" data-act="disable-push" ' + (mp.busy ? 'disabled' : '') + '>🔔 Push вкл</button>'
+        : '<button type="button" class="back-btn" data-act="enable-push" ' + (mp.busy ? 'disabled' : '') + '>🔔 Push</button>') +
+      '<input type="date" id="master-date-picker" class="input mono" style="width:auto;padding:5px 8px;font-size:10.5px;border-radius:999px;" value="' + esc(ms.date) + '">' +
+      '</div>' +
+      '</div>' +
+      (mp.error ? '<div class="banner banner-error">' + esc(mp.error) + '</div>' : '') +
+      (mp.info ? '<div class="banner banner-accent">' + esc(mp.info) + '</div>' : '');
+
     if (ms.loading) {
-      return html + '<div class="state-box"><p class="state-title">Загружаем расписание из YClients…</p></div>';
+      return html + '<div class="state-box"><p class="state-title">Загружаем сетку журнала YClients…</p></div>';
     }
     if (ms.error) {
       return (
@@ -3115,58 +3083,50 @@
       );
     }
 
-    const d = ms.data;
-    if (!d) return html;
-    const shiftText =
-      d.is_working && d.shift_slots && d.shift_slots.length
-        ? 'Смена ' + d.shift_slots.map((s) => s.from + '–' + s.to).join(', ')
-        : 'Выходной по графику';
-
-    html +=
-      '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">' +
-      '<span class="mono" style="font-size:11px;color:var(--ink-dim);">' + esc(shiftText) + ' · Записей: ' + esc((d.records || []).length) + '</span>' +
-      '<div style="display:flex;gap:5px;">' +
-      '<button type="button" class="back-btn" style="' + (ms.viewMode === 'grid' ? 'background:var(--inv-bg);color:var(--inv-ink);border-color:var(--inv-bg);' : '') + '" data-act="sched-view" data-mode="grid">Сетка</button>' +
-      '<button type="button" class="back-btn" style="' + (ms.viewMode === 'list' ? 'background:var(--inv-bg);color:var(--inv-ink);border-color:var(--inv-bg);' : '') + '" data-act="sched-view" data-mode="list">Список</button>' +
-      '</div>' +
-      '</div>';
-
-    if (!d.records || !d.records.length) {
-      html += '<div class="state-box"><p class="state-title">На выбранный день записей нет</p><p class="state-desc" style="margin-bottom:0;">' + esc(shiftText) + '</p></div>';
-      if (ms.viewMode === 'grid' && d.is_working) {
-        html += renderHourlyJournalGrid(d, ms.date === today);
-      }
-      return html;
+    if (!visibleCols.length) {
+      return html + '<div class="state-box"><p class="state-title">Нет данных по сменам на выбранный день</p></div>';
     }
 
     if (ms.viewMode === 'grid') {
-      html += renderHourlyJournalGrid(d, ms.date === today);
+      html += renderYClientsJournalGrid(visibleCols, ms.date === today);
     } else {
-      html += '<div id="master-journal-anchor">';
-      for (const r of d.records) {
-        const isReg = r.guest_status_code === 'regular';
-        html +=
-          '<button type="button" class="schedule-row" data-act="open-dossier" data-rid="' + esc(r.record_id) + '">' +
-          '<div class="schedule-time">' + esc(r.time) + '</div>' +
-          '<div class="schedule-main">' +
-          '<div class="schedule-client">' + esc(r.client_name) + '</div>' +
-          '<div class="schedule-service">' + esc(r.services_label) + '</div>' +
-          '</div>' +
-          '<span class="badge ' + (isReg ? 'badge-accent' : '') + '">' + esc(r.guest_status_label) + '</span>' +
-          '</button>';
+      let anyRecs = false;
+      for (const col of visibleCols) {
+        if (!col.records || !col.records.length) continue;
+        anyRecs = true;
+        if (visibleCols.length > 1) {
+          html += '<div class="section-head-row" style="margin-top:10px;"><span class="section-label">' + esc(col.master_name) + '</span><span class="section-rule"></span></div>';
+        }
+        for (const r of col.records) {
+          const isReg = r.guest_status_code === 'regular';
+          html +=
+            '<button type="button" class="schedule-row" data-act="open-dossier" data-rid="' + esc(r.record_id) + '">' +
+            '<div class="schedule-time">' + esc(r.time) + '</div>' +
+            '<div class="schedule-main">' +
+            '<div class="schedule-client">' + esc(r.client_name) + '</div>' +
+            '<div class="schedule-service">' + esc(r.services_label) + '</div>' +
+            '</div>' +
+            '<span class="badge ' + (isReg ? 'badge-accent' : '') + '">' + esc(r.guest_status_label) + '</span>' +
+            '</button>';
+        }
       }
-      html += '</div>';
+      if (!anyRecs) {
+        html += '<div class="state-box"><p class="state-title">На выбранный день записей нет</p></div>';
+      }
     }
 
     return html;
   }
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  ЛИЧНАЯ ЗАРПЛАТА МАСТЕРА И ОПОВЕЩЕНИЯ
+  // ═══════════════════════════════════════════════════════════════════════════
+
   function renderMasterSalaryTab() {
     const ms = state.masterSalary;
     let html =
-      renderOldBrandCenter(true) +
-      '<p class="old-eyebrow">Четверговые выплаты · МСК</p>' +
-      '<h1 class="old-display-h1 compact">Личная зарплата</h1>';
+      '<p class="eyebrow">Четверговые выплаты · МСК</p>' +
+      '<h1 class="page-title">Личная зарплата</h1>';
 
     if (ms.loading && !ms.data) {
       return html + '<div class="state-box"><p class="state-title">Рассчитываем зарплату по оплатам YClients…</p></div>';
@@ -3197,12 +3157,12 @@
     html +=
       '<div class="atile strong ' + (d.is_payout_today ? 'card-accent-border' : '') + '">' +
       '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
-      '<span class="old-eyebrow">' + esc(d.cycle_title) + '</span>' +
+      '<span class="eyebrow">' + esc(d.cycle_title) + '</span>' +
       '<span class="badge ' + (d.payout_confirmed ? 'badge-ok' : (d.is_payout_today ? 'badge-accent' : '')) + '">' +
       esc(d.payout_status_label) +
       '</span>' +
       '</div>' +
-      '<div class="hero-figure ' + (d.is_payout_today ? 'accent' : '') + '">' + esc(fmtRub(d.salary)) + '</div>' +
+      '<div class="hero-figure">' + esc(fmtRub(d.salary)) + '</div>' +
       '<div class="data-row"><span style="color:var(--ink-dim);">Период (Чт–Ср, МСК)</span><span class="mono">' + esc(fmtDateHuman(d.start)) + ' — ' + esc(fmtDateHuman(d.end)) + '</span></div>' +
       '<div class="data-row"><span style="color:var(--ink-dim);">Дата выплаты</span><span class="mono">' + esc(fmtDateHuman(d.payday)) + '</span></div>' +
       '<div class="data-row"><span style="color:var(--ink-dim);">Оплаченные услуги (после скидок)</span><span class="mono">' + esc(fmtRub(d.gross)) + '</span></div>' +
@@ -3217,11 +3177,11 @@
       html +=
         '<div class="atile">' +
         '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">' +
-        '<span class="old-eyebrow">Начисления нового четверга</span>' +
+        '<span class="eyebrow">Начисления нового четверга</span>' +
         '<span class="mono" style="font-size:10.5px;color:var(--ink-dim);">След. выплата ' + esc(fmtDateHuman(nt.payday)) + '</span>' +
         '</div>' +
         '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;">' +
-        '<span style="font-size:13px;color:var(--ink-dim);">Выручка сегодня: <strong class="mono" style="color:var(--ink);">' + esc(fmtRub(nt.gross)) + '</strong> (' + esc(nt.percent) + '%)</span>' +
+        '<span style="font-size:13px;color:var(--ink-dim);">Выручка сегодня: <strong class="mono" style="color:var(--ink-strong);">' + esc(fmtRub(nt.gross)) + '</strong> (' + esc(nt.percent) + '%)</span>' +
         '<span class="mono" style="font-size:18px;font-weight:600;">' + esc(fmtRub(nt.salary)) + '</span>' +
         '</div>' +
         '<div class="mono" style="font-size:11px;color:var(--ink-faint);margin-top:6px;">Новый период: ' + esc(fmtDateHuman(nt.start)) + ' — ' + esc(fmtDateHuman(nt.end)) + '</div>' +
@@ -3237,30 +3197,25 @@
   function renderMasterNotificationsTab() {
     const mp = state.masterPush;
     return (
-      renderOldBrandCenter(true) +
-      '<p class="old-eyebrow">Оповещения сотрудника</p>' +
-      '<h1 class="old-display-h1 compact">Web Push</h1>' +
+      '<p class="eyebrow">Оповещения сотрудника</p>' +
+      '<h1 class="page-title">Web Push</h1>' +
       '<div class="atile strong">' +
-      '<p class="old-eyebrow" style="margin-bottom:8px;">Мгновенные уведомления</p>' +
       '<div style="font-size:13px;color:var(--ink-dim);line-height:1.55;margin-bottom:14px;">' +
-      'Получайте оповещения о <strong>новой записи</strong>, <strong>переносе</strong> и <strong>отмене</strong> ваших визитов. Нажатие на уведомление открывает актуальное расписание. При выходе из аккаунта подписка устройства отвязывается.' +
+      'Получайте уведомления о <strong>новой записи</strong>, <strong>переносе</strong> и <strong>отмене</strong> ваших визитов. Нажатие на уведомление открывает ваш график. При выходе из аккаунта подписка устройства отвязывается.' +
       '</div>' +
       '<div class="data-row"><span style="color:var(--ink-dim);">Разрешение браузера</span><span class="mono">' + esc(mp.permission) + '</span></div>' +
       '<div class="data-row" style="margin-bottom:14px;"><span style="color:var(--ink-dim);">Статус устройства</span><span class="badge ' + (mp.subscribed ? 'badge-ok' : '') + '">' + (mp.subscribed ? 'Подключено' : 'Не подключено') + '</span></div>' +
       (mp.subscribed
         ? '<button type="button" class="btn btn-outline btn-full" data-act="disable-push" ' + (mp.busy ? 'disabled' : '') + '>Отключить уведомления на устройстве</button>'
-        : '<button type="button" class="btn btn-accent btn-full" data-act="enable-push" ' + (mp.busy ? 'disabled' : '') + '>Включить Web Push уведомления</button>') +
+        : '<button type="button" class="btn btn-primary btn-full" data-act="enable-push" ' + (mp.busy ? 'disabled' : '') + '>Включить Web Push уведомления</button>') +
       '</div>' +
       (mp.info ? '<div class="banner">' + esc(mp.info) + '</div>' : '') +
-      (mp.error ? '<div class="banner banner-error">' + esc(mp.error) + '</div>' : '') +
-      (mp.permission === 'denied'
-        ? '<div class="banner">Разрешение на push отклонено в настройках браузера. Вкладка «Расписание» работает без ограничений.</div>'
-        : '')
+      (mp.error ? '<div class="banner banner-error">' + esc(mp.error) + '</div>' : '')
     );
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  КАБИНЕТ РУКОВОДИТЕЛЯ: Обзор (ALivePanel: KPI + Donut + Bars), Зарплаты, Смены
+  //  РАЗДЕЛЫ РУКОВОДИТЕЛЯ: Обзор, Зарплаты, Смены
   // ═══════════════════════════════════════════════════════════════════════════
 
   function renderMasterShareDonut(masters) {
@@ -3290,7 +3245,7 @@
 
     return (
       '<div class="atile">' +
-      '<p class="old-eyebrow" style="margin-bottom:12px;">Доля выручки по мастерам</p>' +
+      '<p class="eyebrow" style="margin-bottom:12px;">Доля выручки по мастерам</p>' +
       '<div class="donut-wrap">' +
       '<div class="donut-ring" style="background:conic-gradient(' + stops.join(', ') + ');">' +
       '<div class="donut-hole">' + esc(list.length) + ' маст.</div>' +
@@ -3303,32 +3258,9 @@
 
   function renderOwnerOverviewTab() {
     const ov = state.ownerOverview;
-    const ownerName = firstNameOf(state.me && state.me.display_name, 'Стас');
-
     let html =
-      renderOldBrandCenter(true) +
-      '<p class="old-eyebrow">Панель управления · Руководитель</p>' +
-      '<h1 class="old-display-h1 compact">Добрый день, ' + esc(ownerName) + '</h1>' +
-      '<div class="bento-squircles-2">' +
-      renderSquircleTile({
-        act: 'go-tab',
-        attrs: 'data-tab="schedule"',
-        kind: 'radar',
-        badge: 'ПРИЁМ',
-        caption: 'Моё расписание',
-        tone: 'tone-obsidian',
-        delay: '0s',
-      }) +
-      renderSquircleTile({
-        act: 'go-tab',
-        attrs: 'data-tab="salaries"',
-        kind: 'payout',
-        badge: 'ЧТ–СР',
-        caption: 'Ведомость зарплат',
-        tone: 'tone-stone',
-        delay: '1.6s',
-      }) +
-      '</div>' +
+      '<p class="eyebrow">Аналитика · Филиал 503759</p>' +
+      '<h1 class="page-title">Обзор салона</h1>' +
       '<div class="seg-tabs">' +
       '<button type="button" class="seg-tab ' + (ov.period === 'day' ? 'active' : '') + '" data-act="owner-period" data-period="day">День</button>' +
       '<button type="button" class="seg-tab ' + (ov.period === 'week' ? 'active' : '') + '" data-act="owner-period" data-period="week">Неделя (Пн–Вс)</button>' +
@@ -3358,23 +3290,22 @@
     const util = d.utilization || {};
     const periodLabel = fmtDateHuman(d.start) + (d.start !== d.end ? ' — ' + fmtDateHuman(d.end) : '');
 
-    // Главная карточка общей выручки + 2x2 KPI плитки старого приложения ALivePanel
     html +=
-      '<div class="atile strong">' +
+      '<div class="hero-window-card" style="padding:18px 18px 16px;margin-bottom:12px;">' +
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
-      '<span class="old-eyebrow">Общая выручка салона</span>' +
+      '<span class="eyebrow">Общая выручка</span>' +
       '<span class="mono" style="font-size:10px;color:var(--ink-dim);">' + esc(periodLabel) + '</span>' +
       '</div>' +
-      '<div class="hero-figure accent" style="margin-bottom:6px;">' + esc(fmtRub(d.total_revenue)) + '</div>' +
+      '<div class="hero-figure" style="margin-bottom:4px;">' + esc(fmtRub(d.total_revenue)) + '</div>' +
       (d.other_revenue && (d.other_revenue.goods || d.other_revenue.abonements || d.other_revenue.certificates)
         ? '<div class="mono" style="font-size:11px;color:var(--ink-dim);">Товары / Абонементы / Сертификаты: ' +
           esc(fmtRub((d.other_revenue.goods || 0) + (d.other_revenue.abonements || 0) + (d.other_revenue.certificates || 0))) +
           '</div>'
-        : '<div class="mono" style="font-size:11px;color:var(--ink-dim);">Филиал 503759 · Ставрополь</div>') +
+        : '<div class="mono" style="font-size:11px;color:var(--ink-dim);">Ставрополь · ул. Лермонтова, 343</div>') +
       '</div>' +
       '<div class="kpi-grid">' +
       '<div class="kpi-box"><div class="kpi-val">' + esc(fmtRub(d.service_revenue)) + '</div><div class="kpi-label">Оплачено услуг</div></div>' +
-      '<div class="kpi-box"><div class="kpi-val accent">' + esc(util.utilization_label || 'Смен за период нет') + '</div><div class="kpi-label">Загрузка салона</div></div>' +
+      '<div class="kpi-box"><div class="kpi-val">' + esc(util.utilization_label || 'Смен за период нет') + '</div><div class="kpi-label">Загрузка салона</div></div>' +
       '<div class="kpi-box"><div class="kpi-val">' + esc(util.busy_minutes || 0) + '</div><div class="kpi-label">Занято минут</div></div>' +
       '<div class="kpi-box"><div class="kpi-val">' + esc(util.available_minutes || 0) + '</div><div class="kpi-label">Доступно минут</div></div>' +
       '</div>';
@@ -3391,7 +3322,7 @@
         '<div class="atile">' +
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">' +
         '<div style="display:flex;align-items:center;gap:11px;min-width:0;">' +
-        renderMasterAvatar(mPhoto, firstNameOf(m.name, 'МЭ').slice(0, 2).toUpperCase(), m.name, false) +
+        renderMasterAvatar(mPhoto, firstNameOf(m.name, 'МЭ').slice(0, 2).toUpperCase(), m.name) +
         '<div style="min-width:0;">' +
         '<div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(m.name) + (m.is_owner ? ' · Владелец' : '') + '</div>' +
         '<div class="mono" style="font-size:10.5px;color:var(--ink-dim);">Загрузка: ' + esc(mu.utilization_label || 'Смен за период нет') + '</div>' +
@@ -3400,7 +3331,7 @@
         '<div class="mono" style="font-size:14px;font-weight:600;">' + esc(fmtRub(m.gross)) + '</div>' +
         '<div class="mono" style="font-size:10px;color:var(--ink-faint);">' + esc(mu.busy_minutes || 0) + '/' + esc(mu.available_minutes || 0) + ' мин</div>' +
         '</div></div>' +
-        '<div class="metric-bar-track"><div class="metric-bar-fill ' + (m.is_owner ? 'accent' : '') + '" style="width:' + barPct + '%;"></div></div>' +
+        '<div class="metric-bar-track"><div class="metric-bar-fill" style="width:' + barPct + '%;"></div></div>' +
         '</div>';
     }
 
@@ -3408,7 +3339,7 @@
       '<div class="card-subtle">' +
       '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
       '<span style="font-size:12px;color:var(--ink-dim);">Оплаты услуг без привязки к мастеру</span>' +
-      '<span class="mono" style="font-size:13px;color:' + (d.unassigned_service_gross > 0 ? 'var(--accent-text)' : 'var(--ink-dim)') + ';">' +
+      '<span class="mono" style="font-size:13px;font-weight:600;">' +
       esc(fmtRub(d.unassigned_service_gross || 0)) +
       '</span>' +
       '</div></div>';
@@ -3419,9 +3350,8 @@
   function renderOwnerSalariesTab() {
     const os = state.ownerSalaries;
     let html =
-      renderOldBrandCenter(true) +
-      '<p class="old-eyebrow">Ведомость и сверка выплат</p>' +
-      '<h1 class="old-display-h1 compact">Зарплаты команды</h1>' +
+      '<p class="eyebrow">Ведомость и сверка выплат</p>' +
+      '<h1 class="page-title">Зарплаты команды</h1>' +
       '<div class="seg-tabs">' +
       '<button type="button" class="seg-tab ' + (os.period === 'pay_cycle' ? 'active' : '') + '" data-act="owner-sal-period" data-period="pay_cycle">Чт–Ср (к выплате)</button>' +
       '<button type="button" class="seg-tab ' + (os.period === 'open_pay_cycle' ? 'active' : '') + '" data-act="owner-sal-period" data-period="open_pay_cycle">Текущий Чт–Ср</button>' +
@@ -3452,7 +3382,7 @@
       (d.payday ? ' · Выплата: ' + esc(fmtDateHuman(d.payday)) : '') +
       '</div>' +
       '<div class="kpi-grid">' +
-      '<div class="kpi-box"><div class="kpi-val accent">' + esc(fmtRub(d.hired_salary_total)) + '</div><div class="kpi-label">Фонд выплат мастерам</div></div>' +
+      '<div class="kpi-box"><div class="kpi-val">' + esc(fmtRub(d.hired_salary_total)) + '</div><div class="kpi-label">Фонд выплат мастерам</div></div>' +
       '<div class="kpi-box"><div class="kpi-val">' + esc(fmtRub(d.hired_gross_total)) + '</div><div class="kpi-label">Выручка мастеров</div></div>' +
       '</div>';
 
@@ -3464,17 +3394,17 @@
         '<div class="atile">' +
         '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;">' +
         '<div style="display:flex;align-items:center;gap:10px;min-width:0;">' +
-        renderMasterAvatar(mPhoto, firstNameOf(m.name, 'МЭ').slice(0, 2).toUpperCase(), m.name, false) +
+        renderMasterAvatar(mPhoto, firstNameOf(m.name, 'МЭ').slice(0, 2).toUpperCase(), m.name) +
         '<span style="font-weight:600;">' + esc(m.name) + '</span>' +
         '</div>' +
-        '<span class="mono" style="font-size:16px;font-weight:600;color:var(--accent-text);">' + esc(fmtRub(m.salary)) + '</span>' +
+        '<span class="mono" style="font-size:16px;font-weight:600;">' + esc(fmtRub(m.salary)) + '</span>' +
         '</div>' +
         '<div class="data-row"><span style="color:var(--ink-dim);">Услуги после скидок</span><span class="mono">' + esc(fmtRub(m.gross)) + '</span></div>' +
         '<div class="data-row"><span style="color:var(--ink-dim);">Ставка</span><span class="mono">' + esc(m.percent) + '%</span></div>' +
         '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;">' +
-        '<span class="badge ' + (m.payout_confirmed ? 'badge-ok' : '') + '">' + (m.payout_confirmed ? 'Выплата подтверждена' : 'Рассчитано') + '</span>' +
+        '<span class="badge ' + (m.payout_confirmed ? 'badge-ok' : 'badge-accent') + '">' + (m.payout_confirmed ? 'Выплата подтверждена' : 'Рассчитано') + '</span>' +
         (canConfirm
-          ? '<button type="button" class="btn btn-surface btn-sm" data-act="confirm-payout" data-sid="' + esc(m.staff_id) + '" data-start="' + esc(d.start) + '" data-end="' + esc(d.end) + '" ' + (os.confirmBusySid === m.staff_id ? 'disabled' : '') + '>Подтвердить перевод</button>'
+          ? '<button type="button" class="btn btn-primary btn-sm" data-act="confirm-payout" data-sid="' + esc(m.staff_id) + '" data-start="' + esc(d.start) + '" data-end="' + esc(d.end) + '" ' + (os.confirmBusySid === m.staff_id ? 'disabled' : '') + '>Подтвердить перевод</button>'
           : '') +
         '</div>' +
         '</div>';
@@ -3484,7 +3414,7 @@
       const op = d.owner_personal;
       html +=
         '<div class="section-head-row"><h3 class="section-label">Личная выручка владельца</h3><span class="section-rule"></span><span class="section-action">Отдельно от ФОТ</span></div>' +
-        '<div class="atile">' +
+        '<div class="atile strong">' +
         '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:4px;">' +
         '<span style="font-weight:600;">' + esc(op.name) + '</span>' +
         '<span class="mono" style="font-size:16px;font-weight:600;">' + esc(fmtRub(op.salary)) + '</span>' +
@@ -3505,9 +3435,8 @@
   function renderOwnerShiftsTab() {
     const sh = state.ownerShifts;
     let html =
-      renderOldBrandCenter(true) +
-      '<p class="old-eyebrow">График работы · YClients</p>' +
-      '<h1 class="old-display-h1 compact">Смены мастеров</h1>' +
+      '<p class="eyebrow">График работы · YClients</p>' +
+      '<h1 class="page-title">Смены мастеров</h1>' +
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px;">' +
       '<button type="button" class="back-btn" data-act="shifts-nav" data-delta="-7">← −7 дн</button>' +
       '<input type="date" id="owner-shifts-date" class="input mono" style="width:auto;padding:5px 9px;font-size:11px;" value="' + esc(sh.dateFrom) + '">' +
@@ -3536,10 +3465,10 @@
       html +=
         '<div class="atile">' +
         '<div style="display:flex;align-items:center;gap:11px;margin-bottom:10px;">' +
-        renderMasterAvatar(mPhoto, firstNameOf(m.name, 'МЭ').slice(0, 2).toUpperCase(), m.name, false) +
+        renderMasterAvatar(mPhoto, firstNameOf(m.name, 'МЭ').slice(0, 2).toUpperCase(), m.name) +
         '<div style="flex:1;min-width:0;">' +
         '<div style="font-weight:600;">' + esc(m.name) + '</div>' +
-        '<div class="mono" style="font-size:10px;color:var(--ink-dim);text-transform:uppercase;letter-spacing:0.1em;">' + esc(m.rank) + '</div>' +
+        '<div class="mono" style="font-size:10px;color:var(--ink-dim);text-transform:uppercase;">' + esc(m.rank) + '</div>' +
         '</div>' +
         '</div>' +
         '<div class="date-strip" style="margin-bottom:0;">';
@@ -3552,9 +3481,9 @@
         html +=
           '<button type="button" class="date-chip" style="min-width:78px;border-color:' + (day.is_working ? 'var(--line-strong)' : 'var(--line)') + ';" data-act="edit-shift" data-sid="' + esc(m.staff_id) + '" data-date="' + esc(day.date) + '">' +
           '<span class="date-chip-dow">' + esc(p.dow) + ' ' + esc(p.day) + '</span>' +
-          '<span class="mono" style="font-size:11px;color:' + (day.is_working ? 'var(--ink)' : 'var(--ink-faint)') + ';margin-top:2px;">' + esc(hrs) + '</span>' +
+          '<span class="mono" style="font-size:11px;color:' + (day.is_working ? 'var(--ink-strong)' : 'var(--ink-faint)') + ';margin-top:2px;">' + esc(hrs) + '</span>' +
           (day.bookings_count > 0
-            ? '<span class="mono" style="font-size:9px;color:var(--accent-text);margin-top:2px;">' + esc(day.bookings_count) + ' зап.</span>'
+            ? '<span class="mono" style="font-size:9px;font-weight:600;color:var(--ink-strong);margin-top:2px;">' + esc(day.bookings_count) + ' зап.</span>'
             : '') +
           '</button>';
       }
@@ -3564,7 +3493,7 @@
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  МОДАЛЬНЫЕ ШТОРКИ: Досье клиента, Редактор смены, Отмена визита, Профиль
+  //  МОДАЛЬНЫЕ ШТОРКИ: Досье клиента, Редактор смены, Контакты, Профиль
   // ═══════════════════════════════════════════════════════════════════════════
 
   function renderModalLayer() {
@@ -3584,7 +3513,7 @@
         inner =
           '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:12px;">' +
           '<div>' +
-          '<div class="old-eyebrow">Досье гостя · ' + esc(fmtDateHuman(rec.date)) + ' ' + esc(rec.time) + '</div>' +
+          '<div class="eyebrow">Досье гостя · ' + esc(fmtDateHuman(rec.date)) + ' ' + esc(rec.time) + '</div>' +
           '<h3 style="margin:4px 0 0;font-size:18px;font-weight:600;">' + esc(c.name) + '</h3>' +
           '</div>' +
           '<span class="badge ' + (c.status_code === 'regular' ? 'badge-accent' : '') + '">' + esc(c.status_label) + ' (' + esc(c.completed_visits) + ')</span>' +
@@ -3594,17 +3523,17 @@
             : '') +
           '<div class="card-subtle">' +
           '<div class="field-label">Пожелания самого гостя</div>' +
-          '<div style="font-size:13px;color:' + (wishes ? 'var(--ink)' : 'var(--ink-faint)') + ';">' +
+          '<div style="font-size:13px;color:' + (wishes ? 'var(--ink-strong)' : 'var(--ink-faint)') + ';">' +
           (wishes ? esc(wishes) : 'Гость пока не оставил пожеланий в карте.') +
           '</div></div>' +
-          '<div class="atile">' +
+          '<div class="atile strong">' +
           '<label class="field-label" for="master-note-textarea">Личная заметка мастера (видна только вам)</label>' +
           '<textarea id="master-note-textarea" class="textarea" maxlength="2000" placeholder="Насадки, особенности роста волос, формула стрижки…">' +
           esc(ds.noteDraft) +
           '</textarea>' +
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;">' +
           '<span class="mono" style="font-size:10px;color:var(--ok-text);">' + esc(ds.noteSavedMsg || 'Доступна только вашему аккаунту') + '</span>' +
-          '<button type="button" class="btn btn-accent btn-sm" data-act="save-master-note" ' + (ds.noteSaving ? 'disabled' : '') + '>' +
+          '<button type="button" class="btn btn-primary btn-sm" data-act="save-master-note" ' + (ds.noteSaving ? 'disabled' : '') + '>' +
           (ds.noteSaving ? '…' : 'Сохранить заметку') +
           '</button>' +
           '</div></div>' +
@@ -3652,7 +3581,7 @@
         '<div class="modal-sheet">' +
         '<div class="sheet-handle"></div>' +
         '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">' +
-        '<div><div class="old-eyebrow">Изменение смены</div><div style="font-weight:600;font-size:16px;margin-top:3px;">' + esc(ed.master_name) + ' · ' + esc(fmtDateHuman(ed.date)) + '</div></div>' +
+        '<div><div class="eyebrow">Изменение смены</div><div style="font-weight:600;font-size:16px;margin-top:3px;">' + esc(ed.master_name) + ' · ' + esc(fmtDateHuman(ed.date)) + '</div></div>' +
         '<button type="button" class="back-btn" data-act="close-shift">✕</button>' +
         '</div>' +
         '<div class="mono" style="font-size:11px;color:var(--ink-dim);margin-bottom:12px;">Текущий график в YClients: ' + esc(curDesc) + '</div>' +
@@ -3681,7 +3610,7 @@
         '<div style="display:flex;gap:8px;margin-top:10px;">' +
         '<button type="button" class="btn btn-surface" style="flex:1;" data-act="preview-shift" ' + (ed.busy ? 'disabled' : '') + '>Проверить изменения</button>' +
         (ed.preview
-          ? '<button type="button" class="btn btn-accent" style="flex:1;" data-act="apply-shift" ' + (ed.busy ? 'disabled' : '') + '>Сохранить в YClients</button>'
+          ? '<button type="button" class="btn btn-primary" style="flex:1;" data-act="apply-shift" ' + (ed.busy ? 'disabled' : '') + '>Сохранить в YClients</button>'
           : '') +
         '</div>' +
         '</div></div>'
@@ -3690,14 +3619,47 @@
 
     if (!state.modal) return '';
 
+    if (state.modal.type === 'contacts') {
+      return (
+        '<div class="modal-backdrop" data-act="close-modal-bg">' +
+        '<div class="modal-sheet">' +
+        '<div class="sheet-handle"></div>' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">' +
+        '<div><p class="eyebrow">Мужская Эстетика</p><h3 style="margin:3px 0 0;font-size:18px;font-weight:600;">Контакты салона</h3></div>' +
+        '<button type="button" class="back-btn" data-act="close-modal">✕</button>' +
+        '</div>' +
+        '<a class="contact-row" href="tel:+79624476747">' +
+        '<span class="contact-icon-circle">' + navIconSVG('phone') + '</span>' +
+        '<div style="flex:1;min-width:0;"><div style="font-weight:600;">+7 962 447-67-47</div><div style="font-size:11.5px;color:var(--ink-dim);">Ежедневно 10:00–21:00</div></div>' +
+        '<span class="master-arrow">' + navIconSVG('arrow') + '</span>' +
+        '</a>' +
+        '<a class="contact-row" href="https://yandex.com/maps/org/cuts_shaves/20695024342/" target="_blank" rel="noopener">' +
+        '<span class="contact-icon-circle">' + navIconSVG('pin') + '</span>' +
+        '<div style="flex:1;min-width:0;"><div style="font-weight:600;">Ставрополь, ул. Лермонтова, 343</div><div style="font-size:11.5px;color:var(--ink-dim);">Открыть на Яндекс Картах</div></div>' +
+        '<span class="master-arrow">' + navIconSVG('arrow') + '</span>' +
+        '</a>' +
+        '<a class="contact-row" href="' + esc(MAIN_SITE_URL) + '" target="_blank" rel="noopener">' +
+        '<span class="contact-icon-circle">' + navIconSVG('globe') + '</span>' +
+        '<div style="flex:1;min-width:0;"><div style="font-weight:600;">malesthetic.pro</div><div style="font-size:11.5px;color:var(--ink-dim);">Главный сайт салона</div></div>' +
+        '<span class="master-arrow">' + navIconSVG('arrow') + '</span>' +
+        '</a>' +
+        '<button type="button" class="contact-row" data-act="contacts-open-chat">' +
+        '<span class="contact-icon-circle" style="color:var(--accent);">' + navIconSVG('chat-fab') + '</span>' +
+        '<div style="flex:1;min-width:0;"><div style="font-weight:600;">Написать администратору</div><div style="font-size:11.5px;color:var(--ink-dim);">Личный чат в приложении</div></div>' +
+        '<span class="master-arrow">' + navIconSVG('arrow') + '</span>' +
+        '</button>' +
+        '</div></div>'
+      );
+    }
+
     if (state.modal.type === 'cancel_visit') {
       const v = state.modal.data.visit;
       return (
         '<div class="modal-backdrop" data-act="close-modal-bg">' +
         '<div class="modal-sheet">' +
         '<div class="sheet-handle"></div>' +
-        '<p class="old-eyebrow">Подтверждение отмены</p>' +
-        '<h3 class="old-display-h1 compact" style="margin-bottom:12px;">Отменить запись?</h3>' +
+        '<p class="eyebrow">Подтверждение отмены</p>' +
+        '<h3 class="page-title" style="margin-bottom:10px;">Отменить запись?</h3>' +
         '<div class="card-subtle">' +
         '<div class="data-row"><span style="color:var(--ink-dim);">Дата и время</span><span class="mono">' + esc(fmtDateHuman(v.date)) + ' · ' + esc(v.time) + '</span></div>' +
         '<div class="data-row"><span style="color:var(--ink-dim);">Мастер</span><span>' + esc(v.master_name) + '</span></div>' +
@@ -3714,20 +3676,24 @@
 
     if (state.modal.type === 'logout') {
       const me = state.me || {};
+      const isStaffOrOwner = me.role === 'master' || me.role === 'owner';
       return (
         '<div class="modal-backdrop" data-act="close-modal-bg">' +
         '<div class="modal-sheet">' +
         '<div class="sheet-handle"></div>' +
-        '<p class="old-eyebrow">Профиль · ' + esc(ROLE_TITLES[me.role] || 'Аккаунт') + '</p>' +
-        '<h3 class="old-display-h1 compact" style="margin-bottom:6px;">' + esc(me.display_name || 'Мужская Эстетика') + '</h3>' +
+        '<p class="eyebrow">Профиль · ' + esc(ROLE_TITLES[me.role] || 'Гость') + '</p>' +
+        '<h3 class="page-title" style="margin-bottom:4px;">' + esc(me.display_name || 'Мужская Эстетика') + '</h3>' +
         (me.phone_masked ? '<div class="mono" style="font-size:12px;color:var(--ink-dim);margin-bottom:12px;">' + esc(me.phone_masked) + '</div>' : '') +
-        '<div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">' +
-        '<span style="font-size:13px;color:var(--ink-dim);">Оформление интерфейса</span>' +
-        '<button type="button" class="back-btn" data-act="toggle-theme">' + (state.theme === 'light' ? '☀ Светлая тема' : '☾ Тёмная тема') + '</button>' +
+        '<div style="display:flex;flex-direction:column;gap:8px;margin:12px 0;">' +
+        '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="card">Моя карта и покупки</button>' +
+        '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="chat">Чат с администратором</button>' +
+        (isStaffOrOwner
+          ? '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="notifications">Настройки Web Push уведомлений</button>'
+          : '') +
         '</div>' +
-        '<div style="display:flex;gap:8px;margin-top:14px;">' +
-        '<button type="button" class="btn btn-surface" style="flex:1;" data-act="close-modal">Закрыть</button>' +
-        '<button type="button" class="btn btn-danger" style="flex:1;" data-act="confirm-logout">Выйти из аккаунта</button>' +
+        '<div style="display:flex;gap:8px;margin-top:10px;">' +
+        '<button type="button" class="btn btn-outline" style="flex:1;" data-act="close-modal">Закрыть</button>' +
+        '<button type="button" class="btn btn-danger" style="flex:1;" data-act="confirm-logout">Выйти</button>' +
         '</div></div></div>'
       );
     }
@@ -3736,41 +3702,48 @@
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  ОСНОВНОЙ РЕНДЕР АВТОРИЗОВАННОЙ ОБОЛОЧКИ И ПАРЯЩЕГО ДОКА AuroraTab
+  //  ОСНОВНОЙ РЕНДЕР ЕДИНОЙ ОБОЛОЧКИ И НИЖНЕЙ ПАНЕЛИ ОТ КРАЯ ДО КРАЯ
   // ═══════════════════════════════════════════════════════════════════════════
 
   function renderAuthedApp() {
     const me = state.me;
     const role = me.role;
     const tabs = ROLE_TABS[role] || ROLE_TABS.guest;
-    const isChat = role === 'guest' && state.activeTab === 'chat';
-    const activeIdx = Math.max(0, tabs.findIndex((t) => t.id === state.activeTab));
+    const isChat = state.activeTab === 'chat';
+    const isSchedule = state.activeTab === 'schedule';
 
     let mainInner = '';
-    if (role === 'guest') {
-      if (state.activeTab === 'book') mainInner = renderGuestBookTab();
-      else if (state.activeTab === 'card') mainInner = renderGuestCardTab();
-      else mainInner = renderGuestChatTab();
-    } else if (role === 'master') {
-      if (state.activeTab === 'schedule') mainInner = renderMasterScheduleTab();
-      else if (state.activeTab === 'salary') mainInner = renderMasterSalaryTab();
-      else mainInner = renderMasterNotificationsTab();
-    } else if (role === 'owner') {
-      if (state.activeTab === 'overview') mainInner = renderOwnerOverviewTab();
-      else if (state.activeTab === 'schedule') mainInner = renderMasterScheduleTab();
-      else if (state.activeTab === 'salaries') mainInner = renderOwnerSalariesTab();
-      else mainInner = renderOwnerShiftsTab();
-    }
+    if (state.activeTab === 'book') mainInner = renderUnifiedHomeTab();
+    else if (state.activeTab === 'card') mainInner = renderGuestCardTab();
+    else if (state.activeTab === 'chat') mainInner = renderGuestChatTab();
+    else if (state.activeTab === 'schedule') mainInner = renderMasterScheduleTab();
+    else if (state.activeTab === 'salary') mainInner = renderMasterSalaryTab();
+    else if (state.activeTab === 'notifications') mainInner = renderMasterNotificationsTab();
+    else if (state.activeTab === 'overview') mainInner = renderOwnerOverviewTab();
+    else if (state.activeTab === 'salaries') mainInner = renderOwnerSalariesTab();
+    else if (state.activeTab === 'shifts') mainInner = renderOwnerShiftsTab();
+    else mainInner = renderUnifiedHomeTab();
+
+    // Плавающая круглая кнопка чата справа внизу на главном экране (в точности как на эталонном скрине)
+    const showChatFab =
+      state.activeTab === 'book' &&
+      !state.booking.wizardOpen &&
+      state.booking.step === 1 &&
+      !state.booking.rescheduleRecord;
+    const fabHTML = showChatFab
+      ? '<button type="button" class="chat-fab-btn" data-act="go-tab" data-tab="chat" title="Чат с администратором" aria-label="Чат с администратором">' +
+        navIconSVG('chat-fab') +
+        '<span class="chat-fab-dot"></span>' +
+        '</button>'
+      : '';
 
     let navHTML =
-      '<div class="bottom-dock-wrap">' +
-      '<nav class="bottom-nav" style="--nav-cols:' + tabs.length + ';" aria-label="Основная навигация">' +
-      '<div class="nav-indicator" style="--active-idx:' + activeIdx + ';"></div>';
+      '<div class="bottom-bar-wrap">' +
+      '<nav class="bottom-nav" style="--nav-cols:' + tabs.length + ';" aria-label="Основная навигация">';
     for (const t of tabs) {
       const act = t.id === state.activeTab ? 'active' : '';
-      const pop = t.id === state.navPopTab ? ' pop' : '';
       navHTML +=
-        '<button type="button" class="nav-tab ' + act + pop + '" data-act="go-tab" data-tab="' + esc(t.id) + '">' +
+        '<button type="button" class="nav-tab ' + act + '" data-act="go-tab" data-tab="' + esc(t.id) + '">' +
         navIconSVG(t.icon) +
         '<span class="nav-tab-label">' + esc(t.label) + '</span>' +
         '</button>';
@@ -3778,13 +3751,12 @@
     navHTML += '</nav></div>';
 
     return (
-      '<div class="' + shellClassList() + '">' +
-      renderAuroraBackdrop() +
-      '<header class="aurora-header">' +
-      renderHeaderProfilePill(me) +
-      renderThemeToggle() +
-      '</header>' +
-      (isChat ? mainInner : '<main class="screen-scroll">' + mainInner + '</main>') +
+      '<div class="app-shell ' + (state.keyboardOpen ? 'kbd-open' : '') + '">' +
+      renderTopbar(me) +
+      (isChat
+        ? mainInner
+        : '<main class="screen-scroll' + (isSchedule ? ' tight-pad' : '') + '">' + mainInner + '</main>') +
+      fabHTML +
       navHTML +
       renderModalLayer() +
       '</div>'
@@ -3817,6 +3789,8 @@
     const viewKey = currentViewKey();
     const prevScroller = root.querySelector('.screen-scroll');
     const savedScrollTop = prevScroller && viewKey === lastViewKey ? prevScroller.scrollTop : 0;
+    const prevYcScroll = root.querySelector('.yc-grid-scroll');
+    const savedYcLeft = prevYcScroll && viewKey === lastViewKey ? prevYcScroll.scrollLeft : 0;
     lastViewKey = viewKey;
 
     const activeEl = document.activeElement;
@@ -3852,6 +3826,10 @@
     if (nextScroller && savedScrollTop > 0) {
       nextScroller.scrollTop = savedScrollTop;
     }
+    const nextYcScroll = root.querySelector('.yc-grid-scroll');
+    if (nextYcScroll && savedYcLeft > 0) {
+      nextYcScroll.scrollLeft = savedYcLeft;
+    }
 
     if (activeId) {
       const restored = document.getElementById(activeId);
@@ -3866,50 +3844,12 @@
     }
   }
 
-  // ─── Скролл-блюр и авто-сжатие парящего дока AuroraShell ──────────────────
-
-  document.addEventListener(
-    'scroll',
-    (e) => {
-      const t = e.target;
-      if (!t || !t.classList || !t.classList.contains('screen-scroll')) return;
-      const st = Math.max(0, t.scrollTop || 0);
-      const maxSt = Math.max(0, t.scrollHeight - t.clientHeight);
-      const topOn = st > 10;
-      const botOn = maxSt - st > 24 && maxSt > 40;
-      const delta = st - lastScrollY;
-      lastScrollY = st;
-
-      let shrunk = state.navShrunk;
-      if (st > 56 && delta > 7) shrunk = true;
-      else if (st < 20 || delta < -7) shrunk = false;
-
-      if (topOn !== state.scrolledTop || botOn !== state.scrolledMore || shrunk !== state.navShrunk) {
-        state.scrolledTop = topOn;
-        state.scrolledMore = botOn;
-        state.navShrunk = shrunk;
-        const shell = document.querySelector('.app-shell');
-        if (shell) {
-          shell.classList.toggle('scrolled-top', topOn);
-          shell.classList.toggle('scrolled-more', botOn);
-          shell.classList.toggle('nav-shrunk', shrunk);
-        }
-      }
-    },
-    true
-  );
-
   // ─── Делегирование событий интерфейса ─────────────────────────────────────
 
   document.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-act]');
     if (!btn) return;
     const act = btn.getAttribute('data-act');
-
-    if (act === 'toggle-theme') {
-      toggleTheme();
-      return;
-    }
 
     if (act === 'android-install') {
       const promptEvent = window.__clubDeferredPrompt;
@@ -3943,15 +3883,39 @@
     } else if (act === 'close-modal' || (act === 'close-modal-bg' && e.target === btn)) {
       state.modal = null;
       render();
+    } else if (act === 'modal-go-tab') {
+      const tab = btn.getAttribute('data-tab');
+      state.modal = null;
+      switchTab(tab);
     } else if (act === 'go-tab') {
       switchTab(btn.getAttribute('data-tab'));
+    } else if (act === 'open-contacts') {
+      state.modal = { type: 'contacts', data: {} };
+      render();
+    } else if (act === 'contacts-open-chat') {
+      state.modal = null;
+      switchTab('chat');
+    } else if (act === 'toggle-home-masters') {
+      state.booking.showAllMastersOnHome = !state.booking.showAllMastersOnHome;
+      render();
+    } else if (act === 'home-service-chip') {
+      const cat = btn.getAttribute('data-cat') || 'all';
+      state.booking.serviceCategory = cat;
+      state.booking.wizardOpen = true;
+      state.booking.confirmedVisit = null;
+      const usual = findUsualMaster();
+      if (usual) {
+        selectMasterForBooking(usual.id);
+      } else {
+        state.booking.step = 1;
+        render();
+      }
     } else if (act === 'open-book-wizard') {
       state.booking.wizardOpen = true;
       state.booking.step = 1;
       state.booking.confirmedVisit = null;
       render();
     } else if (act === 'close-book-wizard') {
-      // Возврат на главный экран сохраняет ранее выбранного мастера и услуги
       state.booking.wizardOpen = false;
       state.booking.step = 1;
       state.booking.slotsError = '';
@@ -3989,7 +3953,7 @@
     } else if (act === 'proceed-multi') {
       proceedToSlotsStep();
     } else if (act === 'book-back') {
-      // Переход назад в BookingShell сохраняет выбранного мастера, услуги и дату
+      // Переход назад сохраняет выбранного мастера, услуги и дату
       const toStep = Number(btn.getAttribute('data-to') || 1);
       state.booking.wizardOpen = true;
       state.booking.step = toStep;
@@ -4069,17 +4033,16 @@
       }
     } else if (act === 'reload-chat') {
       loadChatMessages(false);
-    } else if (act === 'focus-journal') {
-      const el = document.getElementById('master-journal-anchor');
-      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     } else if (act === 'sched-view') {
       const mode = btn.getAttribute('data-mode');
       state.masterSchedule.viewMode = mode === 'list' ? 'list' : 'grid';
       render();
     } else if (act === 'master-date') {
       loadMasterSchedule(btn.getAttribute('data-date'));
-    } else if (act === 'owner-sched-staff') {
-      loadMasterSchedule(null, Number(btn.getAttribute('data-sid')));
+    } else if (act === 'owner-sched-filter') {
+      const f = btn.getAttribute('data-filter');
+      state.masterSchedule.staffFilter = f === 'all' ? 'all' : Number(f);
+      render();
     } else if (act === 'reload-master-schedule') {
       loadMasterSchedule();
     } else if (act === 'open-dossier') {
@@ -4201,7 +4164,7 @@
     if (tag === 'TEXTAREA') return true;
     if (tag === 'INPUT') {
       const tp = String(el.type || 'text').toLowerCase();
-      return !['button', 'submit', 'reset', 'checkbox', 'radio', 'range'].includes(tp);
+      return !['button', 'submit', 'reset', 'checkbox', 'radio', 'range', 'date'].includes(tp);
     }
     return Boolean(el.isContentEditable);
   }
@@ -4288,7 +4251,7 @@
             const becameLinked = !state.me.phone_linked && me.phone_linked;
             state.me = me;
             if (becameLinked) {
-              showToast('Номер телефона подтверждён — карта гостя синхронизирована.');
+              showToast('Номер телефона подтверждён — карта синхронизирована.');
               loadGuestCard(false);
             } else {
               render();
@@ -4296,7 +4259,7 @@
           })
           .catch(() => null);
       }
-      if (state.me.role === 'guest' && state.activeTab === 'chat') {
+      if (state.activeTab === 'chat') {
         loadChatMessages(true);
       }
     }
@@ -4330,15 +4293,11 @@
       const msg = event.data || {};
       if (msg.type === 'CLUB_PUSH_OPEN_SCHEDULE' && state.me && (state.me.role === 'master' || state.me.role === 'owner')) {
         state.activeTab = 'schedule';
-        if (state.me.role === 'owner' && state.me.staff_id) {
-          state.masterSchedule.staffId = Number(state.me.staff_id);
-        }
         loadMasterSchedule(msg.date || todayMoscowISO());
       }
     });
   }
 
-  applyThemeToDOM(state.theme);
   syncViewportMetrics();
   bootstrapSession();
 })();

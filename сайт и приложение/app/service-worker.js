@@ -7,19 +7,19 @@
  * 3. Web Push открывает актуальное расписание мастера в /app/?tab=schedule.
  */
 
-const SHELL_CACHE = 'me-app-shell-v7';
+const SHELL_CACHE = 'me-app-shell-v8';
 const SHELL_ASSETS = [
   '/app/',
   '/app/index.html',
-  '/app/manifest.json?v=7',
-  '/app/fonts.css?v=7',
-  '/app/app.css?v=7',
-  '/app/qrcode.js?v=7',
-  '/app/app.js?v=7',
-  '/app/icons/icon.svg?v=7',
-  '/app/icons/icon-192.png?v=7',
-  '/app/icons/icon-512.png?v=7',
-  '/app/icons/apple-touch-icon.png?v=7',
+  '/app/manifest.json?v=8',
+  '/app/fonts.css?v=8',
+  '/app/app.css?v=8',
+  '/app/qrcode.js?v=8',
+  '/app/app.js?v=8',
+  '/app/icons/icon.svg?v=8',
+  '/app/icons/icon-192.png?v=8',
+  '/app/icons/icon-512.png?v=8',
+  '/app/icons/apple-touch-icon.png?v=8',
 ];
 
 function isSensitiveOrApiRequest(request, url) {
@@ -140,8 +140,8 @@ self.addEventListener('push', (event) => {
 
   const options = {
     body,
-    icon: '/app/icons/icon-192.png?v=7',
-    badge: '/app/icons/icon-192.png?v=7',
+    icon: '/app/icons/icon-192.png?v=8',
+    badge: '/app/icons/icon-192.png?v=8',
     tag: String(payload.tag || ('me-app-' + (payload.record_id || Date.now()))),
     renotify: true,
     data: {
