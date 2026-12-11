@@ -1418,6 +1418,125 @@ def register_club_routes(
                 "phone_masked": _mask_phone(norm),
             })
 
+        if mode == "tg_oauth":
+            # Веб-авторизация Telegram (oauth.telegram.org) без перехода в чат с ботом
+            auth_data = body.get("auth_data")
+            if not isinstance(auth_data, dict):
+                return _json_response(
+                    {"ok": False, "error": "invalid_auth_data", "message": "Некорректные данные авторизации Telegram."},
+                    status=400,
+                )
+            bot_tok = str(
+                getattr(config, "TELEGRAM_TOKEN", "")
+                or getattr(config, "TELEGRAM_BOT_TOKEN", "")
+                or getattr(config, "BOT_TOKEN", "")
+            ).strip()
+            if not bot_tok:
+                return _json_response(
+                    {"ok": False, "error": "bot_token_missing", "message": "Токен Telegram-бота не настроен на сервере."},
+                    status=503,
+                )
+            import hashlib as _hl
+            import hmac as _hm
+            import time as _tm
+
+            got_hash = str(auth_data.get("hash") or "").strip().lower()
+            if not got_hash:
+                return _json_response(
+                    {"ok": False, "error": "missing_hash", "message": "Подпись Telegram отсутствует."},
+                    status=401,
+                )
+            pairs = []
+            for k in sorted(auth_data.keys()):
+                if k == "hash":
+                    continue
+                v = auth_data.get(k)
+                if v is None:
+                    continue
+                pairs.append(f"{k}={v}")
+            data_check_str = "\n".join(pairs)
+            secret_key = _hl.sha256(bot_tok.encode("utf-8")).digest()
+            expected_hash = _hm.new(secret_key, data_check_str.encode("utf-8"), _hl.sha256).hexdigest().lower()
+            if not _hm.compare_digest(got_hash, expected_hash):
+                return _json_response(
+                    {"ok": False, "error": "bad_signature", "message": "Подпись Telegram не прошла проверку."},
+                    status=401,
+                )
+            try:
+                auth_date = int(auth_data.get("auth_date") or 0)
+            except (TypeError, ValueError):
+                auth_date = 0
+            if auth_date <= 0 or abs(int(_tm.time()) - auth_date) > 86400:
+                return _json_response(
+                    {"ok": False, "error": "auth_expired", "message": "Сеанс подтверждения Telegram устарел. Повторите вход."},
+                    status=401,
+                )
+            try:
+                tg_uid = int(auth_data.get("id") or 0)
+            except (TypeError, ValueError):
+                tg_uid = 0
+            if tg_uid <= 0:
+                return _json_response(
+                    {"ok": False, "error": "bad_user_id", "message": "Не удалось определить пользователя Telegram."},
+                    status=400,
+                )
+
+            first_name = str(auth_data.get("first_name") or "").strip()
+            last_name = str(auth_data.get("last_name") or "").strip()
+            username = str(auth_data.get("username") or "").strip()
+            photo_url = str(auth_data.get("photo_url") or "").strip()
+            full_name = f"{first_name} {last_name}".strip() or username or "Гость"
+
+            cid = database.get_or_create_client(tg_uid)
+            cur_client = database.get_client(tg_uid) or {}
+            cur_phone = (cur_client.get("phone") or "").strip()
+            cur_name = (cur_client.get("name") or "").strip()
+
+            # Для руководителя и мастеров автоматически подтягиваем телефон из YClients
+            is_owner_tg = tg_uid in _founder_ids()
+            master_row_tg = database.get_master_by_chat_id(tg_uid)
+            staff_sid_tg: int | None = None
+            if master_row_tg and master_row_tg.get("yclients_staff_id") and int(master_row_tg.get("is_active", 1) or 0) == 1:
+                cand_s = int(master_row_tg["yclients_staff_id"])
+                if cand_s in CLUB_MASTER_BY_ID:
+                    staff_sid_tg = cand_s
+            if is_owner_tg and not staff_sid_tg:
+                staff_sid_tg = business_rules.OWNER_STAFF_ID
+            if not cur_phone and staff_sid_tg:
+                st_ph = await asyncio.to_thread(_autofill_staff_phone_from_yc_sync, yc, int(staff_sid_tg))
+                if st_ph:
+                    cur_phone = st_ph
+                    database.update_client(cid, name=(cur_name or full_name), phone=cur_phone)
+            elif not cur_name and full_name:
+                database.update_client(cid, name=full_name)
+
+            ph_hash = pii_crypto.hash_phone(cur_phone) if cur_phone else None
+            is_staff_tg = bool(is_owner_tg or staff_sid_tg is not None)
+            new_token = secrets.token_urlsafe(32)
+            database.create_web_session(
+                new_token,
+                phone_hash=ph_hash,
+                chat_id=tg_uid,
+                display_name=cur_name or full_name,
+                subject_kind="staff" if is_staff_tg else "client",
+                tg_first_name=first_name,
+                tg_last_name=last_name,
+                tg_username=username,
+                tg_photo_url=photo_url,
+                ttl_days=30,
+            )
+            opt_nonce = str(body.get("nonce") or "").strip()
+            if opt_nonce and _NONCE_RE.fullmatch(opt_nonce):
+                with contextlib.suppress(Exception):
+                    database.applogin_authorize(opt_nonce, tg_uid, new_token)
+            return _json_response({
+                "ok": True,
+                "mode": "tg_oauth",
+                "token": new_token,
+                "phone_linked": bool(_phone_key(cur_phone)),
+                "phone_masked": _mask_phone(cur_phone),
+            })
+
         raw_nonce = str(body.get("nonce") or "").strip()
         if raw_nonce:
             if not _NONCE_RE.fullmatch(raw_nonce):
@@ -1429,10 +1548,34 @@ def register_club_routes(
         else:
             nonce = secrets.token_urlsafe(24)
         database.applogin_create(nonce)
+        import urllib.parse as _up
+        bot_tok_raw = str(
+            getattr(config, "TELEGRAM_TOKEN", "")
+            or getattr(config, "TELEGRAM_BOT_TOKEN", "")
+            or getattr(config, "BOT_TOKEN", "")
+        ).strip()
+        bot_id_str = bot_tok_raw.split(":", 1)[0] if ":" in bot_tok_raw else ""
+        tg_oauth_url = ""
+        if bot_id_str.isdigit():
+            ret_url = f"https://malesthetic.pro/app/?tg_nonce={nonce}"
+            tg_oauth_url = (
+                f"https://oauth.telegram.org/auth?bot_id={bot_id_str}"
+                f"&origin={_up.quote('https://malesthetic.pro', safe='')}"
+                f"&embed=0&request_access=write"
+                f"&return_to={_up.quote(ret_url, safe='')}"
+            )
+        yandex_ready = bool(
+            getattr(config, "YANDEX_LOGIN_ENABLED", False)
+            and str(getattr(config, "YANDEX_CLIENT_ID", "") or "").strip()
+            and str(getattr(config, "YANDEX_CLIENT_SECRET", "") or "").strip()
+        )
         return _json_response({
             "ok": True,
             "nonce": nonce,
             "bot_username": BOT_USERNAME,
+            "bot_id": bot_id_str,
+            "tg_oauth_url": tg_oauth_url,
+            "yandex_enabled": yandex_ready,
             "deep_link": f"https://t.me/{BOT_USERNAME}?start=app_{nonce}",
             "tg_link": f"tg://resolve?domain={BOT_USERNAME}&start=app_{nonce}",
             "expires_in": 600,

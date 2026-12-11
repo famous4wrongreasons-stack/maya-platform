@@ -358,7 +358,11 @@
     loginNonce: '',
     loginDeepLink: '',
     loginTgLink: '',
+    loginProvider: '', // 'yandex' | 'tg_oauth' | 'telegram'
+    loginBusy: false,
     loginAwaitingPhone: false,
+    oauthReturnStatus: '', // '' | 'verifying' | 'done' | 'error'
+    oauthReturnError: '',
     phonePromptShownOnce: false,
     watchingTgPhone: false,
 
@@ -679,33 +683,250 @@
     openExternalTelegramLink(targetUrl, webUrl);
   }
 
-  async function startTelegramLogin() {
+  function decodeBase64Utf8Json(b64Raw) {
+    const norm = String(b64Raw || '').trim().replace(/-/g, '+').replace(/_/g, '/');
+    if (!norm) return null;
+    const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
+    const bin = atob(norm + pad);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const jsonStr = typeof TextDecoder !== 'undefined'
+      ? new TextDecoder('utf-8').decode(bytes)
+      : decodeURIComponent(escape(bin));
+    return JSON.parse(jsonStr);
+  }
+
+  function cleanOAuthUrlParams() {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('code');
+      url.searchParams.delete('state');
+      url.searchParams.delete('error');
+      url.searchParams.delete('error_description');
+      url.searchParams.delete('cid');
+      url.searchParams.delete('tg_nonce');
+      if (url.hash && url.hash.indexOf('tgAuthResult=') !== -1) {
+        url.hash = '';
+      }
+      const next = url.pathname + (url.search ? url.search : '') + (url.hash ? url.hash : '');
+      window.history.replaceState({}, document.title, next);
+    } catch (_e) {}
+  }
+
+  let oauthCallbackHandled = false;
+  async function handleIncomingOAuthCallback() {
+    if (oauthCallbackHandled) return false;
+    let params;
+    try {
+      params = new URLSearchParams(window.location.search || '');
+    } catch (_e) {
+      return false;
+    }
+
+    const hashRaw = String(window.location.hash || '');
+    const tgMatch = /(?:^|[#&?])tgAuthResult=([^&]+)/.exec(hashRaw);
+    const yaCode = params.get('code') || '';
+    const yaState = params.get('state') || '';
+    const yaErr = params.get('error') || '';
+    const isYaCallback = /^yw_/.test(yaState) && Boolean(yaCode || yaErr);
+    const isTgOAuthCallback = Boolean(tgMatch && tgMatch[1]);
+
+    if (!isYaCallback && !isTgOAuthCallback) {
+      return false;
+    }
+    oauthCallbackHandled = true;
+
+    const tgNonce = params.get('tg_nonce') || (loadPendingLogin() || {}).nonce || '';
+    cleanOAuthUrlParams();
+
+    if (isYaCallback && yaErr) {
+      state.oauthReturnStatus = state.standalone ? '' : 'error';
+      state.oauthReturnError = 'Вход через Яндекс ID был отменён.';
+      state.authError = state.oauthReturnError;
+      state.authStatus = 'login';
+      render();
+      return !state.standalone;
+    }
+
+    state.oauthReturnStatus = 'verifying';
+    state.oauthReturnError = '';
+    render();
+
+    try {
+      let res = null;
+      if (isYaCallback) {
+        res = await api('yandex_auth', {
+          code: yaCode,
+          state: yaState,
+          redirect_uri: APP_URL,
+        });
+      } else if (isTgOAuthCallback) {
+        const parsedAuth = decodeBase64Utf8Json(decodeURIComponent(tgMatch[1]));
+        if (!parsedAuth || !parsedAuth.id || !parsedAuth.hash) {
+          throw new Error('Не удалось прочитать ответ авторизации Telegram.');
+        }
+        res = await api('login', {
+          mode: 'tg_oauth',
+          auth_data: parsedAuth,
+          nonce: tgNonce,
+        });
+      }
+
+      if (!res || !res.token) {
+        throw new Error((res && res.message) || 'Не удалось завершить вход. Попробуйте ещё раз.');
+      }
+
+      stopLoginPolling();
+      safeStorageSet(STORAGE_KEYS.loginPending, '');
+      safeStorageSet(STORAGE_KEYS.token, res.token);
+
+      if (state.standalone) {
+        state.oauthReturnStatus = '';
+        return false; // Продолжить обычный bootstrapSession() сразу в кабинет
+      }
+
+      // Внутри iOS SFSafariViewController (открытого поверх Home Screen PWA):
+      // сервер уже передал токен основному приложению по state/nonce.
+      state.oauthReturnStatus = 'done';
+      render();
+      try {
+        window.close();
+      } catch (_e) {}
+      return true;
+    } catch (err) {
+      const msg = (err && err.message) || 'Ошибка при проверке входа. Попробуйте ещё раз.';
+      if (state.standalone) {
+        state.oauthReturnStatus = '';
+        state.authStatus = 'login';
+        state.authError = msg;
+        render();
+        return true;
+      }
+      state.oauthReturnStatus = 'error';
+      state.oauthReturnError = msg;
+      render();
+      return true;
+    }
+  }
+
+  async function startYandexLogin() {
+    if (state.loginBusy) return;
+    stopLoginPolling();
+    stopPhoneLinkWatcher();
+    state.authError = '';
+    state.loginAwaitingPhone = false;
+    state.loginBusy = true;
+    if (state.modal && state.modal.type === 'link_phone') {
+      state.modal = null;
+    }
+    render();
+
+    const yState = ('yw_' + newReqId('ya').replace(/[^A-Za-z0-9_-]/g, '')).slice(0, 44);
+    try {
+      const res = await api('yandex_start', {
+        state: yState,
+        redirect_uri: APP_URL,
+      });
+      state.loginBusy = false;
+      if (!res || !res.ok || !res.auth_url) {
+        const notCfg = res && res.error === 'yandex_not_configured';
+        const msg = notCfg
+          ? 'Вход через Яндекс ID подключается на сервере. Попробуйте через минуту или используйте Telegram.'
+          : ((res && res.message) || 'Не удалось открыть Яндекс ID.');
+        if (state.me) {
+          showToast(msg, true);
+        } else {
+          state.authStatus = 'login';
+          state.authError = msg;
+        }
+        render();
+        return;
+      }
+
+      state.loginNonce = yState;
+      state.loginDeepLink = res.auth_url;
+      state.loginTgLink = res.auth_url;
+      state.loginProvider = 'yandex';
+      if (!state.me) {
+        state.authStatus = 'polling';
+      }
+      safeStorageSet(
+        STORAGE_KEYS.loginPending,
+        JSON.stringify({
+          nonce: yState,
+          deepLink: res.auth_url,
+          tgLink: res.auth_url,
+          provider: 'yandex',
+          ts: Date.now(),
+        })
+      );
+      render();
+      startLoginPolling();
+      window.location.assign(res.auth_url);
+    } catch (err) {
+      state.loginBusy = false;
+      const msg = (err && err.message) || 'Не удалось открыть Яндекс ID.';
+      if (state.me) {
+        showToast(msg, true);
+      } else {
+        state.authStatus = 'login';
+        state.authError = msg;
+      }
+      render();
+    }
+  }
+
+  async function startTelegramOAuthLogin() {
+    if (state.loginBusy) return;
     stopLoginPolling();
     state.authError = '';
     state.loginAwaitingPhone = false;
+    state.loginBusy = true;
+    render();
+
     const nonce = newReqId('app').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 44);
     try {
       const res = await api('login', { nonce });
+      state.loginBusy = false;
       const actualNonce = res.nonce || nonce;
-      const deepLink = res.deep_link || ('https://t.me/' + BOT_USERNAME + '?start=app_' + actualNonce);
-      const tgLink = res.tg_link || ('tg://resolve?domain=' + BOT_USERNAME + '&start=app_' + actualNonce);
+      const oauthUrl = res.tg_oauth_url || '';
+      const deepLink = oauthUrl || res.deep_link || ('https://t.me/' + BOT_USERNAME + '?start=app_' + actualNonce);
+      const tgLink = oauthUrl || (isNativeTgCapableDevice()
+        ? (res.tg_link || ('tg://resolve?domain=' + BOT_USERNAME + '&start=app_' + actualNonce))
+        : deepLink);
+
       state.loginNonce = actualNonce;
       state.loginDeepLink = deepLink;
       state.loginTgLink = tgLink;
+      state.loginProvider = oauthUrl ? 'tg_oauth' : 'telegram';
       state.authStatus = 'polling';
       safeStorageSet(
         STORAGE_KEYS.loginPending,
-        JSON.stringify({ nonce: actualNonce, deepLink, tgLink, ts: Date.now() })
+        JSON.stringify({
+          nonce: actualNonce,
+          deepLink,
+          tgLink,
+          provider: state.loginProvider,
+          ts: Date.now(),
+        })
       );
       render();
-      const targetUrl = isNativeTgCapableDevice() ? tgLink : deepLink;
-      openExternalTelegramLink(targetUrl, deepLink);
       startLoginPolling();
+      if (oauthUrl) {
+        window.location.assign(oauthUrl);
+      } else {
+        openExternalTelegramLink(tgLink, deepLink);
+      }
     } catch (err) {
+      state.loginBusy = false;
       state.authStatus = 'login';
       state.authError = err.message || 'Не удалось начать вход. Попробуйте ещё раз.';
       render();
     }
+  }
+
+  async function startTelegramLogin() {
+    return startTelegramOAuthLogin();
   }
 
   function openExternalTelegramLink(primaryUrl, fallbackUrl) {
@@ -739,13 +960,15 @@
 
   let pollInFlight = false;
   async function pollTelegramLoginOnce() {
-    if (pollInFlight || state.authStatus !== 'polling' || !state.loginNonce) return;
+    if (pollInFlight || !state.loginNonce) return;
+    if (state.authStatus !== 'polling' && !(state.me && !state.me.phone_linked)) return;
     pollInFlight = true;
     try {
       const res = await api('poll', { nonce: state.loginNonce });
       if (res.status === 'ready' && res.token) {
         stopLoginPolling();
         state.loginAwaitingPhone = false;
+        state.loginNonce = '';
         safeStorageSet(STORAGE_KEYS.loginPending, '');
         safeStorageSet(STORAGE_KEYS.token, res.token);
         await bootstrapSession();
@@ -754,7 +977,7 @@
           state.loginAwaitingPhone = true;
           render();
         }
-      } else if (res.status === 'expired') {
+      } else if (res.status === 'expired' && state.authStatus === 'polling') {
         stopLoginPolling();
         state.loginAwaitingPhone = false;
         safeStorageSet(STORAGE_KEYS.loginPending, '');
@@ -762,7 +985,7 @@
         render();
       }
     } catch (_err) {
-      // Временный обрыв сети при возврате из Telegram не сбрасывает ожидание
+      // Временный обрыв сети при возврате из браузера / OAuth не сбрасывает ожидание
     } finally {
       pollInFlight = false;
     }
@@ -817,6 +1040,11 @@
   // ─── Инициализация единой сессии и маршрутизация ──────────────────────────
 
   async function bootstrapSession() {
+    const handledInSheet = await handleIncomingOAuthCallback();
+    if (handledInSheet) {
+      return;
+    }
+
     if (!state.standalone) {
       render();
       return;
@@ -829,6 +1057,7 @@
         state.loginNonce = pending.nonce;
         state.loginDeepLink = pending.deepLink;
         state.loginTgLink = pending.tgLink;
+        state.loginProvider = pending.provider || 'tg_oauth';
         state.authStatus = 'polling';
         render();
         pollTelegramLoginOnce();
@@ -2223,11 +2452,75 @@
     );
   }
 
+  function renderYandexBadgeHTML() {
+    return '<span style="display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:50%;background:#141414;color:#DFFF00;font-weight:700;font-size:13px;line-height:1;flex-shrink:0;">Я</span>';
+  }
+
+  function renderTelegramIconHTML() {
+    return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;" aria-hidden="true"><path d="M21.5 4.5L2.8 11.7c-.8.3-.8 1.4.1 1.7l4.7 1.5 1.8 5.5c.3.8 1.3 1 1.9.4l2.7-2.7 4.8 3.5c.7.5 1.7.1 1.9-.8L22.9 5.8c.2-.9-.6-1.6-1.4-1.3z"/><path d="M8.3 14.9l9.8-7.4"/></svg>';
+  }
+
+  function renderOAuthReturnBridge() {
+    let box = '';
+    if (state.oauthReturnStatus === 'verifying') {
+      box =
+        '<div class="hero-window-card">' +
+        '<p class="eyebrow"><span class="awaiting-pulse-dot"></span>Авторизация</p>' +
+        '<div class="hero-window-title" style="font-size:26px;">Завершаем вход…</div>' +
+        '<p class="hero-window-sub">Синхронизируем ваш профиль и карту клиента YClients.</p>' +
+        '</div>';
+    } else if (state.oauthReturnStatus === 'done') {
+      box =
+        '<div class="hero-window-card">' +
+        '<p class="eyebrow">Вход подтверждён</p>' +
+        '<div class="hero-window-title" style="font-size:26px;">Готово — вернитесь в приложение</div>' +
+        '<p class="hero-window-sub">Нажмите кнопку <strong>«Готово»</strong> (или закройте это окно в верхнем углу) — ваш кабинет в приложении «Мужская Эстетика» уже открыт.</p>' +
+        '</div>';
+    } else {
+      box =
+        '<div class="hero-window-card">' +
+        '<p class="eyebrow">Не удалось войти</p>' +
+        '<div class="hero-window-title" style="font-size:24px;">Повторите попытку</div>' +
+        '<p class="hero-window-sub">' + esc(state.oauthReturnError || 'Закройте окно и попробуйте войти снова.') + '</p>' +
+        '</div>';
+    }
+    return (
+      '<div class="app-shell">' +
+      renderTopbar(null) +
+      '<main class="screen-scroll no-nav">' +
+      '<div class="gate-wrap">' +
+      '<div>' + box + '</div>' +
+      '<div class="mono" style="font-size:10.5px;color:var(--ink-faint);text-align:center;">Ежедневно 10:00–21:00 · Ставрополь, ул. Лермонтова, 343</div>' +
+      '</div>' +
+      '</main>' +
+      '</div>'
+    );
+  }
+
+  function renderAuthButtonsStack() {
+    return (
+      '<button type="button" class="hero-cta-pill" data-act="start-yandex-login" style="margin-bottom:10px;gap:10px;" ' + (state.loginBusy ? 'disabled' : '') + '>' +
+      renderYandexBadgeHTML() +
+      '<span>' + (state.loginBusy ? 'Открываем…' : 'Войти через Яндекс ID') + '</span>' +
+      '<span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span>' +
+      '</button>' +
+      '<div style="display:flex;align-items:center;gap:10px;margin:2px 4px 10px;">' +
+      '<span style="flex:1;height:1px;background:var(--line-strong);"></span>' +
+      '<span class="mono" style="font-size:9.5px;letter-spacing:0.18em;color:var(--ink-dim);text-transform:uppercase;">или</span>' +
+      '<span style="flex:1;height:1px;background:var(--line-strong);"></span>' +
+      '</div>' +
+      '<button type="button" class="btn btn-primary btn-full" data-act="start-tg-oauth" style="min-height:50px;border-radius:999px;gap:9px;" ' + (state.loginBusy ? 'disabled' : '') + '>' +
+      renderTelegramIconHTML() +
+      '<span>Войти через Telegram</span>' +
+      '</button>'
+    );
+  }
+
   function renderAuthScreen() {
     let content = '';
-    const openLink = isNativeTgCapableDevice()
-      ? (state.loginTgLink || state.loginDeepLink)
-      : state.loginDeepLink;
+    const isYa = state.loginProvider === 'yandex';
+    const isTgWeb = state.loginProvider === 'tg_oauth';
+    const openLink = state.loginDeepLink || state.loginTgLink || APP_URL;
     if (state.authStatus === 'checking') {
       content =
         '<div class="state-box">' +
@@ -2236,28 +2529,31 @@
         '</div>';
     } else if (state.authStatus === 'polling') {
       const waitPhone = Boolean(state.loginAwaitingPhone);
+      const provTitle = isYa
+        ? 'Подтвердите вход в Яндекс ID'
+        : (waitPhone ? 'Поделитесь номером' : 'Подтвердите вход в Telegram');
+      const provSub = isYa
+        ? 'Выберите свой аккаунт на странице <strong>Яндекс ID</strong> — приложение автоматически получит ваш номер телефона, синхронизирует карту YClients и откроет кабинет без VPN.'
+        : (isTgWeb
+          ? 'Нажмите <strong>«Принять»</strong> в окне авторизации Telegram (без перехода в чат с ботом) — ваш кабинет откроется автоматически.'
+          : 'Подтвердите вход — кабинет откроется автоматически.');
+      const reopenLabel = isYa ? 'Открыть Яндекс ID' : 'Открыть окно входа Telegram';
       content =
         '<div class="hero-window-card">' +
-        '<p class="eyebrow"><span class="awaiting-pulse-dot"></span>' + (waitPhone ? 'Осталось 1 касание' : 'Ожидание подтверждения') + '</p>' +
-        '<div class="hero-window-title" style="font-size:25px;">' +
-        (waitPhone ? 'Поделитесь номером в Telegram' : 'Подтвердите в Telegram') +
-        '</div>' +
-        '<p class="hero-window-sub">' +
-        (waitPhone
-          ? 'Нажмите кнопку <strong>«📱 Поделиться номером»</strong> внизу экрана в <strong>@malesthetic_bot</strong> — приложение сразу определит ваш номер, подтянет историю YClients и откроет кабинет.'
-          : 'Нажмите <strong>«Запустить / Start»</strong> (и при запросе — <strong>«📱 Поделиться номером»</strong>) в <strong>@malesthetic_bot</strong> — кабинет откроется автоматически.') +
-        '</p>' +
-        '<a class="hero-cta-pill" href="' + esc(openLink) + '" style="margin-bottom:9px;">Открыть Telegram <span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></a>' +
+        '<p class="eyebrow"><span class="awaiting-pulse-dot"></span>Ожидание подтверждения</p>' +
+        '<div class="hero-window-title" style="font-size:25px;">' + provTitle + '</div>' +
+        '<p class="hero-window-sub">' + provSub + '</p>' +
+        '<a class="hero-cta-pill" href="' + esc(openLink) + '" style="margin-bottom:9px;">' + reopenLabel + ' <span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></a>' +
         '<button type="button" class="btn btn-surface btn-full" data-act="poll-now" style="margin-bottom:8px;">Я подтвердил — проверить</button>' +
-        '<button type="button" class="btn btn-outline btn-full btn-sm" data-act="cancel-login">Начать заново</button>' +
+        '<button type="button" class="btn btn-outline btn-full btn-sm" data-act="cancel-login">Выбрать другой способ</button>' +
         '</div>';
     } else if (state.authStatus === 'expired') {
       content =
         '<div class="hero-window-card">' +
-        '<p class="eyebrow">Время ссылки истекло</p>' +
+        '<p class="eyebrow">Время ожидания истекло</p>' +
         '<div class="hero-window-title" style="font-size:26px;">Повторите вход</div>' +
-        '<p class="hero-window-sub">Сессия входа действует 10 минут. Авторизуйтесь в 1 касание через Telegram.</p>' +
-        '<button type="button" class="hero-cta-pill" data-act="start-login">Войти через Telegram <span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></button>' +
+        '<p class="hero-window-sub">Выберите удобный способ входа. Яндекс ID работает без VPN и сразу определяет ваш номер.</p>' +
+        renderAuthButtonsStack() +
         '</div>';
     } else if (state.authStatus === 'error') {
       content =
@@ -2270,10 +2566,10 @@
       content =
         (state.authError ? '<div class="banner banner-error">' + esc(state.authError) + '</div>' : '') +
         '<div class="hero-window-card">' +
-        '<p class="eyebrow">Telegram · Авторизация</p>' +
+        '<p class="eyebrow">Быстрый вход · Без SMS</p>' +
         '<div class="hero-window-title" style="font-size:28px;">Добро пожаловать</div>' +
-        '<p class="hero-window-sub">Быстрый вход в 1 касание через Telegram с автоматическим определением вашего номера и карты клиента YClients.</p>' +
-        '<button type="button" class="hero-cta-pill" data-act="start-login">Войти через Telegram <span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></button>' +
+        '<p class="hero-window-sub">Войдите в 1 касание через <strong>Яндекс ID</strong> (работает без VPN и сразу определяет ваш номер и карту YClients) или через авторизацию Telegram.</p>' +
+        renderAuthButtonsStack() +
         '</div>';
     }
 
@@ -4161,15 +4457,19 @@
         '<div class="modal-sheet">' +
         '<div class="sheet-handle"></div>' +
         '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">' +
-        '<div><p class="eyebrow">Telegram · YClients</p><h3 style="margin:3px 0 0;font-size:19px;font-weight:600;">Подтвердите ваш номер</h3></div>' +
+        '<div><p class="eyebrow">Синхронизация · YClients</p><h3 style="margin:3px 0 0;font-size:19px;font-weight:600;">Определите ваш номер</h3></div>' +
         '<button type="button" class="back-btn" data-act="close-modal">✕</button>' +
         '</div>' +
-        '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 16px;line-height:1.5;">Нажмите кнопку ниже и отправьте свой контакт в Telegram одним касанием — приложение сразу определит ваш номер, подтянет историю визитов и бонусы YClients, а MAYA будет записывать вас без лишних вопросов.</p>' +
-        '<button type="button" class="hero-cta-pill" data-act="tg-link-phone" style="margin-bottom:10px;">' +
-        (state.watchingTgPhone ? 'Ожидаем контакт из Telegram…' : 'Поделиться номером через Telegram') +
-        ' <span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></button>' +
+        '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 16px;line-height:1.5;">Подтвердите номер в 1 касание через <strong>Яндекс ID</strong> (работает без VPN) — приложение сразу подтянет историю визитов и бонусы YClients, а MAYA сможет записывать вас автоматически.</p>' +
+        '<button type="button" class="hero-cta-pill" data-act="start-yandex-login" style="margin-bottom:10px;gap:10px;">' +
+        renderYandexBadgeHTML() +
+        '<span>Подтвердить через Яндекс ID</span>' +
+        '<span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></button>' +
+        '<button type="button" class="btn btn-surface btn-full" data-act="tg-link-phone" style="margin-bottom:6px;">' +
+        (state.watchingTgPhone ? 'Ожидаем контакт из Telegram…' : 'Или поделиться через Telegram') +
+        '</button>' +
         (state.watchingTgPhone
-          ? '<div class="mono" style="font-size:10.5px;color:var(--ink-dim);text-align:center;margin-bottom:6px;"><span class="awaiting-pulse-dot"></span>Нажмите «📱 Поделиться номером» внизу экрана в Telegram</div>'
+          ? '<div class="mono" style="font-size:10.5px;color:var(--ink-dim);text-align:center;margin-top:4px;"><span class="awaiting-pulse-dot"></span>Нажмите «📱 Поделиться номером» внизу экрана в Telegram</div>'
           : '') +
         '</div></div>'
       );
@@ -4555,7 +4855,9 @@
     }
 
     let html = '';
-    if (!state.standalone) {
+    if (state.oauthReturnStatus) {
+      html = renderOAuthReturnBridge();
+    } else if (!state.standalone) {
       html = renderInstallGate();
     } else if (state.authStatus !== 'authed' || !state.me) {
       html = renderAuthScreen();
@@ -4623,8 +4925,10 @@
       return;
     }
 
-    if (act === 'start-login') {
-      startTelegramLogin();
+    if (act === 'start-yandex-login') {
+      startYandexLogin();
+    } else if (act === 'start-tg-oauth' || act === 'start-login') {
+      startTelegramOAuthLogin();
     } else if (act === 'poll-now') {
       pollTelegramLoginOnce();
     } else if (act === 'cancel-login') {
@@ -5081,7 +5385,7 @@
       return;
     }
     if (!state.standalone) return;
-    if (state.authStatus === 'polling') {
+    if (state.authStatus === 'polling' || state.loginNonce) {
       pollTelegramLoginOnce();
     } else if (state.authStatus === 'authed' && state.me) {
       if (!state.me.phone_linked) {

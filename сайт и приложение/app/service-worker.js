@@ -7,19 +7,19 @@
  * 3. Web Push открывает актуальное расписание мастера в /app/?tab=schedule.
  */
 
-const SHELL_CACHE = 'me-app-shell-v12';
+const SHELL_CACHE = 'me-app-shell-v13';
 const SHELL_ASSETS = [
   '/app/',
   '/app/index.html',
-  '/app/manifest.json?v=12',
-  '/app/fonts.css?v=12',
-  '/app/app.css?v=12',
-  '/app/qrcode.js?v=12',
-  '/app/app.js?v=12',
-  '/app/icons/icon.svg?v=12',
-  '/app/icons/icon-192.png?v=12',
-  '/app/icons/icon-512.png?v=12',
-  '/app/icons/apple-touch-icon.png?v=12',
+  '/app/manifest.json?v=13',
+  '/app/fonts.css?v=13',
+  '/app/app.css?v=13',
+  '/app/qrcode.js?v=13',
+  '/app/app.js?v=13',
+  '/app/icons/icon.svg?v=13',
+  '/app/icons/icon-192.png?v=13',
+  '/app/icons/icon-512.png?v=13',
+  '/app/icons/apple-touch-icon.png?v=13',
 ];
 
 function isSensitiveOrApiRequest(request, url) {

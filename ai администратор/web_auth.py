@@ -50,8 +50,8 @@ def _yc_headers() -> dict:
 # и он не видит redirect, заданный в новом VK ID-кабинете. Поэтому id.vk.com.
 _VKID_TOKEN_URL = "https://id.vk.com/oauth2/auth"
 _VKID_USERINFO_URL = "https://id.vk.com/oauth2/user_info"
-_YANDEX_AUTH_URL = "https://oauth.yandex.com/authorize"
-_YANDEX_TOKEN_URL = "https://oauth.yandex.com/token"
+_YANDEX_AUTH_URL = "https://oauth.yandex.ru/authorize"
+_YANDEX_TOKEN_URL = "https://oauth.yandex.ru/token"
 _YANDEX_USERINFO_URL = "https://login.yandex.ru/info"
 
 
@@ -361,28 +361,97 @@ def issue_yandex_session(yandex_user_id: str, name: str = "",
 
 
 # ─── Сессии ─────────────────────────────────────────────────────────────
+def _synthetic_web_chat_id(
+    *,
+    yandex_user_id: str | None = None,
+    vk_user_id: int | None = None,
+    phone_hash: str | None = None,
+) -> int:
+    """Детерминированный отрицательный chat_id для клиентов веб-входа без Telegram."""
+    if yandex_user_id:
+        ys = str(yandex_user_id).strip()
+        if ys.isdigit():
+            return -8_000_000_000_000 - (int(ys) % 900_000_000_000)
+        h = int(hashlib.sha256(f"ya:{ys}".encode("utf-8")).hexdigest()[:12], 16)
+        return -8_000_000_000_000 - (h % 900_000_000_000)
+    if vk_user_id:
+        return -7_000_000_000_000 - (abs(int(vk_user_id)) % 900_000_000_000)
+    seed = str(phone_hash or secrets.token_hex(8))
+    h = int(hashlib.sha256(f"ph:{seed}".encode("utf-8")).hexdigest()[:12], 16)
+    return -6_000_000_000_000 - (h % 900_000_000_000)
+
+
+def _match_staff_chat_by_phone(norm_phone: str | None) -> int | None:
+    """Если подтверждённый телефон совпадает с мастером/руководителем салона — возвращает его Telegram chat_id."""
+    if not norm_phone:
+        return None
+    d = _digits(norm_phone)
+    pkey = d[-10:] if len(d) >= 10 else ""
+    if not pkey:
+        return None
+
+    # 1. Проверяем привязанных сотрудников среди уже существующих клиентов с положительным chat_id
+    try:
+        ph = pii_crypto.hash_phone(norm_phone)
+        if ph:
+            with database._db() as conn:
+                rows = conn.execute(
+                    "SELECT telegram_chat_id FROM clients WHERE phone_hash = ? AND telegram_chat_id > 0",
+                    (ph,),
+                ).fetchall()
+                for r in rows:
+                    cid = int(r["telegram_chat_id"])
+                    if database.is_admin(cid) or database.get_master_by_chat_id(cid):
+                        return cid
+    except Exception:
+        pass
+
+    # 2. Сверяемся с карточками сотрудников филиала YClients 503759
+    cid_branch = getattr(config, "YCLIENTS_COMPANY_ID", 503759) or 503759
+    try:
+        with httpx.Client(timeout=8.0) as cli:
+            resp = cli.get(f"{_YC_BASE}/company/{cid_branch}/staff", headers=_yc_headers())
+            data = resp.json() if resp.status_code == 200 else {}
+        staff_rows = data.get("data", []) if isinstance(data, dict) else []
+        for st in staff_rows:
+            sid = int(st.get("id") or 0)
+            if not sid:
+                continue
+            cand_raw = (
+                ((st.get("user") or {}).get("phone") if isinstance(st.get("user"), dict) else "")
+                or st.get("phone")
+                or ""
+            )
+            cd = _digits(cand_raw)
+            if len(cd) >= 10 and cd[-10:] == pkey:
+                with database._db() as conn:
+                    mr = conn.execute(
+                        "SELECT telegram_chat_id FROM masters_telegram "
+                        "WHERE yclients_staff_id = ? AND is_active = 1 AND telegram_chat_id IS NOT NULL LIMIT 1",
+                        (sid,),
+                    ).fetchone()
+                    if mr and mr["telegram_chat_id"]:
+                        return int(mr["telegram_chat_id"])
+    except Exception as exc:
+        logger.debug("web_auth: staff phone lookup skipped: %s", exc)
+    return None
+
+
 def _issue_session(*, phone: str | None, vk_user_id: int | None,
                    yandex_user_id: str | None,
                    name: str, email: str = "", avatar_url: str = "") -> dict:
-    """Общая выдача сессии. Если телефон сматчился с Telegram-клиентом —
-    подставляем его chat_id, и кабинет работает как в Telegram."""
-    phone_hash = pii_crypto.hash_phone(phone) if phone else None
-    chat_id = None
-    display = name or ""
-    if phone:
-        client = database.find_client_by_phone(phone)
-        if client:
-            chat_id = client.get("telegram_chat_id") or client.get("chat_id")
-            display = display or client.get("name", "")
+    """Общая выдача сессии. Если телефон сматчился с сотрудником или Telegram-клиентом —
+    подставляем его chat_id; для новых веб-клиентов без Telegram создаём стабильный профиль в clients."""
+    norm_phone = normalize_phone(phone) if phone else None
+    phone_hash = pii_crypto.hash_phone(norm_phone) if norm_phone else None
+    chat_id: int | None = None
+    display = (name or "").strip()
 
-    # Известные сотрудники по VK-id (вход через ВК телефон не отдаёт) → их Telegram
-    # chat_id. Тогда владелец/мастер видит панель и кабинет, заходя через ВК без VPN.
-    #
-    # БЕЗОПАСНОСТЬ: vk_user_id, попадающий сюда, ОБЯЗАН быть уже сверен с VK на стороне
-    # сервера — token-endpoint в exchange_vk_code либо user_info в vk_session_from_token.
-    # Иначе знание чужого числового id давало бы staff-сессию. Дополнительно эскалацию
-    # до staff включаем только при VK_LOGIN_ENABLED: пока VK-вход выключен, карта может
-    # быть заполнена «на будущее», а путь /api/auth/vk-sdk уже задеплоен и открыт.
+    # 1. Приоритетно проверяем совпадение с сотрудником/руководителем по подтверждённому номеру
+    if norm_phone:
+        chat_id = _match_staff_chat_by_phone(norm_phone)
+
+    # 2. Явная карта сотрудников по VK / Yandex ID / email
     if (not chat_id and vk_user_id
             and _enabled_bool("VK_LOGIN_ENABLED")):
         staff_map = getattr(config, "VK_STAFF_CHAT_MAP", {}) or {}
@@ -398,10 +467,67 @@ def _issue_session(*, phone: str | None, vk_user_id: int | None,
         if mapped:
             chat_id = int(mapped)
 
+    # 3. Существующий клиент по телефону
+    if not chat_id and norm_phone:
+        client = database.find_client_by_phone(norm_phone)
+        if client:
+            raw_cid = client.get("telegram_chat_id") or client.get("chat_id")
+            if raw_cid:
+                chat_id = int(raw_cid)
+            display = display or (client.get("name") or "").strip()
+
+    # 4. Повторный вход того же Yandex-пользователя (даже если телефон не передан)
+    if not chat_id and yandex_user_id:
+        try:
+            with database._db() as conn:
+                prev = conn.execute(
+                    "SELECT chat_id, display_name FROM web_sessions "
+                    "WHERE yandex_user_id = ? AND chat_id IS NOT NULL "
+                    "ORDER BY created_at DESC LIMIT 1",
+                    (str(yandex_user_id),),
+                ).fetchone()
+                if prev and prev["chat_id"]:
+                    chat_id = int(prev["chat_id"])
+                    display = display or str(prev["display_name"] or "").strip()
+        except Exception:
+            pass
+
+    # 5. Новый клиент без Telegram — выделяем стабильный синтетический chat_id и сохраняем в clients
+    if not chat_id:
+        chat_id = _synthetic_web_chat_id(
+            yandex_user_id=yandex_user_id,
+            vk_user_id=vk_user_id,
+            phone_hash=phone_hash,
+        )
+
+    try:
+        db_cid = database.get_or_create_client(int(chat_id))
+        existing_client = database.get_client(int(chat_id))
+        existing_name = (existing_client.get("name") or "").strip() if existing_client else ""
+        existing_phone = (existing_client.get("phone") or "").strip() if existing_client else ""
+        upd_name = display if (display and not existing_name) else None
+        upd_phone = norm_phone if (norm_phone and not existing_phone) else None
+        if upd_name is not None or upd_phone is not None:
+            database.update_client(db_cid, name=upd_name, phone=upd_phone)
+        if existing_name and not display:
+            display = existing_name
+        if existing_phone and not norm_phone:
+            norm_phone = normalize_phone(existing_phone) or existing_phone
+            phone_hash = pii_crypto.hash_phone(norm_phone) or phone_hash
+    except Exception as exc:
+        logger.warning("web_auth: client upsert skipped: %s", exc)
+
     subject_kind = "client"
     if chat_id:
         try:
-            if database.is_admin(int(chat_id)) or database.get_master_by_chat_id(int(chat_id)):
+            founder_ids = {
+                int(x) for x in (
+                    getattr(config, "FOUNDER_CHAT_IDS", None)
+                    or getattr(config, "ADMIN_CHAT_IDS", None)
+                    or []
+                ) if str(x).lstrip("-").isdigit()
+            }
+            if int(chat_id) in founder_ids or database.is_admin(int(chat_id)) or database.get_master_by_chat_id(int(chat_id)):
                 subject_kind = "staff"
         except Exception:
             subject_kind = "client"
@@ -421,8 +547,9 @@ def _issue_session(*, phone: str | None, vk_user_id: int | None,
     return {
         "ok": True,
         "token": token,
+        "chat_id": int(chat_id) if chat_id else None,
         "identity": {
-            "has_phone": bool(phone),
+            "has_phone": bool(norm_phone),
             "known_client": bool(chat_id),
             "subject_kind": subject_kind,
             "is_staff": subject_kind == "staff",

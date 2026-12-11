@@ -10932,16 +10932,22 @@ async def auth_yandex_start_handler(request: web.Request) -> web.Response:
     except Exception:
         return _cabinet_response({"error": "invalid_json"}, status=400)
     body = body or {}
+    state = str(body.get("state") or "").strip()
     res = web_auth.build_yandex_auth_url(
-        str(body.get("state") or ""),
+        state,
         redirect_uri=body.get("redirect_uri"),
     )
+    if res.get("ok") and state and 12 <= len(state) <= 96 and all(c.isalnum() or c in "-_" for c in state):
+        try:
+            database.applogin_create(state)
+        except Exception:
+            pass
     return _cabinet_response(res, status=200 if res.get("ok") else 403)
 
 
 async def auth_yandex_handler(request: web.Request) -> web.Response:
-    """POST /api/auth/yandex Body: {code, redirect_uri?}
-    → Yandex ID OAuth exchange → наша web-session."""
+    """POST /api/auth/yandex Body: {code, state?, redirect_uri?}
+    → Yandex ID OAuth exchange → наша web-session (+ синхронизация state для iOS Standalone PWA)."""
     try:
         body = await request.json()
     except Exception:
@@ -10960,6 +10966,18 @@ async def auth_yandex_handler(request: web.Request) -> web.Response:
         email=ex.get("email", ""),
         avatar_url=ex.get("avatar_url", ""),
     )
+    state = str(body.get("state") or "").strip()
+    if (
+        res.get("ok")
+        and res.get("token")
+        and state
+        and 12 <= len(state) <= 96
+        and all(c.isalnum() or c in "-_" for c in state)
+    ):
+        try:
+            database.applogin_authorize(state, int(res.get("chat_id") or 0), str(res["token"]))
+        except Exception:
+            pass
     return _cabinet_response(res)
 
 
