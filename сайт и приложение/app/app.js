@@ -1734,7 +1734,7 @@
       '<div class="gate-wrap">' +
       '<div>' +
       '<div class="gate-hero">' +
-      '<div class="gate-monogram-box">' + monogramSVG('#F4F0EB', 34) + '</div>' +
+      '<div class="gate-monogram-box">' + monogramSVG('#07070A', 34) + '</div>' +
       '<p class="eyebrow">Барбершоп · Ставрополь</p>' +
       '<h1 class="gate-title">Мужская Эстетика</h1>' +
       '<p class="gate-lead">Запись к вашему мастеру в три нажатия, карта постоянного гостя и личный чат с администратором салона.</p>' +
@@ -1806,7 +1806,7 @@
       '<div class="gate-wrap">' +
       '<div>' +
       '<div class="gate-hero" style="margin-bottom:10px;">' +
-      '<div class="gate-monogram-box">' + monogramSVG('#F4F0EB', 34) + '</div>' +
+      '<div class="gate-monogram-box">' + monogramSVG('#07070A', 34) + '</div>' +
       '<p class="eyebrow">Мобильное приложение</p>' +
       '<h1 class="gate-title">Добро пожаловать</h1>' +
       '<p class="gate-lead">Ежедневно с 10:00 до 21:00 · Ставрополь, ул. Лермонтова, 343.</p>' +

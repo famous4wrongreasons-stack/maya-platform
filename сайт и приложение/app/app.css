@@ -927,13 +927,13 @@ a {
 .gate-monogram-box {
   width: 56px;
   height: 56px;
-  border-radius: 18px;
+  border-radius: 15px;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--surface);
-  border: 1px solid var(--line-strong);
-  box-shadow: var(--glass-shine);
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  box-shadow: 0 12px 28px rgba(223, 255, 0, 0.20);
   margin-bottom: 18px;
 }
 
