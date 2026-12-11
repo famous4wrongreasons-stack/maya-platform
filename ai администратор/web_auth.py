@@ -269,8 +269,7 @@ def build_yandex_auth_url(state: str, redirect_uri: str | None = None) -> dict:
         "client_id": client_id,
         "redirect_uri": redirect,
         "state": state,
-        "scope": "login:info login:email login:avatar",
-        "optional_scope": "login:default_phone",
+        "scope": "login:info login:email login:avatar login:default_phone",
     }
     return {"ok": True, "auth_url": _YANDEX_AUTH_URL + "?" + urllib.parse.urlencode(params)}
 
