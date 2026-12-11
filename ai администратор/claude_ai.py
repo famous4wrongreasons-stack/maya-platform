@@ -3854,10 +3854,20 @@ def _grounded_numbers_match(
 ) -> bool:
     if not requirement or not requirement.strict_numbers:
         return True
-    claims = _grounding_claims(text)
+    cleaned = re.sub(r"лермонтова,?\s*343\b", "лермонтова", text or "", flags=re.IGNORECASE)
+    claims = _grounding_claims(cleaned)
     if not claims:
         return True
     allowed = _tool_result_values(tool_results) | _numbers_from_value(user_text)
+    if "60" in allowed:
+        allowed.add("1")
+    low_ut = (user_text or "").lower()
+    if any(w in low_ut for w in ("сегодня", "завтра", "послезавтра", "недел")):
+        from datetime import timedelta as _td
+        now_d = datetime.now().date()
+        allowed.add(str(now_d.year))
+        for off in range(0, 8):
+            allowed.add(str((now_d + _td(days=off)).day))
     return claims.issubset(allowed)
 
 

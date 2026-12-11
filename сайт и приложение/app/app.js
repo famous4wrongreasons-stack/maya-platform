@@ -26,32 +26,20 @@
 
   const API_URL = window.__CLUB_API_URL || '/app/api-proxy.php';
 
-  // Единая нижняя навигация: базовое приложение у всех одно, у мастеров добавлены График и Зарплата, у руководителя — полный доступ
-  const ROLE_TABS = {
-    guest: [
-      { id: 'book', label: 'Запись', icon: 'calendar' },
-      { id: 'card', label: 'Моя карта', icon: 'card' },
-      { id: 'chat', label: 'Чат', icon: 'chat' },
-    ],
-    master: [
-      { id: 'book', label: 'Запись', icon: 'calendar' },
-      { id: 'schedule', label: 'График', icon: 'clock' },
-      { id: 'salary', label: 'Зарплата', icon: 'ruble' },
-      { id: 'card', label: 'Моя карта', icon: 'card' },
-    ],
-    owner: [
-      { id: 'book', label: 'Запись', icon: 'calendar' },
-      { id: 'schedule', label: 'График', icon: 'clock' },
-      { id: 'overview', label: 'Обзор', icon: 'chart' },
-      { id: 'salaries', label: 'Зарплаты', icon: 'ruble' },
-      { id: 'shifts', label: 'Смены', icon: 'shifts' },
-    ],
-  };
+  // Единое нижнее меню Главной для ВСЕХ ролей — в точности как в исходном приложении (Запись · Чат · Записи · Профиль)
+  const MAIN_BOTTOM_TABS = [
+    { id: 'book', label: 'Запись', icon: 'calendar' },
+    { id: 'chat', label: 'Чат', icon: 'chat' },
+    { id: 'records', label: 'Записи', icon: 'records' },
+    { id: 'card', label: 'Профиль', icon: 'user' },
+  ];
+
+  const WORKSPACE_VIEWS = ['schedule', 'salary', 'overview', 'salaries', 'shifts', 'notifications'];
 
   const ROLE_ALLOWED_VIEWS = {
-    guest: ['book', 'card', 'chat'],
-    master: ['book', 'schedule', 'salary', 'card', 'chat', 'notifications'],
-    owner: ['book', 'schedule', 'overview', 'salaries', 'shifts', 'card', 'chat', 'notifications'],
+    guest: ['book', 'chat', 'records', 'card'],
+    master: ['book', 'chat', 'records', 'card', 'schedule', 'salary', 'notifications'],
+    owner: ['book', 'chat', 'records', 'card', 'schedule', 'salary', 'overview', 'salaries', 'shifts', 'notifications'],
   };
 
   const ROLE_TITLES = {
@@ -143,6 +131,10 @@
     switch (name) {
       case 'calendar':
         return '<svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="16" rx="3"/><path d="M3.5 9.5h17M8 3v4M16 3v4M12 13v4M10 15h4"/></svg>';
+      case 'records':
+        return '<svg viewBox="0 0 24 24"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 14l2 2 4-4"/></svg>';
+      case 'switch':
+        return '<svg viewBox="0 0 24 24"><path d="M17 4l3 3-3 3"/><path d="M20 7H9a5 5 0 0 0-5 5"/><path d="M7 20l-3-3 3-3"/><path d="M4 17h11a5 5 0 0 0 5-5"/></svg>';
       case 'card':
         return '<svg viewBox="0 0 24 24"><rect x="3" y="5.5" width="18" height="13" rx="2.5"/><path d="M3 10h18M7 14.5h4.5"/></svg>';
       case 'chat':
@@ -416,8 +408,16 @@
       orderCheck: null,
     },
 
-    // Личный чат с онлайн-администратором
+    // Чат: AI-ассистент салона (DeepSeek — консультация и запись в YClients) + прямая линия с живым администратором
     chat: {
+      channel: 'ai', // 'ai' (DeepSeek) | 'admin' (живой администратор)
+      aiMode: 'client', // 'client' (запись и консультация) | 'staff' (рабочий AI для мастера/руководителя)
+      aiLoading: false,
+      aiLoadedMode: '',
+      aiError: '',
+      aiMessages: [],
+      needsConsent: false,
+      consentBusy: false,
       loading: false,
       error: '',
       messages: [],
@@ -511,13 +511,17 @@
     if (token) {
       headers['X-Session-Token'] = token;
     }
+    const bodyObj = Object.assign({}, payload || {});
+    if (token && !bodyObj.session_token) {
+      bodyObj.session_token = token;
+    }
     const url = API_URL + (API_URL.includes('?') ? '&' : '?') + 'action=' + encodeURIComponent(action);
     let resp;
     try {
       resp = await fetch(url, {
         method: 'POST',
         headers,
-        body: JSON.stringify(payload || {}),
+        body: JSON.stringify(bodyObj),
         cache: 'no-store',
       });
     } catch (_netErr) {
@@ -680,6 +684,9 @@
     state.me = null;
     state.card.data = null;
     state.chat.messages = [];
+    state.chat.aiMessages = [];
+    state.chat.aiLoadedMode = '';
+    state.chat.needsConsent = false;
     state.masterSchedule.data = null;
     state.masterSchedule.columns = [];
     state.masterSalary.data = null;
@@ -820,13 +827,18 @@
       }
       return;
     }
-    if (tabId === 'card') {
+    if (tabId === 'card' || tabId === 'records') {
       loadGuestCard(false);
       return;
     }
     if (tabId === 'chat') {
-      loadChatMessages(false);
-      startChatPolling();
+      if (state.chat.channel === 'admin') {
+        loadChatMessages(false);
+        startChatPolling();
+      } else {
+        stopChatPolling();
+        loadAiChatHistory(false);
+      }
       return;
     }
 
@@ -1405,6 +1417,117 @@
     render();
   }
 
+  async function loadAiChatHistory(forceReload) {
+    const mode = state.chat.aiMode || 'client';
+    if (!forceReload && state.chat.aiLoadedMode === mode && state.chat.aiMessages.length > 0 && !state.chat.aiError) {
+      render();
+      scrollChatToBottom();
+      return;
+    }
+    state.chat.aiLoading = true;
+    state.chat.aiError = '';
+    render();
+    try {
+      const res = await api('chat_history', { mode });
+      state.chat.aiMessages = Array.isArray(res.messages) ? res.messages : [];
+      state.chat.aiLoadedMode = mode;
+      state.chat.needsConsent = false;
+      state.chat.aiLoading = false;
+      render();
+      scrollChatToBottom();
+    } catch (err) {
+      state.chat.aiLoading = false;
+      if (err && err.code === 'needs_consent') {
+        state.chat.needsConsent = true;
+        state.chat.aiError = '';
+      } else {
+        state.chat.aiError = (err && err.message) || 'Не удалось подключиться к AI-ассистенту.';
+      }
+      render();
+    }
+  }
+
+  async function acceptChatConsent() {
+    if (state.chat.consentBusy) return;
+    state.chat.consentBusy = true;
+    state.chat.aiError = '';
+    render();
+    try {
+      const me = await api('me', { accept_pdn: true });
+      if (me && me.ok) {
+        state.me = me;
+      }
+      state.chat.needsConsent = false;
+      state.chat.consentBusy = false;
+      await loadAiChatHistory(true);
+    } catch (err) {
+      state.chat.consentBusy = false;
+      state.chat.aiError = (err && err.message) || 'Не удалось сохранить согласие.';
+      render();
+    }
+  }
+
+  async function sendAiChatMessage() {
+    const text = (state.chat.draft || '').trim();
+    if (!text || state.chat.sending) return;
+    state.chat.sending = true;
+    state.chat.sendError = '';
+    const tempUserId = 'tmp_u_' + Date.now();
+    state.chat.aiMessages.push({
+      id: tempUserId,
+      role: 'user',
+      text,
+      pending: true,
+    });
+    state.chat.draft = '';
+    safeStorageSet(STORAGE_KEYS.chatDraft, '');
+    render();
+    scrollChatToBottom();
+
+    try {
+      const mode = state.chat.aiMode || 'client';
+      const res = await api('chat', { message: text, mode });
+      const idx = state.chat.aiMessages.findIndex((m) => m.id === tempUserId);
+      if (idx >= 0) {
+        state.chat.aiMessages[idx] = {
+          id: res.user_message_id || tempUserId,
+          role: 'user',
+          text,
+        };
+      }
+      const replyText = String(res.reply || '').trim() || 'Готово.';
+      state.chat.aiMessages.push({
+        id: res.id || res.message_id || ('bot_' + Date.now()),
+        role: 'bot',
+        text: replyText,
+        action: res.action || null,
+        widget: res.widget || '',
+        widget_data: res.widget_data || null,
+      });
+      state.chat.aiLoadedMode = mode;
+      state.chat.sending = false;
+      render();
+      scrollChatToBottom();
+
+      // Если DeepSeek оформил, перенёс или отменил запись в YClients — сразу синхронизируем визиты клиента
+      if (res.contact_request || /записал|запись оформлена|запись подтверждена|перенес|отмен/i.test(replyText)) {
+        loadGuestCard(true);
+      }
+    } catch (err) {
+      const idx = state.chat.aiMessages.findIndex((m) => m.id === tempUserId);
+      if (idx >= 0) state.chat.aiMessages.splice(idx, 1);
+      state.chat.draft = text;
+      safeStorageSet(STORAGE_KEYS.chatDraft, text);
+      state.chat.sending = false;
+      if (err && err.code === 'needs_consent') {
+        state.chat.needsConsent = true;
+      } else {
+        state.chat.sendError = (err && err.message) || 'Не удалось получить ответ DeepSeek. Текст сохранён — нажмите отправку для повтора.';
+      }
+      render();
+    }
+  }
+
   async function loadChatMessages(incremental) {
     if (!incremental) {
       state.chat.loading = true;
@@ -1445,7 +1568,7 @@
   function startChatPolling() {
     stopChatPolling();
     chatPollTimer = setInterval(() => {
-      if (state.me && state.activeTab === 'chat' && !document.hidden) {
+      if (state.me && state.activeTab === 'chat' && state.chat.channel === 'admin' && !document.hidden) {
         loadChatMessages(true);
       }
     }, 4500);
@@ -1466,6 +1589,9 @@
   }
 
   async function sendChatMessage() {
+    if (state.chat.channel !== 'admin') {
+      return sendAiChatMessage();
+    }
     const text = (state.chat.draft || '').trim();
     if (!text || state.chat.sending) return;
     state.chat.sending = true;
@@ -2398,7 +2524,7 @@
         '<div class="data-row"><span style="color:var(--ink-dim);">Стоимость</span><span class="mono">' + esc(fmtRub(cv.total_cost)) + '</span></div>' +
         '<div class="data-row"><span style="color:var(--ink-dim);">Адрес</span><span>Ставрополь, ул. Лермонтова, 343</span></div>' +
         '<div style="display:flex;gap:8px;margin-top:14px;">' +
-        '<button type="button" class="btn btn-primary" style="flex:1;" data-act="go-tab" data-tab="card">Моя карта</button>' +
+        '<button type="button" class="btn btn-primary" style="flex:1;" data-act="go-tab" data-tab="records">Мои записи</button>' +
         '<button type="button" class="btn btn-surface" style="flex:1;" data-act="new-booking">На главную</button>' +
         '</div>' +
         '</div>'
@@ -2488,12 +2614,13 @@
       '<span class="home-loyalty-text">' + esc(fmtRub(bal)) + ' · кэшбэк ' + esc(rate) + '%</span>' +
       '</button>';
 
-    // 5. Ряд из 4 контурных быстрых карточек (Кабинет / Магазин / Пожелания / Контакты)
+    // 5. Ряд из 4 контурных быстрых карточек (Кабинет / Магазин / Пожелания / Контакты — как на эталонном скрине)
+    const cabinetTargetTab = (role === 'master' || role === 'owner') ? 'schedule' : 'card';
     html +=
       '<div class="quick-4-grid">' +
-      '<button type="button" class="quick-4-tile" data-act="go-tab" data-tab="card">' +
+      '<button type="button" class="quick-4-tile" data-act="go-tab" data-tab="' + esc(cabinetTargetTab) + '">' +
       navIconSVG('user') +
-      '<span class="quick-4-label">Моя карта</span>' +
+      '<span class="quick-4-label">Кабинет</span>' +
       '</button>' +
       '<button type="button" class="quick-4-tile" data-act="jump-card-section" data-target="guest-shop-section">' +
       navIconSVG('bag') +
@@ -2509,35 +2636,98 @@
       '</button>' +
       '</div>';
 
-    // 6. Дополнительный рабочий блок на едином главном экране для Мастера и Руководителя
-    if (role === 'master') {
+    return html;
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  ВКЛАДКА «ЗАПИСИ» (предстоящие визиты, перенос, отмена, история и повтор)
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  function renderRecordsTab() {
+    const role = (state.me && state.me.role) || 'guest';
+    let html = renderPhoneLinkBanner();
+
+    if (role === 'master' || role === 'owner') {
       html +=
         '<div class="atile" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">' +
         '<div>' +
-        '<p class="eyebrow">Доступ мастера</p>' +
-        '<div style="font-weight:600;font-size:13.5px;margin-top:3px;">Ваш график YClients и зарплата</div>' +
+        '<p class="eyebrow">' + (role === 'owner' ? 'Журнал салона · 5 мастеров' : 'Рабочая смена') + '</p>' +
+        '<div style="font-weight:600;font-size:13.5px;margin-top:2px;">Сетка расписания YClients</div>' +
         '</div>' +
-        '<div style="display:flex;gap:6px;">' +
-        '<button type="button" class="btn btn-primary btn-sm" data-act="go-tab" data-tab="schedule">График</button>' +
-        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="salary">ЗП</button>' +
-        '</div>' +
-        '</div>';
-    } else if (role === 'owner') {
-      html +=
-        '<div class="atile">' +
-        '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">' +
-        '<div><p class="eyebrow">Доступ руководителя</p><div style="font-weight:600;font-size:13.5px;margin-top:2px;">Управление салоном и сетка YClients</div></div>' +
-        '<span class="badge badge-accent">Полный доступ</span>' +
-        '</div>' +
-        '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">' +
-        '<button type="button" class="btn btn-primary btn-sm" data-act="go-tab" data-tab="schedule">Сетка YClients</button>' +
-        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="overview">Обзор и касса</button>' +
-        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="salaries">Зарплаты Чт–Ср</button>' +
-        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="shifts">Смены мастеров</button>' +
-        '</div>' +
+        '<button type="button" class="btn btn-primary btn-sm" data-act="go-tab" data-tab="schedule">Открыть график →</button>' +
         '</div>';
     }
 
+    if (state.card.loading && !state.card.data) {
+      return html + '<div class="state-box"><p class="state-title">Загружаем ваши записи…</p></div>';
+    }
+    if (state.card.error && !state.card.data) {
+      return (
+        html +
+        '<div class="state-box error">' +
+        '<p class="state-title">Ошибка загрузки записей</p>' +
+        '<p class="state-desc">' + esc(state.card.error) + '</p>' +
+        '<button type="button" class="btn btn-primary btn-sm" data-act="reload-card">Повторить</button>' +
+        '</div>'
+      );
+    }
+
+    const d = state.card.data || {};
+    const upcoming = d.upcoming || [];
+    const history = d.history || [];
+
+    html +=
+      '<div class="section-head-row">' +
+      '<h3 class="section-label">Предстоящие визиты</h3>' +
+      '<span class="section-rule"></span>' +
+      '<button type="button" class="section-action" data-act="start-book-from-records">+ Записаться</button>' +
+      '</div>';
+
+    if (!upcoming.length) {
+      html +=
+        '<div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">' +
+        '<span style="color:var(--ink-dim);font-size:13px;">Активных записей пока нет</span>' +
+        '<button type="button" class="btn btn-primary btn-sm" data-act="start-book-from-records">Записаться</button>' +
+        '</div>';
+    } else {
+      upcoming.forEach((v, idx) => {
+        html += renderUpcomingVisitCard(v, idx);
+      });
+    }
+
+    html +=
+      '<div class="section-head-row" style="margin-top:14px;">' +
+      '<h3 class="section-label">История посещений</h3>' +
+      '<span class="section-rule"></span>' +
+      '<span class="section-action">' + esc(history.length) + ' зап.</span>' +
+      '</div>';
+
+    if (!history.length) {
+      html += '<div class="card-subtle" style="color:var(--ink-dim);font-size:13px;">История посещений появится после первого визита в салон.</div>';
+    } else {
+      for (const h of history) {
+        const svcs = (h.services || []).map((s) => s.title).join(', ');
+        const stBadge =
+          h.status === 'cancelled'
+            ? '<span class="badge" style="color:var(--danger);border-color:var(--danger-border);">Отменён</span>'
+            : (h.status === 'completed' ? '<span class="badge badge-ok">Завершён</span>' : '<span class="badge">Архив</span>');
+        html +=
+          '<div class="atile">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">' +
+          '<span class="mono" style="font-size:11.5px;color:var(--ink-dim);">' + esc(fmtDateHuman(h.date)) + ' · ' + esc(h.time) + '</span>' +
+          stBadge +
+          '</div>' +
+          '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:4px;">' +
+          '<span style="font-weight:600;">' + esc(h.master_name) + '</span>' +
+          '<span class="mono" style="font-size:13px;">' + esc(fmtRub(h.total_cost)) + '</span>' +
+          '</div>' +
+          (svcs ? '<div style="font-size:12px;color:var(--ink-dim);margin-bottom:10px;">' + esc(svcs) + '</div>' : '') +
+          (h.can_repeat
+            ? '<button type="button" class="btn btn-outline btn-sm btn-full" data-act="repeat-visit" data-rid="' + esc(h.record_id) + '">Повторить визит</button>'
+            : '') +
+          '</div>';
+      }
+    }
     return html;
   }
 
@@ -2608,6 +2798,37 @@
       '</div>' +
       '</div>' +
       '</div>';
+
+    // Рабочий доступ в профиле для Мастера и Руководителя
+    const curRole = (state.me && state.me.role) || 'guest';
+    if (curRole === 'master') {
+      html +=
+        '<div class="atile">' +
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">' +
+        '<div><p class="eyebrow">Рабочий кабинет мастера</p><div style="font-weight:600;font-size:13.5px;margin-top:2px;">График YClients, зарплата и Push</div></div>' +
+        '<span class="badge badge-accent">Мастер</span>' +
+        '</div>' +
+        '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;">' +
+        '<button type="button" class="btn btn-primary btn-sm" data-act="go-tab" data-tab="schedule">График</button>' +
+        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="salary">Зарплата</button>' +
+        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="notifications">Push</button>' +
+        '</div>' +
+        '</div>';
+    } else if (curRole === 'owner') {
+      html +=
+        '<div class="atile">' +
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">' +
+        '<div><p class="eyebrow">Кабинет руководителя</p><div style="font-weight:600;font-size:13.5px;margin-top:2px;">График YClients, касса, ЗП и смены</div></div>' +
+        '<span class="badge badge-accent">Полный доступ</span>' +
+        '</div>' +
+        '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">' +
+        '<button type="button" class="btn btn-primary btn-sm" data-act="go-tab" data-tab="schedule">Сетка YClients</button>' +
+        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="overview">Обзор и касса</button>' +
+        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="salaries">Зарплаты Чт–Ср</button>' +
+        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="shifts">Смены мастеров</button>' +
+        '</div>' +
+        '</div>';
+    }
 
     // Ближайшие записи
     html += '<div class="section-head-row"><h3 class="section-label">Ближайшие записи</h3><span class="section-rule"></span></div>';
@@ -2745,68 +2966,185 @@
       }
     }
 
+    html +=
+      '<div style="margin-top:16px;">' +
+      '<button type="button" class="btn btn-outline btn-full" data-act="ask-logout">Выйти из аккаунта</button>' +
+      '</div>';
+
     return html;
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  ЛИЧНЫЙ ЧАТ С ОНЛАЙН-АДМИНИСТРАТОРОМ
+  //  ЧАТ: DEEPSEEK AI-АССИСТЕНТ (ЗАПИСЬ И КОНСУЛЬТАЦИИ) + ЖИВОЙ АДМИНИСТРАТОР
   // ═══════════════════════════════════════════════════════════════════════════
 
+  function renderChatActionBtn(m) {
+    const act = m.action || null;
+    const widget = m.widget || '';
+    const actType = (act && act.type) || '';
+    if (actType === 'open_certs' || widget === 'certs') {
+      return '<button type="button" class="chat-action-btn" data-act="chat-act-shop" data-ptab="cert">' + esc((act && act.label) || 'Сертификаты →') + '</button>';
+    }
+    if (actType === 'open_subs' || widget === 'subs') {
+      return '<button type="button" class="chat-action-btn" data-act="chat-act-shop" data-ptab="sub">' + esc((act && act.label) || 'Абонементы →') + '</button>';
+    }
+    if (actType === 'open_booking' || widget === 'book' || widget === 'repeat_booking') {
+      return '<button type="button" class="chat-action-btn" data-act="chat-act-book">' + esc((act && act.label) || 'Выбрать время →') + '</button>';
+    }
+    if (widget === 'history') {
+      return '<button type="button" class="chat-action-btn" data-act="go-tab" data-tab="records">Мои записи →</button>';
+    }
+    return '';
+  }
+
   function renderGuestChatTab() {
+    const isAdminChannel = state.chat.channel === 'admin';
+    const role = (state.me && state.me.role) || 'guest';
+    const isStaffOrOwner = role === 'master' || role === 'owner';
     let msgsHTML = '';
-    if (state.chat.loading && !state.chat.messages.length) {
-      msgsHTML = '<div class="state-box"><p class="state-title">Загружаем переписку…</p></div>';
-    } else if (state.chat.error && !state.chat.messages.length) {
-      msgsHTML =
-        '<div class="state-box error">' +
-        '<p class="state-title">Нет связи с чатом</p>' +
-        '<p class="state-desc">' + esc(state.chat.error) + '</p>' +
-        '<button type="button" class="btn btn-primary btn-sm" data-act="reload-chat">Повторить</button>' +
-        '</div>';
-    } else if (!state.chat.messages.length) {
-      msgsHTML =
-        '<div class="atile" style="margin-top:6px;">' +
-        '<p class="eyebrow" style="margin-bottom:6px;">Прямая линия салона</p>' +
-        '<div style="font-weight:600;font-size:15px;margin-bottom:6px;">Онлайн-администратор</div>' +
-        '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 12px;line-height:1.5;">Напишите вопрос по записи, переносу визита, парковке на Лермонтова, 343 или сертификатам — администратор ответит в этот диалог.</p>' +
-        '<div class="chip-row" style="margin-bottom:0;">' +
-        '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Здравствуйте! Подскажите свободные окна на сегодня.">Окна сегодня</button>' +
-        '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Подскажите, где удобнее припарковаться у салона?">Парковка</button>' +
-        '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Хочу уточнить детали по подарочному сертификату.">Сертификат</button>' +
-        '</div>' +
-        '</div>';
-    } else {
-      for (const m of state.chat.messages) {
-        const side = m.sender_role === 'admin' ? 'admin' : 'guest';
-        const author = side === 'admin' ? (m.sender_name || 'Администратор') : 'Вы';
-        msgsHTML +=
-          '<div class="chat-bubble-wrap ' + side + '">' +
-          '<div class="chat-sender">' + esc(author) + '</div>' +
-          '<div class="chat-bubble">' + esc(m.text) + '</div>' +
-          '<div class="chat-time">' + esc(fmtTimeMoscow(m.created_at)) + '</div>' +
+
+    if (!isAdminChannel) {
+      if (state.chat.needsConsent) {
+        msgsHTML =
+          '<div class="atile strong card-accent-border" style="margin-top:8px;">' +
+          '<p class="eyebrow" style="margin-bottom:6px;">152-ФЗ · Персональный ассистент</p>' +
+          '<div style="font-weight:600;font-size:15px;margin-bottom:6px;">Подключить AI-ассистента DeepSeek</div>' +
+          '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 12px;line-height:1.5;">Ассистент подберёт свободное время у мастеров, проконсультирует по стрижкам и уходу и запишет вас в салон прямо в чате.</p>' +
+          '<button type="button" class="hero-cta-pill" data-act="accept-chat-consent" ' + (state.chat.consentBusy ? 'disabled' : '') + '>' +
+          '<span>' + (state.chat.consentBusy ? 'Подключаем…' : 'Продолжить в чате') + '</span>' +
+          '<span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span>' +
+          '</button>' +
           '</div>';
+      } else if (state.chat.aiLoading && !state.chat.aiMessages.length) {
+        msgsHTML = '<div class="state-box"><p class="state-title">Подключаем AI-ассистента…</p></div>';
+      } else if (state.chat.aiError && !state.chat.aiMessages.length) {
+        msgsHTML =
+          '<div class="state-box error">' +
+          '<p class="state-title">Нет связи с ассистентом</p>' +
+          '<p class="state-desc">' + esc(state.chat.aiError) + '</p>' +
+          '<button type="button" class="btn btn-primary btn-sm" data-act="reload-chat">Повторить</button>' +
+          '</div>';
+      } else if (!state.chat.aiMessages.length) {
+        const isWorkAi = isStaffOrOwner && state.chat.aiMode === 'staff';
+        msgsHTML =
+          '<div class="atile" style="margin-top:6px;">' +
+          '<p class="eyebrow" style="margin-bottom:6px;">DeepSeek AI · Мужская Эстетика</p>' +
+          '<div style="font-weight:600;font-size:15px;margin-bottom:6px;">' +
+          (isWorkAi ? 'Рабочий AI-помощник салона' : 'Запись и консультация 24/7') +
+          '</div>' +
+          '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 12px;line-height:1.5;">' +
+          (isWorkAi
+            ? 'Спросите про график мастеров, записи на сегодня, выручку или сводку по филиалу.'
+            : 'Напишите, к какому мастеру и на какое время хотите записаться, или спросите про стрижку, бороду, уход и цены — я сразу проверю YClients и оформлю запись.') +
+          '</p>' +
+          '<div class="chip-row" style="margin-bottom:0;">' +
+          (isWorkAi
+            ? '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Кто из мастеров работает сегодня и завтра?">Кто в смене</button>' +
+              '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Покажи сводку по салону за сегодня">Сводка сегодня</button>'
+            : '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Какие свободные окна есть на сегодня?">Окна сегодня</button>' +
+              '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Хочу записаться на мужскую стрижку завтра">Записаться завтра</button>' +
+              '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Сколько стоит стрижка и моделирование бороды?">Цены и услуги</button>' +
+              '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Кто из мастеров работает завтра?">Кто работает</button>') +
+          '</div>' +
+          '</div>';
+      } else {
+        for (const m of state.chat.aiMessages) {
+          const isBot = m.role === 'bot' || m.role === 'assistant';
+          const side = isBot ? 'admin' : 'guest';
+          const author = isBot ? 'Ассистент · DeepSeek' : 'Вы';
+          const actBtn = isBot ? renderChatActionBtn(m) : '';
+          msgsHTML +=
+            '<div class="chat-bubble-wrap ' + side + '">' +
+            '<div class="chat-sender">' + esc(author) + '</div>' +
+            '<div class="chat-bubble">' + esc(m.text) + (actBtn ? '<div>' + actBtn + '</div>' : '') + '</div>' +
+            '</div>';
+        }
+        if (state.chat.sending) {
+          msgsHTML +=
+            '<div class="chat-bubble-wrap admin">' +
+            '<div class="chat-sender">Ассистент · DeepSeek</div>' +
+            '<div class="chat-bubble"><span class="chat-typing-dots">Проверяю расписание YClients…</span></div>' +
+            '</div>';
+        }
+      }
+    } else {
+      if (state.chat.loading && !state.chat.messages.length) {
+        msgsHTML = '<div class="state-box"><p class="state-title">Загружаем переписку…</p></div>';
+      } else if (state.chat.error && !state.chat.messages.length) {
+        msgsHTML =
+          '<div class="state-box error">' +
+          '<p class="state-title">Нет связи с чатом</p>' +
+          '<p class="state-desc">' + esc(state.chat.error) + '</p>' +
+          '<button type="button" class="btn btn-primary btn-sm" data-act="reload-chat">Повторить</button>' +
+          '</div>';
+      } else if (!state.chat.messages.length) {
+        msgsHTML =
+          '<div class="atile" style="margin-top:6px;">' +
+          '<p class="eyebrow" style="margin-bottom:6px;">Прямая линия салона</p>' +
+          '<div style="font-weight:600;font-size:15px;margin-bottom:6px;">Живой администратор</div>' +
+          '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 12px;line-height:1.5;">Напишите администратору салона на Лермонтова, 343 — сообщение сразу придёт на стойку, ответ вернётся в этот диалог.</p>' +
+          '<div class="chip-row" style="margin-bottom:0;">' +
+          '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Здравствуйте! Подскажите, где удобнее припарковаться у салона?">Парковка</button>' +
+          '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Хочу уточнить детали по моей записи.">Вопрос по записи</button>' +
+          '</div>' +
+          '</div>';
+      } else {
+        for (const m of state.chat.messages) {
+          const side = m.sender_role === 'admin' ? 'admin' : 'guest';
+          const author = side === 'admin' ? (m.sender_name || 'Администратор') : 'Вы';
+          msgsHTML +=
+            '<div class="chat-bubble-wrap ' + side + '">' +
+            '<div class="chat-sender">' + esc(author) + '</div>' +
+            '<div class="chat-bubble">' + esc(m.text) + '</div>' +
+            '<div class="chat-time">' + esc(fmtTimeMoscow(m.created_at)) + '</div>' +
+            '</div>';
+        }
       }
     }
+
+    const staffAiSub = (!isAdminChannel && isStaffOrOwner)
+      ? '<div style="display:flex;gap:5px;padding:6px var(--pad-x) 0;">' +
+        '<button type="button" class="chat-channel-pill ' + (state.chat.aiMode !== 'staff' ? 'active' : '') + '" style="border:1px solid var(--line-strong);" data-act="chat-ai-mode" data-mode="client">Запись и услуги</button>' +
+        '<button type="button" class="chat-channel-pill ' + (state.chat.aiMode === 'staff' ? 'active' : '') + '" style="border:1px solid var(--line-strong);" data-act="chat-ai-mode" data-mode="staff">По работе</button>' +
+        '</div>'
+      : '';
+
+    const placeholder = isAdminChannel
+      ? 'Сообщение администратору…'
+      : (isStaffOrOwner && state.chat.aiMode === 'staff'
+        ? 'Спросите AI про график или показатели…'
+        : 'Спросите про услуги или напишите для записи…');
 
     return (
       '<div class="chat-viewport">' +
       '<div class="chat-subhead">' +
+      '<div style="display:flex;align-items:center;gap:8px;min-width:0;">' +
       '<span class="chat-online-dot"></span>' +
-      '<div style="flex:1;min-width:0;">' +
-      '<div style="font-weight:600;font-size:13px;">Администратор · Мужская Эстетика</div>' +
-      '<div class="mono" style="font-size:10px;color:var(--ink-dim);">Ежедневно 10:00–21:00 МСК</div>' +
+      '<div style="min-width:0;">' +
+      '<div style="font-weight:600;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' +
+      (isAdminChannel ? 'Администратор салона' : 'AI-ассистент · DeepSeek') +
+      '</div>' +
+      '<div class="mono" style="font-size:9.5px;color:var(--ink-dim);">' +
+      (isAdminChannel ? '10:00–21:00 · Лермонтова, 343' : 'Консультация и запись в YClients') +
       '</div>' +
       '</div>' +
+      '</div>' +
+      '<div class="chat-channel-pills">' +
+      '<button type="button" class="chat-channel-pill ' + (!isAdminChannel ? 'active' : '') + '" data-act="chat-channel" data-ch="ai">Ассистент</button>' +
+      '<button type="button" class="chat-channel-pill ' + (isAdminChannel ? 'active' : '') + '" data-act="chat-channel" data-ch="admin">Админ</button>' +
+      '</div>' +
+      '</div>' +
+      staffAiSub +
       '<div id="club-chat-messages" class="chat-messages">' +
       msgsHTML +
       (state.chat.sendError ? '<div class="banner banner-error">' + esc(state.chat.sendError) + '</div>' : '') +
       '</div>' +
       '<form id="club-chat-form" class="chat-composer">' +
       '<div class="chat-composer-pill">' +
-      '<textarea id="club-chat-input" class="chat-input" rows="1" maxlength="2000" placeholder="Сообщение администратору…">' +
+      '<textarea id="club-chat-input" class="chat-input" rows="1" maxlength="2000" placeholder="' + esc(placeholder) + '">' +
       esc(state.chat.draft) +
       '</textarea>' +
-      '<button type="submit" class="chat-send-circle" aria-label="Отправить" ' + (state.chat.sending ? 'disabled' : '') + '>' +
+      '<button type="submit" class="chat-send-circle" aria-label="Отправить" ' + ((state.chat.sending || (!isAdminChannel && state.chat.needsConsent)) ? 'disabled' : '') + '>' +
       (state.chat.sending ? '…' : '↑') +
       '</button>' +
       '</div>' +
@@ -3705,15 +4043,44 @@
   //  ОСНОВНОЙ РЕНДЕР ЕДИНОЙ ОБОЛОЧКИ И НИЖНЕЙ ПАНЕЛИ ОТ КРАЯ ДО КРАЯ
   // ═══════════════════════════════════════════════════════════════════════════
 
+  function renderWorkspaceSubbar(role, activeView) {
+    if (!WORKSPACE_VIEWS.includes(activeView)) return '';
+    const items =
+      role === 'owner'
+        ? [
+            { id: 'schedule', label: 'График YClients' },
+            { id: 'overview', label: 'Обзор' },
+            { id: 'salaries', label: 'Зарплаты' },
+            { id: 'shifts', label: 'Смены' },
+            { id: 'notifications', label: 'Push' },
+          ]
+        : [
+            { id: 'schedule', label: 'График YClients' },
+            { id: 'salary', label: 'Зарплата' },
+            { id: 'notifications', label: 'Push' },
+          ];
+    let out = '<div class="workspace-subbar">';
+    for (const it of items) {
+      out +=
+        '<button type="button" class="workspace-pill ' + (it.id === activeView ? 'active' : '') + '" data-act="go-tab" data-tab="' + esc(it.id) + '">' +
+        esc(it.label) +
+        '</button>';
+    }
+    out += '</div>';
+    return out;
+  }
+
   function renderAuthedApp() {
     const me = state.me;
     const role = me.role;
-    const tabs = ROLE_TABS[role] || ROLE_TABS.guest;
+    const tabs = MAIN_BOTTOM_TABS;
     const isChat = state.activeTab === 'chat';
     const isSchedule = state.activeTab === 'schedule';
+    const isWorkspace = WORKSPACE_VIEWS.includes(state.activeTab);
 
     let mainInner = '';
     if (state.activeTab === 'book') mainInner = renderUnifiedHomeTab();
+    else if (state.activeTab === 'records') mainInner = renderRecordsTab();
     else if (state.activeTab === 'card') mainInner = renderGuestCardTab();
     else if (state.activeTab === 'chat') mainInner = renderGuestChatTab();
     else if (state.activeTab === 'schedule') mainInner = renderMasterScheduleTab();
@@ -3724,24 +4091,35 @@
     else if (state.activeTab === 'shifts') mainInner = renderOwnerShiftsTab();
     else mainInner = renderUnifiedHomeTab();
 
-    // Плавающая круглая кнопка чата справа внизу на главном экране (в точности как на эталонном скрине)
-    const showChatFab =
+    if (isWorkspace) {
+      mainInner = renderWorkspaceSubbar(role, state.activeTab) + mainInner;
+    }
+
+    // Плавающие кнопки на Главной (в точности по референсу: справа круглая кнопка чата, слева у сотрудников — капсула рабочего кабинета)
+    const showHomeFloats =
       state.activeTab === 'book' &&
       !state.booking.wizardOpen &&
       state.booking.step === 1 &&
       !state.booking.rescheduleRecord;
-    const fabHTML = showChatFab
-      ? '<button type="button" class="chat-fab-btn" data-act="go-tab" data-tab="chat" title="Чат с администратором" aria-label="Чат с администратором">' +
+    const fabHTML = showHomeFloats
+      ? '<button type="button" class="chat-fab-btn" data-act="go-tab" data-tab="chat" title="AI-ассистент и чат" aria-label="Чат">' +
         navIconSVG('chat-fab') +
         '<span class="chat-fab-dot"></span>' +
-        '</button>'
+        '</button>' +
+        ((role === 'master' || role === 'owner')
+          ? '<button type="button" class="work-switch-pill" data-act="go-tab" data-tab="schedule">' +
+            navIconSVG('switch') +
+            '<span>' + (role === 'owner' ? 'График · Кабинет' : 'График и ЗП') + '</span>' +
+            '</button>'
+          : '')
       : '';
 
+    const highlightedBottomTab = isWorkspace ? 'card' : state.activeTab;
     let navHTML =
       '<div class="bottom-bar-wrap">' +
       '<nav class="bottom-nav" style="--nav-cols:' + tabs.length + ';" aria-label="Основная навигация">';
     for (const t of tabs) {
-      const act = t.id === state.activeTab ? 'active' : '';
+      const act = t.id === highlightedBottomTab ? 'active' : '';
       navHTML +=
         '<button type="button" class="nav-tab ' + act + '" data-act="go-tab" data-tab="' + esc(t.id) + '">' +
         navIconSVG(t.icon) +
@@ -4022,17 +4400,70 @@
       if (state.card.orderCheck) {
         checkReturnedOrder(state.card.orderCheck.orderType, state.card.orderCheck.orderId);
       }
+    } else if (act === 'start-book-from-records') {
+      state.activeTab = 'book';
+      state.booking.wizardOpen = true;
+      state.booking.step = 1;
+      state.booking.confirmedVisit = null;
+      if (!state.booking.masters.length && !state.booking.mastersLoading) {
+        loadBookingMasters();
+      }
+      render();
+    } else if (act === 'chat-channel') {
+      const ch = btn.getAttribute('data-ch') === 'admin' ? 'admin' : 'ai';
+      if (state.chat.channel !== ch) {
+        state.chat.channel = ch;
+        state.chat.sendError = '';
+        if (ch === 'admin') {
+          loadChatMessages(false);
+          startChatPolling();
+        } else {
+          stopChatPolling();
+          loadAiChatHistory(false);
+        }
+      }
+    } else if (act === 'chat-ai-mode') {
+      const md = btn.getAttribute('data-mode') === 'staff' ? 'staff' : 'client';
+      if (state.chat.aiMode !== md) {
+        state.chat.aiMode = md;
+        state.chat.sendError = '';
+        loadAiChatHistory(true);
+      }
+    } else if (act === 'accept-chat-consent') {
+      acceptChatConsent();
+    } else if (act === 'chat-act-book') {
+      state.activeTab = 'book';
+      state.booking.wizardOpen = true;
+      state.booking.step = 1;
+      state.booking.confirmedVisit = null;
+      if (!state.booking.masters.length && !state.booking.mastersLoading) {
+        loadBookingMasters();
+      }
+      render();
+    } else if (act === 'chat-act-shop') {
+      const ptab = btn.getAttribute('data-ptab') === 'sub' ? 'sub' : 'cert';
+      state.card.purchaseTab = ptab;
+      switchTab('card');
+      setTimeout(() => {
+        const el = document.getElementById('guest-shop-section');
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 120);
     } else if (act === 'chat-quick') {
       const preset = btn.getAttribute('data-text') || '';
       if (preset) {
         state.chat.draft = preset;
         safeStorageSet(STORAGE_KEYS.chatDraft, preset);
-        render();
-        const inp = document.getElementById('club-chat-input');
-        if (inp) inp.focus();
+        if (state.chat.channel === 'ai') {
+          sendAiChatMessage();
+        } else {
+          render();
+          const inp = document.getElementById('club-chat-input');
+          if (inp) inp.focus();
+        }
       }
     } else if (act === 'reload-chat') {
-      loadChatMessages(false);
+      if (state.chat.channel === 'admin') loadChatMessages(false);
+      else loadAiChatHistory(true);
     } else if (act === 'sched-view') {
       const mode = btn.getAttribute('data-mode');
       state.masterSchedule.viewMode = mode === 'list' ? 'list' : 'grid';

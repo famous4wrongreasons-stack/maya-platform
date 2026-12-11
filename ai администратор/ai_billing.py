@@ -77,6 +77,12 @@ MODEL_PRICES: dict[str, dict[str, float]] = {
         "cache_write": 0.75,
         "output": 4.50,
     },
+    "deepseek-flash": {
+        "input": 0.14,
+        "cache_read": 0.0028,
+        "cache_write": 0.14,
+        "output": 0.28,
+    },
     "deepseek-v4-flash": {
         "input": 0.14,
         "cache_read": 0.0028,

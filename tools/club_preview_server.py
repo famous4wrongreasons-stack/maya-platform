@@ -516,6 +516,65 @@ def build_preview_state():
         now_fn=lambda: preview_now,
     )
 
+    # Локальные маршруты /api/chat/history и /api/chat для стенда предпросмотра
+    preview_ai_threads: dict[str, list[dict]] = {}
+
+    async def _preview_chat_history(request):
+        body = await club_api._read_payload(request)
+        ident = club_api.resolve_club_identity(request, body)
+        if not ident:
+            return club_api._json_response({"error": "unauthorized"}, status=401)
+        mode = "staff" if (body.get("mode") == "staff" and ident["role"] in ("master", "owner")) else "client"
+        tkey = f"{ident['chat_id']}:{mode}"
+        return club_api._json_response({"messages": list(preview_ai_threads.get(tkey) or [])})
+
+    async def _preview_chat_send(request):
+        body = await club_api._read_payload(request)
+        ident = club_api.resolve_club_identity(request, body)
+        if not ident:
+            return club_api._json_response({"error": "unauthorized"}, status=401)
+        msg = str(body.get("message") or "").strip()
+        if not msg:
+            return club_api._json_response({"error": "empty_message"}, status=400)
+        mode = "staff" if (body.get("mode") == "staff" and ident["role"] in ("master", "owner")) else "client"
+        tkey = f"{ident['chat_id']}:{mode}"
+        hist = preview_ai_threads.setdefault(tkey, [])
+        uid = f"u_{len(hist) + 1}"
+        bid = f"b_{len(hist) + 2}"
+        hist.append({"id": uid, "role": "user", "text": msg})
+        low = msg.lower()
+        action = None
+        widget = ""
+        if "запис" in low or "окн" in low or "свобод" in low:
+            reply = "Проверила расписание филиала на Лермонтова, 343: сегодня свободно в 14:00 и 17:30 у Стаса Мосина и Ильи Третьякова. Мужская стрижка — 2 000 ₽. На какое время вас записать?"
+            action = {"type": "open_booking", "label": "Выбрать время →"}
+            widget = "book"
+        elif "цен" in low or "стоит" in low or "услуг" in low:
+            reply = "Мужская стрижка — 1 700–2 000 ₽ (60 мин), моделирование бороды — 1 000–1 200 ₽, комплекс «Стрижка + борода» — 2 500–3 000 ₽. К какому мастеру подобрать окно?"
+        else:
+            reply = "На связи AI-ассистент «Мужская Эстетика» (DeepSeek). Подскажу по услугам и свободному графику всех 5 мастеров и сразу оформлю запись в YClients."
+        bot_item = {"id": bid, "role": "bot", "text": reply}
+        if action:
+            bot_item["action"] = action
+        if widget:
+            bot_item["widget"] = widget
+        hist.append(bot_item)
+        out = {
+            "reply": reply,
+            "id": bid,
+            "message_id": bid,
+            "user_message_id": uid,
+            "contact_request": False,
+        }
+        if action:
+            out["action"] = action
+        if widget:
+            out["widget"] = widget
+        return club_api._json_response(out)
+
+    app.router.add_post("/api/chat/history", _preview_chat_history)
+    app.router.add_post("/api/chat", _preview_chat_send)
+
     # Выпускаем серверные сессии для четырёх профилей стенда
     import secrets
     tokens: dict[str, str] = {}
@@ -764,6 +823,8 @@ ACTION_ROUTE_MAP: dict[str, tuple[str | None, str]] = {
     "my_salary": (None, "/api/club/my_salary"),
     "report": (None, "/api/club/report"),
     "shift": (None, "/api/club/shift"),
+    "chat_history": ("POST", "/api/chat/history"),
+    "chat": ("POST", "/api/chat"),
     "yookassa_webhook": ("POST", "/api/yookassa/webhook"),
 }
 

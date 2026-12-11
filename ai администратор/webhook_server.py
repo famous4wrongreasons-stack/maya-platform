@@ -8905,9 +8905,10 @@ def _resolve_chat_tg_user(request: web.Request, body: dict) -> dict | None:
     tg_user = _verify_telegram_init_data(init_data, TELEGRAM_TOKEN) if init_data else None
     if not tg_user and isinstance(body.get("auth_data"), dict):
         tg_user = _verify_telegram_login_widget(body["auth_data"], TELEGRAM_TOKEN)
-    if not tg_user and body.get("session_token"):
+    sess_tok = str(body.get("session_token") or request.headers.get("X-Session-Token") or "").strip()
+    if not tg_user and sess_tok:
         try:
-            tg_user = session_tg_user(web_auth.resolve_session(body.get("session_token")))
+            tg_user = session_tg_user(web_auth.resolve_session(sess_tok))
         except Exception:
             pass
     return tg_user
@@ -9458,17 +9459,8 @@ async def chat_handler(request: web.Request) -> web.Response:
     message = (body.get("message") or "").strip()
     chat_mode = _chat_request_mode(body)
 
-    # Авторизация: сначала initData (Mini App), затем Login Widget (PWA)
-    init_data = request.headers.get("X-Telegram-InitData", "")
-    tg_user = _verify_telegram_init_data(init_data, TELEGRAM_TOKEN) if init_data else None
-    if not tg_user and isinstance(body.get("auth_data"), dict):
-        tg_user = _verify_telegram_login_widget(body["auth_data"], TELEGRAM_TOKEN)
-    # Вход через ВК / по номеру (веб-сессия без Telegram): токен → chat_id.
-    if not tg_user and body.get("session_token"):
-        try:
-            tg_user = session_tg_user(web_auth.resolve_session(body.get("session_token")))
-        except Exception:
-            pass
+    # Авторизация: initData (Mini App), Login Widget или web session (body / X-Session-Token)
+    tg_user = _resolve_chat_tg_user(request, body)
     if not tg_user:
         return _cabinet_response(
             {"error": "unauthorized", "message": "Войдите через Telegram, ВКонтакте или по номеру."},
@@ -10034,15 +10026,7 @@ async def chat_stream_handler(request: web.Request) -> web.Response:
     chat_mode = _chat_request_mode(body)
 
     # Авторизация — идентична /api/chat
-    init_data = request.headers.get("X-Telegram-InitData", "")
-    tg_user = _verify_telegram_init_data(init_data, TELEGRAM_TOKEN) if init_data else None
-    if not tg_user and isinstance(body.get("auth_data"), dict):
-        tg_user = _verify_telegram_login_widget(body["auth_data"], TELEGRAM_TOKEN)
-    if not tg_user and body.get("session_token"):
-        try:
-            tg_user = session_tg_user(web_auth.resolve_session(body.get("session_token")))
-        except Exception:
-            pass
+    tg_user = _resolve_chat_tg_user(request, body)
     if not tg_user:
         return _cabinet_response(
             {"error": "unauthorized", "message": "Войдите через Telegram, ВКонтакте или по номеру."},
