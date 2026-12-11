@@ -420,7 +420,7 @@ PREVIEW_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Мужская Эстетика · Предпросмотр PWA /club/</title>
+  <title>Мужская Эстетика · Предпросмотр приложения</title>
   <link rel="stylesheet" href="/fonts.css">
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }

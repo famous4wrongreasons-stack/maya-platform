@@ -1,6 +1,6 @@
 <?php
 /**
- * api-proxy.php — Единая точка входа API для клубного PWA (/club/), сайта и legacy-клиентов.
+ * api-proxy.php — Единая точка входа API для мобильного PWA (/club/), сайта и legacy-клиентов.
  *
  * ВАЖНО (безопасность):
  * В этом файле НЕТ зашитых секретов, токенов или IP-адресов.
@@ -216,7 +216,7 @@ function forward_to_backend(string $base_url, string $path, array $payload, int 
     echo ($body !== false && $body !== '') ? $body : '{"ok":false,"error":"empty_response"}';
 }
 
-// ─── 1. Действия клубного приложения «Мужская Эстетика» (/club/) ────────────
+// ─── 1. Действия мобильного приложения «Мужская Эстетика» (/club/) ───────────
 $club_actions = [
     // Вход
     'login'        => ['/api/club/login', 15],

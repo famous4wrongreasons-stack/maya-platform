@@ -1,4 +1,4 @@
-/* club.js — Мобильное PWA-приложение клуба «Мужская Эстетика» (/club/)
+/* club.js — Мобильное PWA-приложение «Мужская Эстетика» (/club/)
  *
  * Архитектура:
  * - Закрытая установка: в обычном браузере показывается ТОЛЬКО экран установки
@@ -1644,7 +1644,7 @@
         '<div class="card card-accent-border">' +
         '<p class="eyebrow">iPhone и iPad · Safari</p>' +
         '<h2 class="section-title">Добавьте на экран «Домой»</h2>' +
-        '<p class="gate-lead">Клубный кабинет открывается только с установленной иконки на экране «Домой».</p>' +
+        '<p class="gate-lead">Личный кабинет открывается только с установленной иконки на экране «Домой».</p>' +
         '<div class="install-steps">' +
         '<div class="install-step"><span class="install-step-num">01</span><div class="install-step-text">Откройте эту страницу в <strong>Safari</strong> и нажмите кнопку <strong>«Поделиться»</strong> в нижней панели.</div></div>' +
         '<div class="install-step"><span class="install-step-num">02</span><div class="install-step-text">Выберите пункт <strong>«На экран «Домой»»</strong>.</div></div>' +
@@ -1657,7 +1657,7 @@
         : '';
       bodyHTML =
         '<div class="qr-box">' +
-        '<p class="eyebrow">Мобильное приложение клуба</p>' +
+        '<p class="eyebrow">Мобильное приложение</p>' +
         '<h2 class="section-title" style="margin-bottom:6px;">Откройте на телефоне</h2>' +
         '<p class="gate-lead" style="max-width:320px;">Наведите камеру смартфона на QR-код, чтобы открыть страницу установки на iPhone или Android.</p>' +
         '<div class="qr-frame">' + qrSvg + '</div>' +
@@ -1674,16 +1674,15 @@
       '<div class="brand-name">Мужская Эстетика</div>' +
       '<div class="brand-sub">Ставрополь · Лермонтова, 343</div>' +
       '</div></div>' +
-      '<span class="role-chip">Club</span>' +
       '</header>' +
       '<main class="screen-scroll no-nav">' +
       '<div class="gate-wrap">' +
       '<div>' +
       '<div class="gate-hero">' +
       '<div class="gate-monogram-box">' + monogramSVG('#F4F0EB', 34) + '</div>' +
-      '<p class="eyebrow">Закрытый клуб барбершопа</p>' +
+      '<p class="eyebrow">Барбершоп · Ставрополь</p>' +
       '<h1 class="gate-title">Мужская Эстетика</h1>' +
-      '<p class="gate-lead">Запись к вашему мастеру в три нажатия, клубная карта постоянного гостя и личный чат с администратором салона.</p>' +
+      '<p class="gate-lead">Запись к вашему мастеру в три нажатия, карта постоянного гостя и личный чат с администратором салона.</p>' +
       '</div>' +
       '<div style="margin-top:16px;">' + bodyHTML + '</div>' +
       '</div>' +
@@ -1700,7 +1699,7 @@
       content =
         '<div class="state-box">' +
         '<p class="state-title">Проверяем сессию…</p>' +
-        '<p class="state-desc">Подключаемся к клубу «Мужская Эстетика».</p>' +
+        '<p class="state-desc">Подключаемся к «Мужской Эстетике».</p>' +
         '</div>';
     } else if (state.authStatus === 'polling') {
       content =
@@ -1732,7 +1731,7 @@
         (state.authError ? '<div class="banner banner-error">' + esc(state.authError) + '</div>' : '') +
         '<div class="card">' +
         '<p class="eyebrow">Авторизация</p>' +
-        '<h2 class="section-title">Вход в клуб</h2>' +
+        '<h2 class="section-title">Вход в приложение</h2>' +
         '<p class="gate-lead" style="margin-bottom:16px;">Авторизация выполняется через официального Telegram-бота салона <strong>@malesthetic_bot</strong> без паролей и SMS-кодов.</p>' +
         '<button type="button" class="btn btn-accent btn-full" data-act="start-login">Войти через @malesthetic_bot</button>' +
         '</div>';
@@ -1753,7 +1752,7 @@
       '<div>' +
       '<div class="gate-hero" style="margin-bottom:16px;">' +
       '<div class="gate-monogram-box">' + monogramSVG('#F4F0EB', 34) + '</div>' +
-      '<p class="eyebrow">Клубное приложение</p>' +
+      '<p class="eyebrow">Мобильное приложение</p>' +
       '<h1 class="gate-title">Добро пожаловать</h1>' +
       '<p class="gate-lead">Ежедневно с 10:00 до 21:00 · Ставрополь, ул. Лермонтова, 343.</p>' +
       '</div>' +
@@ -2053,7 +2052,7 @@
     }
 
     if (state.card.loading && !state.card.data) {
-      return html + '<div class="state-box"><p class="state-title">Загружаем клубную карту…</p></div>';
+      return html + '<div class="state-box"><p class="state-title">Загружаем карту гостя…</p></div>';
     }
     if (state.card.error && !state.card.data) {
       return (
@@ -2071,7 +2070,7 @@
     const p = d.profile || {};
     const isRegular = p.status_code === 'regular';
 
-    // Фирменная светлая клубная карта (#D3D2CF)
+    // Фирменная светлая карта гостя (#D3D2CF)
     html +=
       '<div class="club-pass">' +
       '<div class="club-pass-top">' +
@@ -2079,7 +2078,7 @@
       monogramSVG('#000000', 30) +
       '<div>' +
       '<div class="club-pass-brand-title">Мужская Эстетика</div>' +
-      '<div class="club-pass-brand-sub">Клубная карта · #503759</div>' +
+      '<div class="club-pass-brand-sub">Карта гостя · #503759</div>' +
       '</div></div>' +
       '<span class="club-status-pill ' + (isRegular ? 'is-regular' : '') + '">' + esc(p.status_label || 'Новенький') + '</span>' +
       '</div>' +
@@ -2866,7 +2865,7 @@
       monogramSVG('#F4F0EB', 28) +
       '<div class="brand-titles">' +
       '<div class="brand-name">Мужская Эстетика</div>' +
-      '<div class="brand-sub">' + esc(me.display_name || 'Клуб') + '</div>' +
+      '<div class="brand-sub">' + esc(me.display_name || 'Личный кабинет') + '</div>' +
       '</div></div>' +
       '<div class="topbar-right">' +
       '<span class="role-chip">' + esc(ROLE_TITLES[role] || 'Гость') + '</span>' +

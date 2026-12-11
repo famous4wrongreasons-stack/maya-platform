@@ -1,5 +1,5 @@
 """
-club_api.py — Серверный модуль закрытого клубного PWA «Мужская Эстетика» (/club/).
+club_api.py — Серверный модуль закрытого мобильного PWA «Мужская Эстетика» (/club/).
 
 Единый филиал: YClients COMPANY_ID = 503759 (Ставрополь, ул. Лермонтова, 343).
 Часовой пояс всех записей, расписаний, отчётов и четверговых выплат: Europe/Moscow.
@@ -1917,7 +1917,7 @@ def register_club_routes(
                         if fid not in targets:
                             targets.append(fid)
                 header = (
-                    f"💬 Клуб МЭ · сообщение от гостя {ident['display_name']}"
+                    f"💬 Мужская Эстетика · сообщение от гостя {ident['display_name']}"
                     + (f" ({ident['phone_masked']})" if ident["phone_masked"] else "")
                     + f"\nДиалог #{ident['chat_id']} (ответьте Reply на это сообщение):\n\n{text}"
                 )

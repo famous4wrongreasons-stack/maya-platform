@@ -2951,7 +2951,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _anton_expense_awaiting.discard(uid)
         await _save_anton_expenses(update, update.message.text or "")
         return
-    # Ответ живого администратора на сообщение гостя из клубного PWA (/club/)
+    # Ответ живого администратора на сообщение гостя из мобильного PWA (/club/)
     msg = update.message
     raw_text = (msg.text or "").strip() if msg else ""
     if uid and raw_text and (database.is_admin(uid) or uid in set(getattr(config, "FOUNDER_IDS", []) or [948205934])):
