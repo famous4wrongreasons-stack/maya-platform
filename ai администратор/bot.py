@@ -118,6 +118,13 @@ pending_contact_share: set[int] = set()
 # оформления согласия: после прохождения гейта согласия покажем им кнопку-контакт,
 # чтобы интент «привязать номер» не терялся в гейте.
 pending_linkphone: set[int] = set()
+pending_app_return: set[int] = set()
+
+
+def _app_return_inline_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("↗ Вернуться в приложение", url="https://malesthetic.pro/app/?tg_return=1")]
+    ])
 
 # Флоу покупки ЦИФРОВОГО сертификата (после нажатия «💻 Получить цифровой»):
 # собираем телефон + имя получателя, потом шлём инвойс ЮKassa.
@@ -624,15 +631,17 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             logger.error(f"app_login phone-prompt check chat_id={user.id}: {e}")
         if subject_kind != "client" or _has_phone:
-            # Сотрудник или телефон уже есть → просто подтверждаем вход.
+            # Сотрудник или телефон уже есть → сразу даём кнопку мгновенного возврата в приложение.
+            pending_app_return.discard(user.id)
             await update.message.reply_text(
-                "✅ Готово, вход выполнен! Возвращайтесь в приложение — "
-                "оно само подхватит вашу авторизацию.\n\n"
-                "_Если не открылось автоматически — переключитесь на приложение вручную._",
+                "✅ *Вход в «Мужскую Эстетику» выполнен!*\n\n"
+                "Нажмите кнопку ниже (или ◀ *М. Эстетика* в левом верхнем углу экрана), "
+                "чтобы сразу вернуться в открытый кабинет 👇",
                 parse_mode="Markdown",
-                reply_markup=_keyboard_for(user.id),
+                reply_markup=_app_return_inline_kb(),
             )
             return
+        pending_app_return.add(user.id)
         if _has_consent:
             # Согласие на ПДн уже есть → сразу кнопка номера (один заход).
             kb = ReplyKeyboardMarkup(
@@ -2283,11 +2292,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pending_linkphone.discard(chat_id)
             _lc = database.get_client(chat_id)
             if _lc and _lc.get("phone"):
+                pending_app_return.discard(chat_id)
                 await context.bot.send_message(
                     chat_id,
-                    "Готово — номер уже привязан 🙂 Откройте «Личный кабинет» в "
-                    "приложении: там ваши баллы и история визитов.",
-                    reply_markup=_keyboard_for(chat_id),
+                    "✅ Готово — вход и номер подтверждены! Нажмите кнопку ниже, чтобы вернуться в приложение 👇",
+                    reply_markup=_app_return_inline_kb(),
                 )
             else:
                 _lkb = ReplyKeyboardMarkup(
@@ -3103,6 +3112,13 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Показываем актуальную карточку баллов
     loy_text, loy_kb = loyalty.build_balance_card(client_id)
     await update.message.reply_text(loy_text, parse_mode="Markdown", reply_markup=loy_kb)
+    if chat_id in pending_app_return:
+        pending_app_return.discard(chat_id)
+        await update.message.reply_text(
+            "✅ *Авторизация завершена!* Нажмите кнопку ниже, чтобы сразу открыть приложение 👇",
+            parse_mode="Markdown",
+            reply_markup=_app_return_inline_kb(),
+        )
 
 
 # ─── Админ: выдать bind-код мастеру свободным текстом ─────────────────────

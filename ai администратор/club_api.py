@@ -1896,6 +1896,19 @@ def register_club_routes(
                 "visits_remaining": rem_v,
             })
 
+        # Реферальная программа «Приведи друга» (−15% обоим после первого визита друга)
+        ref_cid = client_id or database.get_or_create_client(ident["chat_id"])
+        ref_code = ""
+        ref_link = ""
+        ref_stats = {"granted": 0, "pending": 0}
+        try:
+            import referral as _ref
+            ref_code = _ref.get_or_create_ref_code(ref_cid)
+            ref_link = _ref.build_ref_link(ref_code, BOT_USERNAME)
+            ref_stats = database.referral_stats_for_client(ref_cid) or {"granted": 0, "pending": 0}
+        except Exception as exc:
+            logger.warning("card_handler referral lookup failed: %s", exc)
+
         return _json_response({
             "ok": True,
             "profile": {
@@ -1912,6 +1925,14 @@ def register_club_routes(
             "loyalty": {
                 "balance": int(bonus_balance),
                 "rate_pct": int(loyalty.CASHBACK_PCT),
+            },
+            "referral": {
+                "code": ref_code,
+                "link": ref_link,
+                "discount_percent": 15,
+                "code_ttl_days": 30,
+                "granted": int(ref_stats.get("granted") or 0),
+                "pending": int(ref_stats.get("pending") or 0),
             },
             "wishes": wishes_data,
             "certificates": certs_out,

@@ -408,9 +408,9 @@
       orderCheck: null,
     },
 
-    // Чат: AI-ассистент салона (DeepSeek — консультация и запись в YClients) + прямая линия с живым администратором
+    // Чат: AI-ассистент салона MAYA (консультация и запись в YClients)
     chat: {
-      channel: 'ai', // 'ai' (DeepSeek) | 'admin' (живой администратор)
+      channel: 'ai',
       aiMode: 'client', // 'client' (запись и консультация) | 'staff' (рабочий AI для мастера/руководителя)
       aiLoading: false,
       aiLoadedMode: '',
@@ -599,7 +599,8 @@
         JSON.stringify({ nonce: actualNonce, deepLink, tgLink, ts: Date.now() })
       );
       render();
-      openExternalTelegramLink(deepLink);
+      const targetUrl = (state.installPlatform === 'ios' || state.installPlatform === 'android') ? tgLink : deepLink;
+      openExternalTelegramLink(targetUrl, deepLink);
       startLoginPolling();
     } catch (err) {
       state.authStatus = 'login';
@@ -608,14 +609,18 @@
     }
   }
 
-  function openExternalTelegramLink(url) {
+  function openExternalTelegramLink(primaryUrl, fallbackUrl) {
     try {
-      const win = window.open(url, '_blank', 'noopener');
+      if (String(primaryUrl || '').indexOf('tg://') === 0) {
+        window.location.href = primaryUrl;
+        return;
+      }
+      const win = window.open(primaryUrl, '_blank', 'noopener');
       if (!win) {
-        window.location.href = url;
+        window.location.href = fallbackUrl || primaryUrl;
       }
     } catch (_e) {
-      window.location.href = url;
+      window.location.href = fallbackUrl || primaryUrl;
     }
   }
 
@@ -623,7 +628,7 @@
     stopLoginPolling();
     loginPollTimer = setInterval(() => {
       pollTelegramLoginOnce();
-    }, 2000);
+    }, 950);
   }
 
   function stopLoginPolling() {
@@ -832,13 +837,8 @@
       return;
     }
     if (tabId === 'chat') {
-      if (state.chat.channel === 'admin') {
-        loadChatMessages(false);
-        startChatPolling();
-      } else {
-        stopChatPolling();
-        loadAiChatHistory(false);
-      }
+      stopChatPolling();
+      loadAiChatHistory(false);
       return;
     }
 
@@ -1509,7 +1509,7 @@
       render();
       scrollChatToBottom();
 
-      // Если DeepSeek оформил, перенёс или отменил запись в YClients — сразу синхронизируем визиты клиента
+      // Если ассистент MAYA оформил, перенёс или отменил запись в YClients — сразу синхронизируем визиты клиента
       if (res.contact_request || /записал|запись оформлена|запись подтверждена|перенес|отмен/i.test(replyText)) {
         loadGuestCard(true);
       }
@@ -1522,7 +1522,7 @@
       if (err && err.code === 'needs_consent') {
         state.chat.needsConsent = true;
       } else {
-        state.chat.sendError = (err && err.message) || 'Не удалось получить ответ DeepSeek. Текст сохранён — нажмите отправку для повтора.';
+        state.chat.sendError = (err && err.message) || 'Не удалось получить ответ MAYA. Текст сохранён — нажмите отправку для повтора.';
       }
       render();
     }
@@ -1589,35 +1589,7 @@
   }
 
   async function sendChatMessage() {
-    if (state.chat.channel !== 'admin') {
-      return sendAiChatMessage();
-    }
-    const text = (state.chat.draft || '').trim();
-    if (!text || state.chat.sending) return;
-    state.chat.sending = true;
-    state.chat.sendError = '';
-    const msgId = state.chat.pendingMsgId || newReqId('cmsg');
-    state.chat.pendingMsgId = msgId;
-    safeStorageSet(STORAGE_KEYS.chatDraftMsgId, msgId);
-    render();
-    try {
-      const res = await api('send', { text, client_msg_id: msgId });
-      if (res.message) {
-        const exists = state.chat.messages.some((m) => Number(m.id) === Number(res.message.id));
-        if (!exists) state.chat.messages.push(res.message);
-      }
-      state.chat.draft = '';
-      state.chat.pendingMsgId = '';
-      safeStorageSet(STORAGE_KEYS.chatDraft, '');
-      safeStorageSet(STORAGE_KEYS.chatDraftMsgId, '');
-      state.chat.sending = false;
-      render();
-      scrollChatToBottom();
-    } catch (err) {
-      state.chat.sending = false;
-      state.chat.sendError = err.message || 'Сбой отправки. Черновик сохранён — нажмите отправку для повтора.';
-      render();
-    }
+    return sendAiChatMessage();
   }
 
   // ─── Сетка расписания YClients (одна колонка у мастера / все колонки у руководителя) ─
@@ -2029,7 +2001,7 @@
     return (
       '<header class="app-topbar">' +
       '<div class="brand-lockup">' +
-      monogramSVG('#242424', 24) +
+      '<span class="brand-logo-tile">' + monogramSVG('#141414', 20) + '</span>' +
       '<div class="brand-titles">' +
       '<div class="brand-title">Мужская Эстетика</div>' +
       '<div class="brand-city">' + esc(subLine) + '</div>' +
@@ -2041,6 +2013,35 @@
   }
 
   function renderInstallGate() {
+    let isTgReturn = false;
+    try {
+      isTgReturn = new URLSearchParams(window.location.search).get('tg_return') === '1';
+    } catch (_e) {}
+
+    if (isTgReturn) {
+      try { window.close(); } catch (_e) {}
+      return (
+        '<div class="app-shell">' +
+        renderTopbar(null) +
+        '<main class="screen-scroll no-nav">' +
+        '<div class="gate-wrap">' +
+        '<div>' +
+        '<div style="text-align:center;margin:12px 0 18px;">' +
+        '<div class="gate-monogram-tile">' + monogramSVG('#141414', 32) + '</div>' +
+        '<p class="eyebrow">Авторизация подтверждена</p>' +
+        '</div>' +
+        '<div class="atile strong card-accent-border" style="text-align:center;">' +
+        '<h2 class="page-title" style="margin-bottom:8px;">Вход выполнен</h2>' +
+        '<p style="font-size:13.5px;color:var(--ink-dim);margin:0 0 14px;line-height:1.5;">Приложение «Мужская Эстетика» на вашем телефоне уже открыло профиль. Нажмите <strong>«◀ М. Эстетика»</strong> в левом верхнем углу экрана или кнопку <strong>«Готово»</strong>.</p>' +
+        '</div>' +
+        '</div>' +
+        '<div class="mono" style="font-size:10.5px;color:var(--ink-faint);text-align:center;">Ежедневно 10:00–21:00 · ул. Лермонтова, 343</div>' +
+        '</div>' +
+        '</main>' +
+        '</div>'
+      );
+    }
+
     const platform = state.installPlatform;
     let bodyHTML = '';
 
@@ -2095,7 +2096,7 @@
       '<div style="text-align:center;margin:6px 0 18px;">' +
       '<div class="gate-monogram-tile">' + monogramSVG('#141414', 32) + '</div>' +
       '<p class="eyebrow">Барбершоп · Ставрополь</p>' +
-      '<p style="font-size:13px;color:var(--ink-dim);max-width:330px;margin:8px auto 0;">Онлайн-запись к мастеру за минуту, карта постоянного гостя и прямой чат с администратором.</p>' +
+      '<p style="font-size:13px;color:var(--ink-dim);max-width:330px;margin:8px auto 0;">Онлайн-запись к мастеру за минуту, карта постоянного гостя и AI-ассистент MAYA.</p>' +
       '</div>' +
       bodyHTML +
       '</div>' +
@@ -2487,7 +2488,7 @@
         html +=
           '<div class="state-box">' +
           '<p class="state-title">Свободных дат в ближайшие 30 дней нет</p>' +
-          '<p class="state-desc">Выберите другого мастера или напишите администратору в чат.</p>' +
+          '<p class="state-desc">Выберите другого мастера или спросите ассистента MAYA в чате.</p>' +
           '</div>';
       } else if (!b.slots.length) {
         html +=
@@ -2614,7 +2615,7 @@
       '<span class="home-loyalty-text">' + esc(fmtRub(bal)) + ' · кэшбэк ' + esc(rate) + '%</span>' +
       '</button>';
 
-    // 5. Ряд из 4 контурных быстрых карточек (Кабинет / Магазин / Пожелания / Контакты — как на эталонном скрине)
+    // 5. Ряд из 4 контурных быстрых карточек (Кабинет / Магазин / Друзья / Контакты — как на эталонном скрине)
     const cabinetTargetTab = (role === 'master' || role === 'owner') ? 'schedule' : 'card';
     html +=
       '<div class="quick-4-grid">' +
@@ -2622,13 +2623,13 @@
       navIconSVG('user') +
       '<span class="quick-4-label">Кабинет</span>' +
       '</button>' +
-      '<button type="button" class="quick-4-tile" data-act="jump-card-section" data-target="guest-shop-section">' +
+      '<button type="button" class="quick-4-tile" data-act="open-shop">' +
       navIconSVG('bag') +
       '<span class="quick-4-label">Магазин</span>' +
       '</button>' +
-      '<button type="button" class="quick-4-tile" data-act="jump-card-section" data-target="guest-wishes-section">' +
+      '<button type="button" class="quick-4-tile" data-act="open-friends">' +
       navIconSVG('gift') +
-      '<span class="quick-4-label">Пожелания</span>' +
+      '<span class="quick-4-label">Друзья</span>' +
       '</button>' +
       '<button type="button" class="quick-4-tile" data-act="open-contacts">' +
       navIconSVG('pin') +
@@ -2860,27 +2861,22 @@
       '</button>' +
       '</div></div>';
 
-    // Сертификаты и абонементы
-    html += '<div class="section-head-row"><h3 class="section-label">Сертификаты и абонементы</h3><span class="section-rule"></span></div>';
-    if ((!d.certificates || !d.certificates.length) && (!d.subscriptions || !d.subscriptions.length)) {
-      html += '<div class="card-subtle" style="color:var(--ink-dim);font-size:13px;">Активных сертификатов и абонементов пока нет.</div>';
+    // Реферальная программа «Приведи друга»
+    const refInfo = d.referral || {};
+    html +=
+      '<div class="atile" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">' +
+      '<div>' +
+      '<p class="eyebrow">Реферальная программа</p>' +
+      '<div style="font-weight:600;font-size:13.5px;margin-top:2px;">Приведи друга · −' + esc(refInfo.discount_percent || 15) + '% обоим</div>' +
+      '</div>' +
+      '<button type="button" class="btn btn-primary btn-sm" data-act="open-friends">Открыть →</button>' +
+      '</div>';
+
+    // Подарочные сертификаты клиента (без абонементов)
+    html += '<div class="section-head-row"><h3 class="section-label">Мои сертификаты</h3><span class="section-rule"></span></div>';
+    if (!d.certificates || !d.certificates.length) {
+      html += '<div class="card-subtle" style="color:var(--ink-dim);font-size:13px;">Активных подарочных сертификатов пока нет.</div>';
     } else {
-      for (const s of (d.subscriptions || [])) {
-        let bars = '';
-        for (let i = 0; i < s.visits_total; i++) {
-          bars += '<span class="sub-bar ' + (i < s.visits_remaining ? 'filled' : '') + '"></span>';
-        }
-        html +=
-          '<div class="atile">' +
-          '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">' +
-          '<div><div style="font-weight:600;">Абонемент «' + esc(s.title) + '»</div>' +
-          '<div class="mono" style="font-size:11px;color:var(--ink-dim);margin-top:2px;">' + esc(s.tier_label) + ' · до ' + esc(fmtDateHuman(s.expires_at)) + '</div></div>' +
-          '<span class="badge ' + (s.status === 'active' ? 'badge-accent' : '') + '">' + esc(s.status_label) + '</span>' +
-          '</div>' +
-          '<div class="sub-bars">' + bars + '</div>' +
-          '<div class="mono" style="font-size:11px;color:var(--ink-dim);">Использовано: ' + esc(s.visits_used) + ' · Осталось: ' + esc(s.visits_remaining) + ' из ' + esc(s.visits_total) + '</div>' +
-          '</div>';
-      }
       for (const c of (d.certificates || [])) {
         html +=
           '<div class="atile">' +
@@ -2894,42 +2890,21 @@
       }
     }
 
-    // Магазин онлайн · ЮKassa
-    const cat = d.catalog || { certificates: [], subscriptions: [] };
+    // Магазин онлайн · ЮKassa (только подарочные сертификаты)
+    const cat = d.catalog || { certificates: [] };
     html +=
-      '<div id="guest-shop-section" class="section-head-row"><h3 class="section-label">Магазин · ЮKassa</h3><span class="section-rule"></span></div>' +
-      '<div class="seg-tabs">' +
-      '<button type="button" class="seg-tab ' + (state.card.purchaseTab === 'cert' ? 'active' : '') + '" data-act="purchase-tab" data-ptab="cert">Сертификаты</button>' +
-      '<button type="button" class="seg-tab ' + (state.card.purchaseTab === 'sub' ? 'active' : '') + '" data-act="purchase-tab" data-ptab="sub">Абонементы</button>' +
-      '</div>';
-
-    if (state.card.purchaseTab === 'cert') {
+      '<div id="guest-shop-section" class="section-head-row"><h3 class="section-label">Магазин · Сертификаты</h3><span class="section-rule"></span></div>' +
+      '<div class="atile">' +
+      '<div style="font-size:12.5px;color:var(--ink-dim);margin-bottom:12px;">Электронный подарочный сертификат действует 12 месяцев и появляется в карте сразу после подтверждения оплаты в ЮKassa.</div>' +
+      '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;">';
+    for (const item of (cat.certificates || [])) {
       html +=
-        '<div class="atile">' +
-        '<div style="font-size:12.5px;color:var(--ink-dim);margin-bottom:12px;">Электронный сертификат действует 12 месяцев и появляется в карте сразу после подтверждения оплаты в ЮKassa.</div>' +
-        '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;">';
-      for (const item of (cat.certificates || [])) {
-        html +=
-          '<button type="button" class="btn btn-surface" style="flex-direction:column;padding:12px 6px;border-radius:16px;min-height:58px;" data-act="buy-cert" data-amount="' + esc(item.amount) + '" ' + (state.card.purchaseBusy ? 'disabled' : '') + '>' +
-          '<span class="mono" style="font-size:13px;">' + esc(fmtRub(item.amount)) + '</span>' +
-          '<span style="font-size:8.5px;color:var(--ink-dim);margin-top:3px;">Купить</span>' +
-          '</button>';
-      }
-      html += '</div></div>';
-    } else {
-      for (const subItem of (cat.subscriptions || [])) {
-        html +=
-          '<div class="atile" style="display:flex;align-items:center;justify-content:space-between;gap:12px;">' +
-          '<div>' +
-          '<div style="font-weight:600;font-size:14px;">' + esc(subItem.title) + ' · ' + esc(subItem.visits_total) + ' визита</div>' +
-          '<div class="mono" style="font-size:11px;color:var(--ink-dim);margin-top:2px;">' + esc(subItem.tier_label) + ' · ' + esc(subItem.duration_days) + ' дней</div>' +
-          '</div>' +
-          '<button type="button" class="btn btn-primary btn-sm mono" data-act="buy-sub" data-plan="' + esc(subItem.plan) + '" data-tier="' + esc(subItem.tier) + '" data-price="' + esc(subItem.price_rub) + '" ' + (state.card.purchaseBusy ? 'disabled' : '') + '>' +
-          esc(fmtRub(subItem.price_rub)) +
-          '</button>' +
-          '</div>';
-      }
+        '<button type="button" class="btn btn-surface" style="flex-direction:column;padding:12px 6px;border-radius:16px;min-height:58px;" data-act="buy-cert" data-amount="' + esc(item.amount) + '" ' + (state.card.purchaseBusy ? 'disabled' : '') + '>' +
+        '<span class="mono" style="font-size:13px;">' + esc(fmtRub(item.amount)) + '</span>' +
+        '<span style="font-size:8.5px;color:var(--ink-dim);margin-top:3px;">Купить</span>' +
+        '</button>';
     }
+    html += '</div></div>';
 
     // История посещений
     html +=
@@ -2975,18 +2950,15 @@
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  ЧАТ: DEEPSEEK AI-АССИСТЕНТ (ЗАПИСЬ И КОНСУЛЬТАЦИИ) + ЖИВОЙ АДМИНИСТРАТОР
+  //  ЧАТ: ТОЛЬКО AI-АССИСТЕНТ MAYA (ЗАПИСЬ И КОНСУЛЬТАЦИИ В YCLIENTS)
   // ═══════════════════════════════════════════════════════════════════════════
 
   function renderChatActionBtn(m) {
     const act = m.action || null;
     const widget = m.widget || '';
     const actType = (act && act.type) || '';
-    if (actType === 'open_certs' || widget === 'certs') {
-      return '<button type="button" class="chat-action-btn" data-act="chat-act-shop" data-ptab="cert">' + esc((act && act.label) || 'Сертификаты →') + '</button>';
-    }
-    if (actType === 'open_subs' || widget === 'subs') {
-      return '<button type="button" class="chat-action-btn" data-act="chat-act-shop" data-ptab="sub">' + esc((act && act.label) || 'Абонементы →') + '</button>';
+    if (actType === 'open_certs' || widget === 'certs' || widget === 'shop') {
+      return '<button type="button" class="chat-action-btn" data-act="open-shop">' + esc((act && act.label) || 'Подарочные сертификаты →') + '</button>';
     }
     if (actType === 'open_booking' || widget === 'book' || widget === 'repeat_booking') {
       return '<button type="button" class="chat-action-btn" data-act="chat-act-book">' + esc((act && act.label) || 'Выбрать время →') + '</button>';
@@ -2994,126 +2966,91 @@
     if (widget === 'history') {
       return '<button type="button" class="chat-action-btn" data-act="go-tab" data-tab="records">Мои записи →</button>';
     }
+    if (widget === 'referral') {
+      return '<button type="button" class="chat-action-btn" data-act="open-friends">Приведи друга →</button>';
+    }
     return '';
   }
 
   function renderGuestChatTab() {
-    const isAdminChannel = state.chat.channel === 'admin';
     const role = (state.me && state.me.role) || 'guest';
     const isStaffOrOwner = role === 'master' || role === 'owner';
     let msgsHTML = '';
 
-    if (!isAdminChannel) {
-      if (state.chat.needsConsent) {
-        msgsHTML =
-          '<div class="atile strong card-accent-border" style="margin-top:8px;">' +
-          '<p class="eyebrow" style="margin-bottom:6px;">152-ФЗ · Персональный ассистент</p>' +
-          '<div style="font-weight:600;font-size:15px;margin-bottom:6px;">Подключить AI-ассистента DeepSeek</div>' +
-          '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 12px;line-height:1.5;">Ассистент подберёт свободное время у мастеров, проконсультирует по стрижкам и уходу и запишет вас в салон прямо в чате.</p>' +
-          '<button type="button" class="hero-cta-pill" data-act="accept-chat-consent" ' + (state.chat.consentBusy ? 'disabled' : '') + '>' +
-          '<span>' + (state.chat.consentBusy ? 'Подключаем…' : 'Продолжить в чате') + '</span>' +
-          '<span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span>' +
-          '</button>' +
-          '</div>';
-      } else if (state.chat.aiLoading && !state.chat.aiMessages.length) {
-        msgsHTML = '<div class="state-box"><p class="state-title">Подключаем AI-ассистента…</p></div>';
-      } else if (state.chat.aiError && !state.chat.aiMessages.length) {
-        msgsHTML =
-          '<div class="state-box error">' +
-          '<p class="state-title">Нет связи с ассистентом</p>' +
-          '<p class="state-desc">' + esc(state.chat.aiError) + '</p>' +
-          '<button type="button" class="btn btn-primary btn-sm" data-act="reload-chat">Повторить</button>' +
-          '</div>';
-      } else if (!state.chat.aiMessages.length) {
-        const isWorkAi = isStaffOrOwner && state.chat.aiMode === 'staff';
-        msgsHTML =
-          '<div class="atile" style="margin-top:6px;">' +
-          '<p class="eyebrow" style="margin-bottom:6px;">DeepSeek AI · Мужская Эстетика</p>' +
-          '<div style="font-weight:600;font-size:15px;margin-bottom:6px;">' +
-          (isWorkAi ? 'Рабочий AI-помощник салона' : 'Запись и консультация 24/7') +
-          '</div>' +
-          '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 12px;line-height:1.5;">' +
-          (isWorkAi
-            ? 'Спросите про график мастеров, записи на сегодня, выручку или сводку по филиалу.'
-            : 'Напишите, к какому мастеру и на какое время хотите записаться, или спросите про стрижку, бороду, уход и цены — я сразу проверю YClients и оформлю запись.') +
-          '</p>' +
-          '<div class="chip-row" style="margin-bottom:0;">' +
-          (isWorkAi
-            ? '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Кто из мастеров работает сегодня и завтра?">Кто в смене</button>' +
-              '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Покажи сводку по салону за сегодня">Сводка сегодня</button>'
-            : '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Какие свободные окна есть на сегодня?">Окна сегодня</button>' +
-              '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Хочу записаться на мужскую стрижку завтра">Записаться завтра</button>' +
-              '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Сколько стоит стрижка и моделирование бороды?">Цены и услуги</button>' +
-              '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Кто из мастеров работает завтра?">Кто работает</button>') +
-          '</div>' +
-          '</div>';
-      } else {
-        for (const m of state.chat.aiMessages) {
-          const isBot = m.role === 'bot' || m.role === 'assistant';
-          const side = isBot ? 'admin' : 'guest';
-          const author = isBot ? 'Ассистент · DeepSeek' : 'Вы';
-          const actBtn = isBot ? renderChatActionBtn(m) : '';
-          msgsHTML +=
-            '<div class="chat-bubble-wrap ' + side + '">' +
-            '<div class="chat-sender">' + esc(author) + '</div>' +
-            '<div class="chat-bubble">' + esc(m.text) + (actBtn ? '<div>' + actBtn + '</div>' : '') + '</div>' +
-            '</div>';
-        }
-        if (state.chat.sending) {
-          msgsHTML +=
-            '<div class="chat-bubble-wrap admin">' +
-            '<div class="chat-sender">Ассистент · DeepSeek</div>' +
-            '<div class="chat-bubble"><span class="chat-typing-dots">Проверяю расписание YClients…</span></div>' +
-            '</div>';
-        }
-      }
+    if (state.chat.needsConsent) {
+      msgsHTML =
+        '<div class="atile strong card-accent-border" style="margin-top:8px;">' +
+        '<p class="eyebrow" style="margin-bottom:6px;">152-ФЗ · Персональный ассистент</p>' +
+        '<div style="font-weight:600;font-size:15px;margin-bottom:6px;">AI-ассистент MAYA</div>' +
+        '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 12px;line-height:1.5;">MAYA подберёт свободное время у мастеров, проконсультирует по стрижкам и уходу и запишет вас в салон прямо в чате.</p>' +
+        '<button type="button" class="hero-cta-pill" data-act="accept-chat-consent" ' + (state.chat.consentBusy ? 'disabled' : '') + '>' +
+        '<span>' + (state.chat.consentBusy ? 'Подключаем…' : 'Открыть чат с MAYA') + '</span>' +
+        '<span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span>' +
+        '</button>' +
+        '</div>';
+    } else if (state.chat.aiLoading && !state.chat.aiMessages.length) {
+      msgsHTML = '<div class="state-box"><p class="state-title">Подключаем MAYA…</p></div>';
+    } else if (state.chat.aiError && !state.chat.aiMessages.length) {
+      msgsHTML =
+        '<div class="state-box error">' +
+        '<p class="state-title">Нет связи с MAYA</p>' +
+        '<p class="state-desc">' + esc(state.chat.aiError) + '</p>' +
+        '<button type="button" class="btn btn-primary btn-sm" data-act="reload-chat">Повторить</button>' +
+        '</div>';
+    } else if (!state.chat.aiMessages.length) {
+      const isWorkAi = isStaffOrOwner && state.chat.aiMode === 'staff';
+      msgsHTML =
+        '<div class="atile" style="margin-top:6px;">' +
+        '<p class="eyebrow" style="margin-bottom:6px;">AI-ассистент · MAYA</p>' +
+        '<div style="font-weight:600;font-size:15px;margin-bottom:6px;">' +
+        (isWorkAi ? 'Рабочий помощник салона' : 'Запись и консультация 24/7') +
+        '</div>' +
+        '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 12px;line-height:1.5;">' +
+        (isWorkAi
+          ? 'Спросите MAYA про график мастеров, записи на сегодня, выручку или сводку по филиалу.'
+          : 'Напишите, к какому мастеру и на какое время хотите записаться, или спросите про стрижку, бороду, уход и цены — MAYA проверит график YClients и сразу оформит запись.') +
+        '</p>' +
+        '<div class="chip-row" style="margin-bottom:0;">' +
+        (isWorkAi
+          ? '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Кто из мастеров работает сегодня и завтра?">Кто в смене</button>' +
+            '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Покажи сводку по салону за сегодня">Сводка сегодня</button>'
+          : '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Какие свободные окна есть на сегодня?">Окна сегодня</button>' +
+            '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Хочу записаться на мужскую стрижку завтра">Записаться завтра</button>' +
+            '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Сколько стоит стрижка и моделирование бороды?">Цены и услуги</button>' +
+            '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Кто из мастеров работает завтра?">Кто работает</button>') +
+        '</div>' +
+        '</div>';
     } else {
-      if (state.chat.loading && !state.chat.messages.length) {
-        msgsHTML = '<div class="state-box"><p class="state-title">Загружаем переписку…</p></div>';
-      } else if (state.chat.error && !state.chat.messages.length) {
-        msgsHTML =
-          '<div class="state-box error">' +
-          '<p class="state-title">Нет связи с чатом</p>' +
-          '<p class="state-desc">' + esc(state.chat.error) + '</p>' +
-          '<button type="button" class="btn btn-primary btn-sm" data-act="reload-chat">Повторить</button>' +
+      for (const m of state.chat.aiMessages) {
+        const isBot = m.role === 'bot' || m.role === 'assistant';
+        const side = isBot ? 'admin' : 'guest';
+        const author = isBot ? 'MAYA' : 'Вы';
+        const actBtn = isBot ? renderChatActionBtn(m) : '';
+        msgsHTML +=
+          '<div class="chat-bubble-wrap ' + side + '">' +
+          '<div class="chat-sender">' + esc(author) + '</div>' +
+          '<div class="chat-bubble">' + esc(m.text) + (actBtn ? '<div>' + actBtn + '</div>' : '') + '</div>' +
           '</div>';
-      } else if (!state.chat.messages.length) {
-        msgsHTML =
-          '<div class="atile" style="margin-top:6px;">' +
-          '<p class="eyebrow" style="margin-bottom:6px;">Прямая линия салона</p>' +
-          '<div style="font-weight:600;font-size:15px;margin-bottom:6px;">Живой администратор</div>' +
-          '<p style="font-size:13px;color:var(--ink-dim);margin:0 0 12px;line-height:1.5;">Напишите администратору салона на Лермонтова, 343 — сообщение сразу придёт на стойку, ответ вернётся в этот диалог.</p>' +
-          '<div class="chip-row" style="margin-bottom:0;">' +
-          '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Здравствуйте! Подскажите, где удобнее припарковаться у салона?">Парковка</button>' +
-          '<button type="button" class="service-pill-chip" data-act="chat-quick" data-text="Хочу уточнить детали по моей записи.">Вопрос по записи</button>' +
-          '</div>' +
+      }
+      if (state.chat.sending) {
+        msgsHTML +=
+          '<div class="chat-bubble-wrap admin">' +
+          '<div class="chat-sender">MAYA</div>' +
+          '<div class="chat-bubble"><span class="chat-typing-dots">MAYA проверяет расписание YClients…</span></div>' +
           '</div>';
-      } else {
-        for (const m of state.chat.messages) {
-          const side = m.sender_role === 'admin' ? 'admin' : 'guest';
-          const author = side === 'admin' ? (m.sender_name || 'Администратор') : 'Вы';
-          msgsHTML +=
-            '<div class="chat-bubble-wrap ' + side + '">' +
-            '<div class="chat-sender">' + esc(author) + '</div>' +
-            '<div class="chat-bubble">' + esc(m.text) + '</div>' +
-            '<div class="chat-time">' + esc(fmtTimeMoscow(m.created_at)) + '</div>' +
-            '</div>';
-        }
       }
     }
 
-    const staffAiSub = (!isAdminChannel && isStaffOrOwner)
-      ? '<div style="display:flex;gap:5px;padding:6px var(--pad-x) 0;">' +
-        '<button type="button" class="chat-channel-pill ' + (state.chat.aiMode !== 'staff' ? 'active' : '') + '" style="border:1px solid var(--line-strong);" data-act="chat-ai-mode" data-mode="client">Запись и услуги</button>' +
-        '<button type="button" class="chat-channel-pill ' + (state.chat.aiMode === 'staff' ? 'active' : '') + '" style="border:1px solid var(--line-strong);" data-act="chat-ai-mode" data-mode="staff">По работе</button>' +
+    const staffAiBar = isStaffOrOwner
+      ? '<div class="chat-channel-pills">' +
+        '<button type="button" class="chat-channel-pill ' + (state.chat.aiMode !== 'staff' ? 'active' : '') + '" data-act="chat-ai-mode" data-mode="client">Клиент</button>' +
+        '<button type="button" class="chat-channel-pill ' + (state.chat.aiMode === 'staff' ? 'active' : '') + '" data-act="chat-ai-mode" data-mode="staff">По работе</button>' +
         '</div>'
       : '';
 
-    const placeholder = isAdminChannel
-      ? 'Сообщение администратору…'
-      : (isStaffOrOwner && state.chat.aiMode === 'staff'
-        ? 'Спросите AI про график или показатели…'
-        : 'Спросите про услуги или напишите для записи…');
+    const placeholder = isStaffOrOwner && state.chat.aiMode === 'staff'
+      ? 'Спросите MAYA по работе…'
+      : 'Напишите MAYA…';
 
     return (
       '<div class="chat-viewport">' +
@@ -3121,20 +3058,12 @@
       '<div style="display:flex;align-items:center;gap:8px;min-width:0;">' +
       '<span class="chat-online-dot"></span>' +
       '<div style="min-width:0;">' +
-      '<div style="font-weight:600;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' +
-      (isAdminChannel ? 'Администратор салона' : 'AI-ассистент · DeepSeek') +
-      '</div>' +
-      '<div class="mono" style="font-size:9.5px;color:var(--ink-dim);">' +
-      (isAdminChannel ? '10:00–21:00 · Лермонтова, 343' : 'Консультация и запись в YClients') +
+      '<div style="font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">AI-ассистент · MAYA</div>' +
+      '<div class="mono" style="font-size:9.5px;color:var(--ink-dim);">Консультация и онлайн-запись 24/7</div>' +
       '</div>' +
       '</div>' +
+      staffAiBar +
       '</div>' +
-      '<div class="chat-channel-pills">' +
-      '<button type="button" class="chat-channel-pill ' + (!isAdminChannel ? 'active' : '') + '" data-act="chat-channel" data-ch="ai">Ассистент</button>' +
-      '<button type="button" class="chat-channel-pill ' + (isAdminChannel ? 'active' : '') + '" data-act="chat-channel" data-ch="admin">Админ</button>' +
-      '</div>' +
-      '</div>' +
-      staffAiSub +
       '<div id="club-chat-messages" class="chat-messages">' +
       msgsHTML +
       (state.chat.sendError ? '<div class="banner banner-error">' + esc(state.chat.sendError) + '</div>' : '') +
@@ -3144,7 +3073,7 @@
       '<textarea id="club-chat-input" class="chat-input" rows="1" maxlength="2000" placeholder="' + esc(placeholder) + '">' +
       esc(state.chat.draft) +
       '</textarea>' +
-      '<button type="submit" class="chat-send-circle" aria-label="Отправить" ' + ((state.chat.sending || (!isAdminChannel && state.chat.needsConsent)) ? 'disabled' : '') + '>' +
+      '<button type="submit" class="chat-send-circle" aria-label="Отправить" ' + ((state.chat.sending || state.chat.needsConsent) ? 'disabled' : '') + '>' +
       (state.chat.sending ? '…' : '↑') +
       '</button>' +
       '</div>' +
@@ -3968,7 +3897,17 @@
         '</div>' +
         '<a class="contact-row" href="tel:+79624476747">' +
         '<span class="contact-icon-circle">' + navIconSVG('phone') + '</span>' +
-        '<div style="flex:1;min-width:0;"><div style="font-weight:600;">+7 962 447-67-47</div><div style="font-size:11.5px;color:var(--ink-dim);">Ежедневно 10:00–21:00</div></div>' +
+        '<div style="flex:1;min-width:0;"><div style="font-weight:600;">+7 (962) 447-67-47</div><div style="font-size:11.5px;color:var(--ink-dim);">Позвонить · ежедневно 10:00–21:00</div></div>' +
+        '<span class="master-arrow">' + navIconSVG('arrow') + '</span>' +
+        '</a>' +
+        '<a class="contact-row" href="https://t.me/+79624476747" target="_blank" rel="noopener">' +
+        '<span class="contact-icon-circle" style="background:var(--accent);color:var(--accent-ink);">' + navIconSVG('chat') + '</span>' +
+        '<div style="flex:1;min-width:0;"><div style="font-weight:600;">Telegram салона</div><div style="font-size:11.5px;color:var(--ink-dim);">+7 962 447-67-47</div></div>' +
+        '<span class="master-arrow">' + navIconSVG('arrow') + '</span>' +
+        '</a>' +
+        '<a class="contact-row" href="https://wa.me/79624476747" target="_blank" rel="noopener">' +
+        '<span class="contact-icon-circle">' + navIconSVG('chat-fab') + '</span>' +
+        '<div style="flex:1;min-width:0;"><div style="font-weight:600;">WhatsApp салона</div><div style="font-size:11.5px;color:var(--ink-dim);">+7 962 447-67-47</div></div>' +
         '<span class="master-arrow">' + navIconSVG('arrow') + '</span>' +
         '</a>' +
         '<a class="contact-row" href="https://yandex.com/maps/org/cuts_shaves/20695024342/" target="_blank" rel="noopener">' +
@@ -3981,11 +3920,85 @@
         '<div style="flex:1;min-width:0;"><div style="font-weight:600;">malesthetic.pro</div><div style="font-size:11.5px;color:var(--ink-dim);">Главный сайт салона</div></div>' +
         '<span class="master-arrow">' + navIconSVG('arrow') + '</span>' +
         '</a>' +
-        '<button type="button" class="contact-row" data-act="contacts-open-chat">' +
-        '<span class="contact-icon-circle" style="color:var(--accent);">' + navIconSVG('chat-fab') + '</span>' +
-        '<div style="flex:1;min-width:0;"><div style="font-weight:600;">Написать администратору</div><div style="font-size:11.5px;color:var(--ink-dim);">Личный чат в приложении</div></div>' +
-        '<span class="master-arrow">' + navIconSVG('arrow') + '</span>' +
+        '</div></div>'
+      );
+    }
+
+    if (state.modal.type === 'friends') {
+      const cd = state.card.data || {};
+      const ref = cd.referral || {};
+      const disc = ref.discount_percent || 15;
+      const ttl = ref.code_ttl_days || 30;
+      const refCode = ref.code || '';
+      const refLink = ref.link || ('https://t.me/' + BOT_USERNAME);
+      const shareText = 'Приглашаю в барбершоп «Мужская Эстетика» (Ставрополь, Лермонтова, 343)! Переходи по моей ссылке — после первого визита оба получим скидку −' + disc + '% на стрижку:';
+      const tgShareUrl = 'https://t.me/share/url?url=' + encodeURIComponent(refLink) + '&text=' + encodeURIComponent(shareText);
+      const waShareUrl = 'https://wa.me/?text=' + encodeURIComponent(shareText + ' ' + refLink);
+      return (
+        '<div class="modal-backdrop" data-act="close-modal-bg">' +
+        '<div class="modal-sheet">' +
+        '<div class="sheet-handle"></div>' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">' +
+        '<div><p class="eyebrow">Реферальная программа</p><h3 style="margin:3px 0 0;font-size:19px;font-weight:600;">Приведи друга · −' + esc(disc) + '%</h3></div>' +
+        '<button type="button" class="back-btn" data-act="close-modal">✕</button>' +
+        '</div>' +
+        '<div class="hero-window-card" style="padding:16px;margin-bottom:12px;">' +
+        '<div style="font-size:13px;color:var(--ink);line-height:1.5;margin-bottom:12px;">Поделитесь персональной ссылкой с другом. После его первого визита в «Мужскую Эстетику» <strong>вы оба получите промокод −' + esc(disc) + '%</strong> на следующую стрижку (срок действия ' + esc(ttl) + ' дней).</div>' +
+        (refCode
+          ? '<div class="data-row" style="padding-top:0;"><span style="color:var(--ink-dim);">Ваш код</span><span class="mono" style="font-weight:600;">' + esc(refCode) + '</span></div>'
+          : '') +
+        '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0 12px;">' +
+        '<div class="card-subtle" style="margin:0;text-align:center;"><div class="mono" style="font-size:18px;font-weight:600;">' + esc(ref.granted || 0) + '</div><div style="font-size:11px;color:var(--ink-dim);">Пришли по ссылке</div></div>' +
+        '<div class="card-subtle" style="margin:0;text-align:center;"><div class="mono" style="font-size:18px;font-weight:600;">' + esc(ref.pending || 0) + '</div><div style="font-size:11px;color:var(--ink-dim);">Ожидают визита</div></div>' +
+        '</div>' +
+        '<button type="button" class="hero-cta-pill" data-act="copy-ref-link" data-link="' + esc(refLink) + '">' +
+        '<span>Скопировать ссылку</span>' +
         '</button>' +
+        '</div>' +
+        '<div style="display:flex;gap:8px;">' +
+        '<a class="btn btn-primary" style="flex:1;" href="' + esc(tgShareUrl) + '" target="_blank" rel="noopener">В Telegram</a>' +
+        '<a class="btn btn-surface" style="flex:1;" href="' + esc(waShareUrl) + '" target="_blank" rel="noopener">В WhatsApp</a>' +
+        '</div>' +
+        '</div></div>'
+      );
+    }
+
+    if (state.modal.type === 'shop') {
+      const cd = state.card.data || {};
+      const cat = cd.catalog || { certificates: [{ amount: 2000 }, { amount: 3000 }, { amount: 5000 }] };
+      const certs = cd.certificates || [];
+      let certsHTML = '';
+      if (certs.length) {
+        certsHTML += '<div class="section-head-row" style="margin-top:12px;"><h4 class="section-label">Мои сертификаты</h4><span class="section-rule"></span></div>';
+        for (const c of certs) {
+          certsHTML +=
+            '<div class="atile">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;">' +
+            '<span style="font-weight:600;">Сертификат ' + esc(fmtRub(c.amount)) + '</span>' +
+            '<span class="badge ' + (c.status === 'active' ? 'badge-accent' : '') + '">' + esc(c.status_label) + '</span>' +
+            '</div>' +
+            '<div class="mono" style="font-size:12px;">Код: ' + esc(c.code) + ' · до ' + esc(fmtDateHuman(c.expires_at)) + '</div>' +
+            '</div>';
+        }
+      }
+      return (
+        '<div class="modal-backdrop" data-act="close-modal-bg">' +
+        '<div class="modal-sheet">' +
+        '<div class="sheet-handle"></div>' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">' +
+        '<div><p class="eyebrow">Онлайн-покупка · ЮKassa</p><h3 style="margin:3px 0 0;font-size:19px;font-weight:600;">Подарочные сертификаты</h3></div>' +
+        '<button type="button" class="back-btn" data-act="close-modal">✕</button>' +
+        '</div>' +
+        '<p style="font-size:12.5px;color:var(--ink-dim);margin:0 0 12px;line-height:1.48;">Выберите номинал электронного сертификата. Действует 12 месяцев на любые услуги салона и появляется в профиле сразу после оплаты.</p>' +
+        '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;">' +
+        (cat.certificates || []).map((item) =>
+          '<button type="button" class="btn btn-surface" style="flex-direction:column;padding:14px 6px;border-radius:16px;min-height:66px;" data-act="buy-cert" data-amount="' + esc(item.amount) + '" ' + (state.card.purchaseBusy ? 'disabled' : '') + '>' +
+          '<span class="mono" style="font-size:13.5px;font-weight:600;">' + esc(fmtRub(item.amount)) + '</span>' +
+          '<span style="font-size:9px;color:var(--ink-dim);margin-top:4px;">Оформить</span>' +
+          '</button>'
+        ).join('') +
+        '</div>' +
+        certsHTML +
         '</div></div>'
       );
     }
@@ -4023,10 +4036,11 @@
         '<h3 class="page-title" style="margin-bottom:4px;">' + esc(me.display_name || 'Мужская Эстетика') + '</h3>' +
         (me.phone_masked ? '<div class="mono" style="font-size:12px;color:var(--ink-dim);margin-bottom:12px;">' + esc(me.phone_masked) + '</div>' : '') +
         '<div style="display:flex;flex-direction:column;gap:8px;margin:12px 0;">' +
-        '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="card">Моя карта и покупки</button>' +
-        '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="chat">Чат с администратором</button>' +
+        '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="card">Профиль и сертификаты</button>' +
+        '<button type="button" class="btn btn-surface btn-full" data-act="open-friends">Приведи друга · −15%</button>' +
         (isStaffOrOwner
-          ? '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="notifications">Настройки Web Push уведомлений</button>'
+          ? '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="schedule">Рабочий график YClients</button>' +
+            '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="notifications">Настройки Web Push уведомлений</button>'
           : '') +
         '</div>' +
         '<div style="display:flex;gap:8px;margin-top:10px;">' +
@@ -4115,9 +4129,11 @@
       : '';
 
     const highlightedBottomTab = isWorkspace ? 'card' : state.activeTab;
+    const activeIdx = Math.max(0, tabs.findIndex((t) => t.id === highlightedBottomTab));
     let navHTML =
       '<div class="bottom-bar-wrap">' +
-      '<nav class="bottom-nav" style="--nav-cols:' + tabs.length + ';" aria-label="Основная навигация">';
+      '<nav class="bottom-nav" style="--nav-cols:' + tabs.length + ';--active-idx:' + activeIdx + ';" aria-label="Основная навигация">' +
+      '<div class="nav-active-pill" aria-hidden="true"></div>';
     for (const t of tabs) {
       const act = t.id === highlightedBottomTab ? 'active' : '';
       navHTML +=
@@ -4270,9 +4286,27 @@
     } else if (act === 'open-contacts') {
       state.modal = { type: 'contacts', data: {} };
       render();
-    } else if (act === 'contacts-open-chat') {
-      state.modal = null;
-      switchTab('chat');
+    } else if (act === 'open-friends') {
+      if (!state.card.data && !state.card.loading) loadGuestCard(true);
+      state.modal = { type: 'friends', data: {} };
+      render();
+    } else if (act === 'open-shop') {
+      if (!state.card.data && !state.card.loading) loadGuestCard(true);
+      state.modal = { type: 'shop', data: {} };
+      render();
+    } else if (act === 'copy-ref-link') {
+      const lnk = btn.getAttribute('data-link') || '';
+      if (lnk) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(lnk).then(() => {
+            showToast('Реферальная ссылка скопирована.');
+          }).catch(() => {
+            showToast('Ссылка: ' + lnk);
+          });
+        } else {
+          showToast('Ссылка: ' + lnk);
+        }
+      }
     } else if (act === 'toggle-home-masters') {
       state.booking.showAllMastersOnHome = !state.booking.showAllMastersOnHome;
       render();
@@ -4453,17 +4487,10 @@
       if (preset) {
         state.chat.draft = preset;
         safeStorageSet(STORAGE_KEYS.chatDraft, preset);
-        if (state.chat.channel === 'ai') {
-          sendAiChatMessage();
-        } else {
-          render();
-          const inp = document.getElementById('club-chat-input');
-          if (inp) inp.focus();
-        }
+        sendAiChatMessage();
       }
     } else if (act === 'reload-chat') {
-      if (state.chat.channel === 'admin') loadChatMessages(false);
-      else loadAiChatHistory(true);
+      loadAiChatHistory(true);
     } else if (act === 'sched-view') {
       const mode = btn.getAttribute('data-mode');
       state.masterSchedule.viewMode = mode === 'list' ? 'list' : 'grid';

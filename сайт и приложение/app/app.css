@@ -7,7 +7,7 @@
  * навигации от края до края и привычная сетка расписания в стиле YClients),
  * выполненная строго в палитре и шрифтах сайта https://malesthetic.pro/:
  *
- * - Поверхности сайта: каменная бумага #D6D6D4 (--reference-paper), карточки #DFDFDC / rgba(36,36,36,0.055)
+ * - Поверхности сайта: серый фон #D2D2D2 (--reference-paper), карточки #DCDCDC / rgba(36,36,36,0.055)
  * - Текст и контраст сайта: архитектурный графит #242424 (--reference-ink) и угольный #181818
  * - Фирменный акцент сайта: лайм #DFFF00 (--reference-acid) с текстом #141414
  * - Шрифты сайта: Montserrat (200–600) + IBM Plex Mono (400–600, tabular-nums)
@@ -15,22 +15,22 @@
  */
 
 :root {
-  --bg: #D6D6D4;
-  --bg-hero: rgba(36, 36, 36, 0.058);
-  --card-bg: rgba(255, 255, 255, 0.34);
-  --card-solid: #E2E2DF;
-  --card-subtle: rgba(36, 36, 36, 0.042);
-  --nav-bg: rgba(223, 223, 220, 0.94);
+  --bg: #D2D2D2;
+  --bg-hero: #C6C6C6;
+  --card-bg: rgba(255, 255, 255, 0.24);
+  --card-solid: #DCDCDC;
+  --card-subtle: rgba(36, 36, 36, 0.048);
+  --nav-bg: rgba(36, 36, 36, 0.09);
   --ink: #242424;
-  --ink-strong: #161616;
+  --ink-strong: #1A1A1A;
   --ink-dim: rgba(36, 36, 36, 0.62);
-  --ink-faint: rgba(36, 36, 36, 0.44);
+  --ink-faint: rgba(36, 36, 36, 0.46);
   --line: rgba(36, 36, 36, 0.13);
   --line-strong: rgba(36, 36, 36, 0.24);
-  --pill-dark: #181818;
+  --pill-dark: #1F1F1F;
   --pill-dark-ink: #F4F0EB;
   --accent: #DFFF00;
-  --accent-hover: #E5FE4D;
+  --accent-hover: #E4FE52;
   --accent-ink: #141414;
   --accent-soft: rgba(223, 255, 0, 0.42);
   --accent-border: rgba(36, 36, 36, 0.28);
@@ -202,6 +202,20 @@ a {
   min-width: 0;
 }
 
+.brand-logo-tile {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  border: 1px solid rgba(20, 20, 20, 0.15);
+  box-shadow: 0 3px 10px rgba(20, 20, 20, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
 .brand-monogram {
   flex-shrink: 0;
   display: block;
@@ -344,27 +358,29 @@ a {
   width: 100%;
   min-height: 52px;
   border-radius: 999px;
-  background: var(--pill-dark);
-  color: var(--pill-dark-ink);
+  background: var(--accent);
+  color: var(--accent-ink);
+  border: 1px solid rgba(20, 20, 20, 0.15);
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 10px;
   font-family: var(--font-sans);
-  font-weight: 500;
+  font-weight: 600;
   font-size: 12px;
   letter-spacing: 0.18em;
   text-transform: uppercase;
-  box-shadow: 0 8px 22px rgba(20, 20, 20, 0.16);
+  box-shadow: 0 8px 22px rgba(20, 20, 20, 0.11);
   transition: transform 0.14s ease, background 0.18s ease;
 }
 
 .hero-cta-pill:active {
   transform: scale(0.985);
+  background: var(--accent-hover);
 }
 
 .hero-cta-arrow {
-  color: var(--accent);
+  color: var(--accent-ink);
   display: inline-flex;
   align-items: center;
 }
@@ -1022,7 +1038,7 @@ a {
 .yc-journal-shell {
   border-radius: 20px;
   border: 1px solid var(--line-strong);
-  background: #E8E8E5;
+  background: #DEDEDE;
   overflow: hidden;
   margin-bottom: 14px;
   box-shadow: 0 6px 20px rgba(36, 36, 36, 0.06);
@@ -1050,7 +1066,7 @@ a {
   display: flex;
   padding-left: 46px;
   border-bottom: 1px solid var(--line-strong);
-  background: #DFDFDC;
+  background: #D4D4D4;
 }
 
 .yc-col-head {
@@ -1121,7 +1137,7 @@ a {
 .yc-canvas {
   position: relative;
   width: 100%;
-  background: #ECECE9;
+  background: #E3E3E3;
 }
 
 .yc-gutter-bg {
@@ -1130,7 +1146,7 @@ a {
   bottom: 0;
   left: 0;
   width: 46px;
-  background: #E1E1DE;
+  background: #D6D6D6;
   border-right: 1px solid var(--line-strong);
   z-index: 2;
   pointer-events: none;
@@ -1906,7 +1922,7 @@ a {
   position: absolute;
   inset: 19px;
   border-radius: 999px;
-  background: #E2E2DF;
+  background: #DCDCDC;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2144,33 +2160,21 @@ a {
   flex-shrink: 0;
 }
 
-/* ─── Нижняя панель навигации от края до края (в точности как на эталонном скрине, БЕЗ чёрной полосы!) ─ */
+/* ─── Нижнее меню в точности как в старом приложении (капсула AuroraTab), но с фирменным салатовым выделением #DFFF00 ─ */
 
 .bottom-bar-wrap {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  left: 14px;
+  right: 14px;
+  bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)));
   z-index: 30;
   background: var(--nav-bg);
-  border-top: 1px solid var(--line);
-  border-radius: 24px 24px 0 0;
-  box-shadow: 0 -8px 26px rgba(36, 36, 36, 0.06);
+  border: 1px solid rgba(36, 36, 36, 0.12);
+  border-radius: 22px;
+  box-shadow: 0 10px 28px rgba(20, 20, 20, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.34);
   backdrop-filter: blur(22px) saturate(140%);
   -webkit-backdrop-filter: blur(22px) saturate(140%);
-  padding: 7px 6px calc(max(10px, env(safe-area-inset-bottom, 0px)));
-}
-
-/* Юбка продолжения цвета панели вниз на случай любого системного зазора iOS / Android */
-.bottom-bar-wrap::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 100%;
-  height: 100px;
-  background: var(--nav-bg);
-  pointer-events: none;
+  padding: 5px;
 }
 
 .app-shell.kbd-open .bottom-bar-wrap {
@@ -2178,22 +2182,40 @@ a {
 }
 
 .bottom-nav {
+  position: relative;
   display: grid;
-  grid-template-columns: repeat(var(--nav-cols, 3), minmax(0, 1fr));
+  grid-template-columns: repeat(var(--nav-cols, 4), minmax(0, 1fr));
   align-items: center;
-  gap: 2px;
+}
+
+.nav-active-pill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: calc(100% / var(--nav-cols, 4));
+  border-radius: 17px;
+  background: var(--accent);
+  border: 1px solid rgba(20, 20, 20, 0.12);
+  box-shadow: 0 3px 10px rgba(20, 20, 20, 0.10);
+  transform: translate3d(calc(var(--active-idx, 0) * 100%), 0, 0);
+  transition: transform 0.36s cubic-bezier(0.32, 0.72, 0, 1);
+  pointer-events: none;
+  z-index: 0;
 }
 
 .nav-tab {
-  min-height: 44px;
-  padding: 4px 2px;
-  border-radius: 14px;
+  position: relative;
+  z-index: 1;
+  height: 40px;
+  padding: 2px;
+  border-radius: 17px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  color: var(--ink-faint);
+  gap: 3px;
+  color: rgba(36, 36, 36, 0.58);
   transition: color 0.18s ease, transform 0.14s ease;
 }
 
@@ -2212,16 +2234,16 @@ a {
 
 .nav-tab-label {
   font-family: var(--font-sans);
-  font-size: 9px;
+  font-size: 8px;
   font-weight: 500;
-  letter-spacing: 0.10em;
+  letter-spacing: 0.14em;
   text-transform: uppercase;
   white-space: nowrap;
   line-height: 1.1;
 }
 
 .nav-tab.active {
-  color: var(--ink-strong);
+  color: var(--accent-ink);
 }
 
 .nav-tab.active .nav-tab-label {
@@ -2395,7 +2417,7 @@ a {
   width: 100%;
   max-height: 88%;
   overflow-y: auto;
-  background: #E4E4E1;
+  background: #DADADA;
   border-top: 1px solid var(--line-strong);
   border-radius: 26px 26px 0 0;
   padding: 14px var(--pad-x) calc(22px + env(safe-area-inset-bottom, 0px));
