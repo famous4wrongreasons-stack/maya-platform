@@ -379,7 +379,12 @@ _GATE_ALLOWED_CALLBACK_PREFIXES = ("pdn_", "mkt_")
 
 
 def _is_staff_chat_id(chat_id: int) -> bool:
-    """Мастер или админ — для них гейт не применяется."""
+    """Руководитель, мастер или админ — для них клиентский гейт не применяется."""
+    try:
+        if int(chat_id) in set(FOUNDER_IDS or []):
+            return True
+    except Exception:
+        pass
     try:
         if database.is_admin(chat_id):
             return True
@@ -3045,9 +3050,17 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     phone = contact.phone_number
     client_id = database.get_or_create_client(chat_id)
-    # Сохраняем телефон (имя берём из Telegram, если ещё не было)
+    # Подтягиваем реальное имя клиента из карточки YClients (если клиент уже был в салоне)
     existing = database.get_client(chat_id) or {}
-    name = existing.get("name") or (update.effective_user.first_name or "").strip()
+    yc_name = ""
+    try:
+        yc_card = await asyncio.to_thread(yc.find_client_by_phone, phone)
+        yc_name = str((yc_card or {}).get("name") or "").strip()
+    except Exception as e:
+        logger.debug(f"handle_contact yc.find_client_by_phone: {e}")
+    tg_first = (update.effective_user.first_name or "").strip()
+    prev_name = (existing.get("name") or "").strip()
+    name = yc_name if (yc_name and (not prev_name or prev_name == tg_first)) else (prev_name or yc_name or tg_first)
     try:
         database.update_client(client_id, name=name or None, phone=phone)
     except Exception as e:

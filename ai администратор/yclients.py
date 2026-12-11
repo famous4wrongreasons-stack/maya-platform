@@ -1615,15 +1615,84 @@ class YClientsAPI:
                 break
         return out
 
-    def find_client_by_phone(self, phone: str) -> dict | None:
-        """Ищет точную карточку клиента в YClients по последним 10 цифрам телефона."""
+    def find_all_clients_by_phone(self, phone: str, limit: int = 20) -> list[dict]:
+        """Возвращает ВСЕ карточки клиента в YClients с совпадающими последними 10 цифрами телефона
+        (включая дубли карточек в базе салона). Сортирует по числу визитов и сумме оплат."""
         want = _digits10(phone)
         if len(want) < 10:
-            return None
-        for row in self.search_clients(phone, limit=8) or []:
-            if _digits10(row.get("phone") or "") == want:
-                return row
-        return None
+            return []
+        queries = [want]
+        q7 = "7" + want
+        if q7 not in queries:
+            queries.append(q7)
+        raw_q = (phone or "").strip()
+        if raw_q and raw_q not in queries:
+            queries.append(raw_q)
+
+        by_id: dict[int, dict] = {}
+        for q_str in queries:
+            try:
+                data = self._post(
+                    f"company/{self.company_id}/clients/search",
+                    {
+                        "fields": [
+                            "id",
+                            "name",
+                            "phone",
+                            "visits_count",
+                            "sold_amount",
+                            "last_visit_date",
+                        ],
+                        "filters": [{"type": "quick_search", "state": {"value": q_str}}],
+                        "page": 1,
+                        "page_size": max(8, min(int(limit or 20), 25)),
+                    },
+                )
+            except Exception as e:
+                print(f"YClients find_all_clients_by_phone({q_str[-4:]}) error: {e}")
+                continue
+            for c in (data.get("data") or []):
+                if not isinstance(c, dict) or not c.get("id"):
+                    continue
+                if _digits10(c.get("phone") or "") != want:
+                    continue
+                try:
+                    cid = int(c["id"])
+                except (TypeError, ValueError):
+                    continue
+                by_id[cid] = {
+                    "id": cid,
+                    "name": (c.get("name") or "").strip(),
+                    "phone": c.get("phone") or "",
+                    "visits_count": int(c.get("visits_count") or 0),
+                    "sold_amount": float(c.get("sold_amount") or 0),
+                    "last_visit_date": c.get("last_visit_date") or "",
+                }
+            if by_id:
+                break
+
+        if not by_id:
+            for row in self.search_clients(phone, limit=max(8, min(int(limit or 20), 20))) or []:
+                if _digits10(row.get("phone") or "") == want and row.get("id"):
+                    cid = int(row["id"])
+                    by_id[cid] = dict(row, id=cid)
+
+        cards = list(by_id.values())
+        cards.sort(
+            key=lambda x: (
+                int(x.get("visits_count") or 0),
+                float(x.get("sold_amount") or 0),
+                1 if (x.get("name") or "").strip() else 0,
+                int(x.get("id") or 0),
+            ),
+            reverse=True,
+        )
+        return cards
+
+    def find_client_by_phone(self, phone: str) -> dict | None:
+        """Ищет основную карточку клиента в YClients по последним 10 цифрам телефона."""
+        cards = self.find_all_clients_by_phone(phone, limit=20)
+        return cards[0] if cards else None
 
     def get_client_loyalty_cards(self, client_id: int) -> list[dict]:
         """Возвращает карты лояльности клиента с актуальными балансами."""
@@ -1820,16 +1889,25 @@ class YClientsAPI:
     def get_all_client_records(
         self, client_id: int, max_pages: int = 50, raise_on_error: bool = False
     ) -> list[dict]:
-        """Загружает ВСЕ страницы истории записей клиента из YClients без ограничения окна дат."""
+        """Загружает ВСЕ страницы истории и будущих записей клиента из YClients."""
         out = []
         seen = set()
         page = 1
         count = 200
+        now_msk = datetime.now(ZoneInfo("Europe/Moscow"))
+        start_date = "2018-01-01"
+        end_date = (now_msk + timedelta(days=365)).strftime("%Y-%m-%d")
         try:
             while page <= max_pages:
                 data = self._get(
                     f"records/{self.company_id}",
-                    {"client_id": int(client_id), "count": count, "page": page},
+                    {
+                        "client_id": int(client_id),
+                        "start_date": start_date,
+                        "end_date": end_date,
+                        "count": count,
+                        "page": page,
+                    },
                 )
                 batch = (data or {}).get("data") or []
                 if not batch:

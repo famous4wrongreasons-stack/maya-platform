@@ -1009,15 +1009,73 @@ def summarize_client_records(records: list[dict], *, now_dt: datetime | None = N
     }
 
 
-def _find_yc_client_id(yc, phone: str) -> tuple[int | None, dict | None]:
+def _resolve_yc_client_cards(yc, phone: str) -> tuple[int | None, dict | None, list[int]]:
+    """Находит все карточки гостя в YClients филиала 503759 по последним 10 цифрам телефона
+    (включая возможные дубли карточек с форматами 8... / +7...)."""
     pkey = _phone_key(phone)
     if not pkey:
-        return None, None
-    found = yc.find_client_by_phone(phone)
-    if isinstance(found, dict) and found.get("id"):
-        if _phone_key(found.get("phone") or phone) == pkey or not found.get("phone"):
-            return int(found["id"]), found
-    return None, None
+        return None, None, []
+    cards: list[dict] = []
+    if hasattr(yc, "find_all_clients_by_phone"):
+        raw_cards = yc.find_all_clients_by_phone(phone) or []
+        for c in raw_cards:
+            if isinstance(c, dict) and c.get("id"):
+                if _phone_key(c.get("phone") or phone) == pkey or not c.get("phone"):
+                    cards.append(c)
+    if not cards:
+        found = yc.find_client_by_phone(phone)
+        if isinstance(found, dict) and found.get("id"):
+            if _phone_key(found.get("phone") or phone) == pkey or not found.get("phone"):
+                cards.append(found)
+    if not cards:
+        return None, None, []
+
+    primary = cards[0]
+    for c in cards:
+        if (c.get("name") or "").strip() and not (primary.get("name") or "").strip():
+            primary = c
+            break
+    all_ids: list[int] = []
+    for c in cards:
+        cid = int(c["id"])
+        if cid not in all_ids:
+            all_ids.append(cid)
+    return int(primary["id"]), primary, all_ids
+
+
+def _find_yc_client_id(yc, phone: str) -> tuple[int | None, dict | None]:
+    primary_id, primary_card, _ = _resolve_yc_client_cards(yc, phone)
+    return primary_id, primary_card
+
+
+def _fetch_merged_client_records(
+    yc,
+    client_ids: list[int],
+    *,
+    max_pages: int = 50,
+    raise_on_error: bool = True,
+) -> list[dict]:
+    """Собирает и дедуплицирует записи по всем карточкам одного телефона в YClients."""
+    merged: list[dict] = []
+    seen_rids: set[int] = set()
+    for cid in client_ids:
+        recs = yc.get_all_client_records(int(cid), max_pages, raise_on_error) or []
+        for r in recs:
+            if not isinstance(r, dict):
+                continue
+            rid = r.get("id")
+            if rid is not None:
+                try:
+                    rid_int = int(rid)
+                except (TypeError, ValueError):
+                    rid_int = None
+                if rid_int is not None:
+                    if rid_int in seen_rids:
+                        continue
+                    seen_rids.add(rid_int)
+            merged.append(r)
+    merged.sort(key=lambda r: str(r.get("datetime") or r.get("date") or ""), reverse=True)
+    return merged
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1144,6 +1202,24 @@ def register_club_routes(
             ident["client_id"] = cid
             ident["consent_given"] = True
 
+        yc_client_id: int | None = None
+        yc_client_ids: list[int] = []
+        if ident["role"] == "guest" and ident["phone_linked"]:
+            try:
+                yc_client_id, yc_card, yc_client_ids = await asyncio.to_thread(
+                    _resolve_yc_client_cards, yc, ident["phone"]
+                )
+                yc_name = str((yc_card or {}).get("name") or "").strip()
+                if yc_name:
+                    ident["display_name"] = yc_name
+                    if ident["client_id"]:
+                        try:
+                            database.update_client(ident["client_id"], name=yc_name)
+                        except Exception:
+                            pass
+            except Exception as exc:
+                logger.warning("me_handler YClients sync skipped: %s", exc)
+
         master_meta = CLUB_MASTER_BY_ID.get(ident["staff_id"] or -1)
         return _json_response({
             "ok": True,
@@ -1153,6 +1229,8 @@ def register_club_routes(
             "rank": master_meta["rank"] if master_meta else None,
             "phone_linked": ident["phone_linked"],
             "phone_masked": ident["phone_masked"],
+            "yc_client_id": yc_client_id,
+            "yc_cards_matched": len(yc_client_ids),
             "consent_given": ident["consent_given"],
             "link_phone_url": f"https://t.me/{BOT_USERNAME}?start=linkphone",
             "link_phone_tg": f"tg://resolve?domain={BOT_USERNAME}&start=linkphone",
@@ -1719,12 +1797,24 @@ def register_club_routes(
 
         if ident["phone_linked"]:
             try:
-                yc_client_id, yc_card = await asyncio.to_thread(_find_yc_client_id, yc, ident["phone"])
-                if yc_card and (yc_card.get("name") or "").strip():
-                    ident["display_name"] = str(yc_card["name"]).strip()
-                if yc_client_id:
+                yc_client_id, yc_card, yc_client_ids = await asyncio.to_thread(
+                    _resolve_yc_client_cards, yc, ident["phone"]
+                )
+                yc_name = str((yc_card or {}).get("name") or "").strip()
+                if yc_name:
+                    ident["display_name"] = yc_name
+                    if ident["client_id"]:
+                        try:
+                            database.update_client(ident["client_id"], name=yc_name)
+                        except Exception:
+                            pass
+                if yc_client_ids:
                     raw_records = await asyncio.to_thread(
-                        yc.get_all_client_records, yc_client_id, 50, True
+                        _fetch_merged_client_records,
+                        yc,
+                        yc_client_ids,
+                        max_pages=50,
+                        raise_on_error=True,
                     )
             except Exception as exc:
                 logger.error("card CRM load failed: %s", exc)
@@ -1733,6 +1823,13 @@ def register_club_routes(
                     "error": "crm_unavailable",
                     "message": "Не удалось загрузить историю посещений из YClients. Повторите загрузку.",
                 }, status=502)
+
+            # Идемпотентный импорт/backfill бонусного баланса из карты лояльности YClients
+            if ident["client_id"]:
+                try:
+                    await asyncio.to_thread(loyalty.lazy_backfill_for_client, ident["client_id"], ident["phone"])
+                except Exception as exc:
+                    logger.debug("card lazy_backfill skipped: %s", exc)
 
         visits_summary = summarize_client_records(raw_records, now_dt=cur_dt)
 
@@ -2500,9 +2597,20 @@ def register_club_routes(
         c_name = (c_obj.get("name") or "Гость").strip() or "Гость"
 
         client_records: list[dict] = []
-        if yc_cid:
+        dossier_cids: list[int] = [yc_cid] if yc_cid else []
+        if c_phone:
             try:
-                client_records = await asyncio.to_thread(yc.get_all_client_records, yc_cid, 50, True)
+                _, _, extra_cids = await asyncio.to_thread(_resolve_yc_client_cards, yc, c_phone)
+                for ec in extra_cids:
+                    if ec not in dossier_cids:
+                        dossier_cids.append(ec)
+            except Exception:
+                pass
+        if dossier_cids:
+            try:
+                client_records = await asyncio.to_thread(
+                    _fetch_merged_client_records, yc, dossier_cids, max_pages=50, raise_on_error=True
+                )
             except Exception as exc:
                 logger.error("dossier history load failed: %s", exc)
                 return _json_response(

@@ -371,13 +371,30 @@ class FakeYClients:
         rec["attendance"] = -1
         return {"success": True}
 
-    def find_client_by_phone(self, phone: str) -> dict | None:
+    def find_all_clients_by_phone(self, phone: str, limit: int = 20) -> list[dict]:
         self._check_fail()
         digits = "".join(c for c in phone if c.isdigit())[-10:]
-        for c in self.clients.values():
-            if "".join(ch for ch in c["phone"] if ch.isdigit())[-10:] == digits:
-                return dict(c)
-        return None
+        if len(digits) < 10:
+            return []
+        matches = [
+            dict(c)
+            for c in self.clients.values()
+            if "".join(ch for ch in c["phone"] if ch.isdigit())[-10:] == digits
+        ]
+        matches.sort(
+            key=lambda x: (
+                int(x.get("visits_count") or 0),
+                float(x.get("sold_amount") or 0),
+                1 if (x.get("name") or "").strip() else 0,
+                int(x.get("id") or 0),
+            ),
+            reverse=True,
+        )
+        return matches[:limit]
+
+    def find_client_by_phone(self, phone: str) -> dict | None:
+        cards = self.find_all_clients_by_phone(phone, limit=20)
+        return cards[0] if cards else None
 
     def get_all_client_records(self, client_id: int, max_pages: int = 50, raise_on_error: bool = False) -> list[dict]:
         if self.fail_crm:
@@ -1175,6 +1192,72 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(applied_json["verified"])
         self.assertNotIn("19:00", applied_json["available_guest_slots"])
         self.assertIn("17:00", applied_json["available_guest_slots"])
+
+    # ─── СЦЕНАРИЙ 9: Идентификация клиента в YClients при входе через бота ───
+
+    async def test_09_bot_login_yclients_client_identification_and_duplicate_cards(self):
+        new_tg_id = 800009999
+        # 1. Новый гость входит через @malesthetic_bot (?start=app_<nonce>) без привязанного номера
+        login_res = await (await self.client.post("/api/club/login", json={})).json()
+        self.assertIn("?start=app_", login_res["deep_link"])
+        nonce = login_res["nonce"]
+
+        # Бот регистрирует клиента с ником из Telegram (без телефона) и авторизует сессию
+        cid = self.database.get_or_create_client(new_tg_id)
+        self.database.update_client(cid, name="Alex777")
+        tok = f"sess_{new_tg_id}_{nonce[:10]}"
+        self.database.create_web_session(tok, chat_id=new_tg_id, display_name="Alex777", ttl_days=30)
+        self.assertTrue(self.database.applogin_authorize(nonce, new_tg_id, tok))
+
+        polled = await (await self.client.post("/api/club/poll", json={"nonce": nonce})).json()
+        self.assertEqual(polled["status"], "ready")
+        hdr = {"X-Session-Token": polled["token"]}
+
+        me_unlinked = await (await self.client.get("/api/club/me", headers=hdr)).json()
+        self.assertEqual(me_unlinked["role"], "guest")
+        self.assertFalse(me_unlinked["phone_linked"])
+        self.assertEqual(me_unlinked["display_name"], "Alex777")
+
+        # 2. В YClients у этого гостя ДВЕ дублирующиеся карточки на один номер в разных форматах:
+        #    901 (старая карточка с 2 прошлыми визитами, формат 8918...) и 902 (новая карточка с записью на завтра и полным именем)
+        self.yc.clients[901] = {"id": 901, "name": "", "phone": "8 (918) 555-77-88", "visits_count": 2, "sold_amount": 4400}
+        self.yc.clients[902] = {"id": 902, "name": "Александр Клиентов", "phone": "+79185557788", "visits_count": 0, "sold_amount": 0}
+        self.yc.records[9901] = {
+            "id": 9901, "staff_id": 1460233, "datetime": "2026-11-10 14:00:00",
+            "attendance": 1, "deleted": False,
+            "client": {"id": 901, "name": "Александр", "phone": "89185557788"},
+            "services": [{"id": 101, "title": "Мужская стрижка", "cost": 2200}],
+        }
+        self.yc.records[9902] = {
+            "id": 9902, "staff_id": 1461618, "datetime": "2026-12-15 16:00:00",
+            "attendance": 1, "deleted": False,
+            "client": {"id": 901, "name": "Александр", "phone": "89185557788"},
+            "services": [{"id": 101, "title": "Мужская стрижка", "cost": 1800}],
+        }
+        self.yc.records[9903] = {
+            "id": 9903, "staff_id": 1460233, "datetime": "2027-01-06 17:00:00",
+            "attendance": 0, "deleted": False,
+            "client": {"id": 902, "name": "Александр Клиентов", "phone": "+79185557788"},
+            "services": [{"id": 101, "title": "Мужская стрижка", "cost": 2200}],
+        }
+
+        # 3. Гость делится контактом в Telegram (формат без плюса: "79185557788")
+        self.database.update_client(cid, phone="79185557788")
+        self.database.save_consent(cid, True, source="bot_contact")
+
+        # 4. Приложение вызывает me и card -> находит ОБЕ карточки YClients, подтягивает настоящее имя и склеивает все визиты!
+        me_linked = await (await self.client.get("/api/club/me", headers=hdr)).json()
+        self.assertTrue(me_linked["phone_linked"])
+        self.assertEqual(me_linked["yc_cards_matched"], 2)
+        self.assertEqual(me_linked["display_name"], "Александр Клиентов")
+
+        card_linked = await (await self.client.get("/api/club/card", headers=hdr)).json()
+        self.assertEqual(card_linked["profile"]["name"], "Александр Клиентов")
+        self.assertEqual(card_linked["profile"]["completed_visits"], 2)
+        self.assertEqual(card_linked["profile"]["status_label"], "Постоянник")
+        self.assertEqual(len(card_linked["upcoming"]), 1)
+        self.assertEqual(card_linked["upcoming"][0]["record_id"], 9903)
+        self.assertEqual(len(card_linked["history"]), 2)
 
 
 if __name__ == "__main__":

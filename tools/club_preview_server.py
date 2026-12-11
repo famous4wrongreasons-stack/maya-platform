@@ -30,7 +30,9 @@ import sys
 import tempfile
 import threading
 import types
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
+import urllib.error
+import urllib.request
 from zoneinfo import ZoneInfo
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -49,15 +51,83 @@ MASTER_ALEXEY_TG_ID = 7001461618
 GUEST_TG_ID = 800000001
 
 
-def _bootstrap_runtime(db_path: str):
+def _install_urllib_requests_shim():
+    """Лёгкая stdlib-реализация requests поверх urllib.request для работы с живым
+    YClients REST API на локальном Mac без установки внешних pip-колёс."""
+    class _Resp:
+        def __init__(self, status_code: int, body_bytes: bytes, headers: dict):
+            self.status_code = status_code
+            self._bytes = body_bytes
+            self.headers = headers
+            self.text = body_bytes.decode("utf-8", errors="replace")
+
+        def json(self):
+            return json.loads(self.text) if self.text else {}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise fake_req.HTTPError(f"HTTP {self.status_code}: {self.text[:300]}", response=self)
+
+    def _call(method: str, url: str, *, params=None, json_payload=None, data=None, headers=None, timeout=20, **_kw):
+        full_url = url
+        if params:
+            qs = urlencode({k: v for k, v in params.items() if v is not None}, doseq=True)
+            if qs:
+                full_url += ("&" if "?" in full_url else "?") + qs
+        req_headers = dict(headers or {})
+        body_bytes = None
+        if json_payload is not None:
+            body_bytes = json.dumps(json_payload, ensure_ascii=False).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+        elif isinstance(data, (bytes, bytearray)):
+            body_bytes = bytes(data)
+        elif isinstance(data, str):
+            body_bytes = data.encode("utf-8")
+        req = urllib.request.Request(full_url, data=body_bytes, headers=req_headers, method=method.upper())
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return _Resp(resp.status, resp.read(), dict(resp.headers))
+        except urllib.error.HTTPError as e:
+            raw = e.read() if hasattr(e, "read") else b""
+            return _Resp(e.code, raw, dict(getattr(e, "headers", {}) or {}))
+        except Exception as e:
+            raise fake_req.RequestException(str(e)) from e
+
+    fake_req = types.ModuleType("requests")
+
+    class _ReqExc(Exception):
+        def __init__(self, msg="", response=None):
+            super().__init__(msg)
+            self.response = response
+
+    fake_req.RequestException = _ReqExc
+    fake_req.Timeout = _ReqExc
+    fake_req.HTTPError = _ReqExc
+    fake_req.get = lambda url, **kw: _call("GET", url, json_payload=kw.pop("json", None), **kw)
+    fake_req.post = lambda url, **kw: _call("POST", url, json_payload=kw.pop("json", None), **kw)
+    fake_req.put = lambda url, **kw: _call("PUT", url, json_payload=kw.pop("json", None), **kw)
+    fake_req.delete = lambda url, **kw: _call("DELETE", url, json_payload=kw.pop("json", None), **kw)
+    sys.modules["requests"] = fake_req
+
+
+def _load_dotenv_if_present(env_file: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not env_file.is_file():
+        return out
+    for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def _bootstrap_runtime(db_path: str) -> bool:
     try:
         import requests  # noqa: F401
     except ImportError:
-        fake_req = types.ModuleType("requests")
-        fake_req.Timeout = Exception
-        fake_req.RequestException = Exception
-        fake_req.get = fake_req.post = fake_req.put = fake_req.delete = lambda *_a, **_kw: None
-        sys.modules["requests"] = fake_req
+        _install_urllib_requests_shim()
 
     try:
         import httpx  # noqa: F401
@@ -103,10 +173,28 @@ def _bootstrap_runtime(db_path: str):
         )
         sys.modules["pii_crypto"] = fake_crypto
 
+    dotenv_vals = _load_dotenv_if_present(AI_DIR / ".env")
+    partner_tok = (os.environ.get("YCLIENTS_PARTNER_TOKEN") or dotenv_vals.get("YCLIENTS_PARTNER_TOKEN") or "").strip()
+    user_tok = (os.environ.get("YCLIENTS_USER_TOKEN") or dotenv_vals.get("YCLIENTS_USER_TOKEN") or "").strip()
+    real_cfg_path = AI_DIR / "config.py"
+
+    if real_cfg_path.is_file() and not (partner_tok and user_tok):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_real_salon_cfg", str(real_cfg_path))
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            try:
+                spec.loader.exec_module(mod)
+                partner_tok = str(getattr(mod, "YCLIENTS_PARTNER_TOKEN", "") or "").strip()
+                user_tok = str(getattr(mod, "YCLIENTS_USER_TOKEN", "") or "").strip()
+            except Exception:
+                pass
+
+    is_live_yc = bool(partner_tok and user_tok)
     cfg = types.ModuleType("config")
-    cfg.YCLIENTS_BASE_URL = "https://api.yclients.preview/api/v1"
-    cfg.YCLIENTS_PARTNER_TOKEN = "preview_partner"
-    cfg.YCLIENTS_USER_TOKEN = "preview_user"
+    cfg.YCLIENTS_BASE_URL = "https://api.yclients.com/api/v1" if is_live_yc else "https://api.yclients.preview/api/v1"
+    cfg.YCLIENTS_PARTNER_TOKEN = partner_tok or "preview_partner"
+    cfg.YCLIENTS_USER_TOKEN = user_tok or "preview_user"
     cfg.YCLIENTS_COMPANY_ID = 503759
     cfg.YCLIENTS_CASH_ACCOUNT_ID = 1016537
     cfg.YCLIENTS_CASHLESS_ACCOUNT_ID = 1016538
@@ -121,6 +209,7 @@ def _bootstrap_runtime(db_path: str):
     cfg.YUKASSA_SECRET_KEY = "preview_secret"
     cfg.TELEGRAM_TOKEN = "000000:PREVIEW_TOKEN"
     sys.modules["config"] = cfg
+    return is_live_yc
 
 
 def build_preview_state():
@@ -132,7 +221,7 @@ def build_preview_state():
         if os.path.exists(p):
             os.remove(p)
 
-    _bootstrap_runtime(db_path)
+    is_live_yc = _bootstrap_runtime(db_path)
 
     import database
     database.DB_PATH = db_path
@@ -140,6 +229,7 @@ def build_preview_state():
 
     import club_api
     import test_club_acceptance as tca
+    import yclients as real_yclients
     import yukassa_api
 
     with database._db() as conn:
@@ -159,127 +249,159 @@ def build_preview_state():
     database.update_client(guest_cid, name="Дмитрий Волков", phone="+79991112233")
     database.save_consent(guest_cid, True, source="preview")
 
-    # Четверг по Москве — демонстрирует режим «К выплате сегодня» + отдельное начисление нового четверга
-    preview_now = datetime(2026, 12, 10, 13, 30, 0, tzinfo=MOSCOW_TZ)
-    yc = tca.FakeYClients()
+    # Если переданы боевые токены YClients (config.py / .env / env), подключаем живой филиал 503759!
+    if is_live_yc:
+        preview_now = datetime.now(MOSCOW_TZ)
+        yc = real_yclients.YClientsAPI()
+    else:
+        # Четверг по Москве — демонстрирует режим «К выплате сегодня» + отдельное начисление нового четверга
+        preview_now = datetime(2026, 12, 10, 13, 30, 0, tzinfo=MOSCOW_TZ)
+        yc = tca.FakeYClients()
 
-    # Смены мастеров вокруг текущей недели декабря 2026
-    for sid in (1461615, 1461618, 1460233, 1461621, 3278920):
-        for day_num in range(3, 22):
-            d_str = f"2026-12-{day_num:02d}"
-            yc.schedules[(sid, d_str)] = [{"from": "10:00", "to": "21:00"}]
+    if not is_live_yc:
+        # Смены мастеров вокруг текущей недели декабря 2026
+        for sid in (1461615, 1461618, 1460233, 1461621, 3278920):
+            for day_num in range(3, 22):
+                d_str = f"2026-12-{day_num:02d}"
+                yc.schedules[(sid, d_str)] = [{"from": "10:00", "to": "21:00"}]
 
-    # История и ближайшие записи тестового гостя (Дмитрий Волков — статус «Постоянник», 3 завершённых визита)
-    yc.clients = {
-        501: {"id": 501, "name": "Дмитрий Волков", "phone": "+79991112233"},
-        502: {"id": 502, "name": "Артём Соколов", "phone": "+79997778899"},
-        503: {"id": 503, "name": "Максим Орлов", "phone": "+79995554433"},
-    }
-    yc.records = {
-        7101: {
-            "id": 7101,
-            "company_id": 503759,
-            "staff_id": 1460233,
-            "datetime": "2026-11-12 18:00:00",
-            "seance_length": 3600,
-            "attendance": 1,
-            "deleted": False,
-            "client": {"id": 501, "name": "Дмитрий Волков", "phone": "+79991112233"},
-            "services": [{"id": 101, "title": "Мужская стрижка", "cost": 2200, "first_cost": 2200, "discount": 0, "amount": 1}],
-        },
-        7102: {
-            "id": 7102,
-            "company_id": 503759,
-            "staff_id": 1461618,
-            "datetime": "2026-11-26 17:00:00",
-            "seance_length": 2700,
-            "attendance": 1,
-            "deleted": False,
-            "client": {"id": 501, "name": "Дмитрий Волков", "phone": "+79991112233"},
-            "services": [{"id": 102, "title": "Моделирование бороды", "cost": 1300, "first_cost": 1300, "discount": 0, "amount": 1}],
-        },
-        7103: {
-            "id": 7103,
-            "company_id": 503759,
-            "staff_id": 1460233,
-            "datetime": "2026-12-03 19:00:00",
-            "seance_length": 6300,
-            "attendance": 1,
-            "deleted": False,
-            "client": {"id": 501, "name": "Дмитрий Волков", "phone": "+79991112233"},
-            "services": [
-                {"id": 101, "title": "Мужская стрижка", "cost": 1980, "first_cost": 2200, "discount": 10, "amount": 1},
-                {"id": 102, "title": "Моделирование бороды", "cost": 1440, "first_cost": 1600, "discount": 10, "amount": 1},
-            ],
-        },
-        # Ближайшие записи на сегодня (10 декабря 2026 — четверг)
-        7201: {
-            "id": 7201,
-            "company_id": 503759,
-            "staff_id": 1460233,
-            "datetime": "2026-12-10 16:00:00",
-            "seance_length": 6300,
-            "attendance": 0,
-            "deleted": False,
-            "comment": "Тестовая запись предпросмотра со скидкой 10%",
-            "client": {"id": 501, "name": "Дмитрий Волков", "phone": "+79991112233"},
-            "services": [
-                {"id": 101, "title": "Мужская стрижка", "cost": 1980, "first_cost": 2200, "discount": 10, "amount": 1},
-                {"id": 102, "title": "Моделирование бороды", "cost": 1440, "first_cost": 1600, "discount": 10, "amount": 1},
-            ],
-        },
-        7202: {
-            "id": 7202,
-            "company_id": 503759,
-            "staff_id": 1460233,
-            "datetime": "2026-12-10 12:00:00",
-            "seance_length": 3600,
-            "attendance": 1,
-            "deleted": False,
-            "client": {"id": 502, "name": "Артём Соколов", "phone": "+79997778899"},
-            "services": [{"id": 101, "title": "Мужская стрижка", "cost": 2000, "first_cost": 2000, "discount": 0, "amount": 1}],
-        },
-        7203: {
-            "id": 7203,
-            "company_id": 503759,
-            "staff_id": 1461618,
-            "datetime": "2026-12-10 15:00:00",
-            "seance_length": 3600,
-            "attendance": 0,
-            "deleted": False,
-            "client": {"id": 501, "name": "Дмитрий Волков", "phone": "+79991112233"},
-            "services": [{"id": 101, "title": "Мужская стрижка", "cost": 1800, "first_cost": 1800, "discount": 0, "amount": 1}],
-        },
-        7204: {
-            "id": 7204,
-            "company_id": 503759,
-            "staff_id": 1461615,
-            "datetime": "2026-12-10 11:00:00",
-            "seance_length": 3600,
-            "attendance": 1,
-            "deleted": False,
-            "client": {"id": 503, "name": "Максим Орлов", "phone": "+79995554433"},
-            "services": [{"id": 101, "title": "Мужская стрижка", "cost": 2500, "first_cost": 2500, "discount": 0, "amount": 1}],
-        },
-    }
+        # История и ближайшие записи тестовых гостей (включая клиента с 2 дубль-карточками 901 + 902!)
+        yc.clients = {
+            501: {"id": 501, "name": "Дмитрий Волков", "phone": "+79991112233", "visits_count": 3, "sold_amount": 6920},
+            502: {"id": 502, "name": "Артём Соколов", "phone": "+79997778899", "visits_count": 1, "sold_amount": 2000},
+            503: {"id": 503, "name": "Максим Орлов", "phone": "+79995554433", "visits_count": 1, "sold_amount": 2500},
+            901: {"id": 901, "name": "", "phone": "8 (918) 555-77-88", "visits_count": 2, "sold_amount": 4000},
+            902: {"id": 902, "name": "Александр Клиентов", "phone": "+79185557788", "visits_count": 0, "sold_amount": 0},
+        }
+        yc.records = {
+            7101: {
+                "id": 7101,
+                "company_id": 503759,
+                "staff_id": 1460233,
+                "datetime": "2026-11-12 18:00:00",
+                "seance_length": 3600,
+                "attendance": 1,
+                "deleted": False,
+                "client": {"id": 501, "name": "Дмитрий Волков", "phone": "+79991112233"},
+                "services": [{"id": 101, "title": "Мужская стрижка", "cost": 2200, "first_cost": 2200, "discount": 0, "amount": 1}],
+            },
+            7102: {
+                "id": 7102,
+                "company_id": 503759,
+                "staff_id": 1461618,
+                "datetime": "2026-11-26 17:00:00",
+                "seance_length": 2700,
+                "attendance": 1,
+                "deleted": False,
+                "client": {"id": 501, "name": "Дмитрий Волков", "phone": "+79991112233"},
+                "services": [{"id": 102, "title": "Моделирование бороды", "cost": 1300, "first_cost": 1300, "discount": 0, "amount": 1}],
+            },
+            7103: {
+                "id": 7103,
+                "company_id": 503759,
+                "staff_id": 1460233,
+                "datetime": "2026-12-03 19:00:00",
+                "seance_length": 6300,
+                "attendance": 1,
+                "deleted": False,
+                "client": {"id": 501, "name": "Дмитрий Волков", "phone": "+79991112233"},
+                "services": [
+                    {"id": 101, "title": "Мужская стрижка", "cost": 1980, "first_cost": 2200, "discount": 10, "amount": 1},
+                    {"id": 102, "title": "Моделирование бороды", "cost": 1440, "first_cost": 1600, "discount": 10, "amount": 1},
+                ],
+            },
+            7201: {
+                "id": 7201,
+                "company_id": 503759,
+                "staff_id": 1460233,
+                "datetime": "2026-12-10 16:00:00",
+                "seance_length": 6300,
+                "attendance": 0,
+                "deleted": False,
+                "comment": "Тестовая запись предпросмотра со скидкой 10%",
+                "client": {"id": 501, "name": "Дмитрий Волков", "phone": "+79991112233"},
+                "services": [
+                    {"id": 101, "title": "Мужская стрижка", "cost": 1980, "first_cost": 2200, "discount": 10, "amount": 1},
+                    {"id": 102, "title": "Моделирование бороды", "cost": 1440, "first_cost": 1600, "discount": 10, "amount": 1},
+                ],
+            },
+            7202: {
+                "id": 7202,
+                "company_id": 503759,
+                "staff_id": 1460233,
+                "datetime": "2026-12-10 12:00:00",
+                "seance_length": 3600,
+                "attendance": 1,
+                "deleted": False,
+                "client": {"id": 502, "name": "Артём Соколов", "phone": "+79997778899"},
+                "services": [{"id": 101, "title": "Мужская стрижка", "cost": 2000, "first_cost": 2000, "discount": 0, "amount": 1}],
+            },
+            7203: {
+                "id": 7203,
+                "company_id": 503759,
+                "staff_id": 1461618,
+                "datetime": "2026-12-10 15:00:00",
+                "seance_length": 3600,
+                "attendance": 0,
+                "deleted": False,
+                "client": {"id": 501, "name": "Дмитрий Волков", "phone": "+79991112233"},
+                "services": [{"id": 101, "title": "Мужская стрижка", "cost": 1800, "first_cost": 1800, "discount": 0, "amount": 1}],
+            },
+            7204: {
+                "id": 7204,
+                "company_id": 503759,
+                "staff_id": 1461615,
+                "datetime": "2026-12-10 11:00:00",
+                "seance_length": 3600,
+                "attendance": 1,
+                "deleted": False,
+                "client": {"id": 503, "name": "Максим Орлов", "phone": "+79995554433"},
+                "services": [{"id": 101, "title": "Мужская стрижка", "cost": 2500, "first_cost": 2500, "discount": 0, "amount": 1}],
+            },
+            7301: {
+                "id": 7301,
+                "company_id": 503759,
+                "staff_id": 1460233,
+                "datetime": "2026-10-14 15:00:00",
+                "seance_length": 3600,
+                "attendance": 1,
+                "deleted": False,
+                "client": {"id": 901, "name": "Александр", "phone": "89185557788"},
+                "services": [{"id": 101, "title": "Мужская стрижка", "cost": 2200, "first_cost": 2200, "discount": 0, "amount": 1}],
+            },
+            7302: {
+                "id": 7302,
+                "company_id": 503759,
+                "staff_id": 1461618,
+                "datetime": "2026-11-19 16:00:00",
+                "seance_length": 3600,
+                "attendance": 1,
+                "deleted": False,
+                "client": {"id": 901, "name": "Александр", "phone": "89185557788"},
+                "services": [{"id": 101, "title": "Мужская стрижка", "cost": 1800, "first_cost": 1800, "discount": 0, "amount": 1}],
+            },
+            7303: {
+                "id": 7303,
+                "company_id": 503759,
+                "staff_id": 1460233,
+                "datetime": "2026-12-12 17:00:00",
+                "seance_length": 3600,
+                "attendance": 0,
+                "deleted": False,
+                "client": {"id": 902, "name": "Александр Клиентов", "phone": "+79185557788"},
+                "services": [{"id": 101, "title": "Мужская стрижка", "cost": 2200, "first_cost": 2200, "discount": 0, "amount": 1}],
+            },
+        }
 
-    # Финансовые транзакции:
-    # Закрытый период Чт 2026-12-03 .. Ср 2026-12-09:
-    #   Илья (60%) — 30 000 ₽ оплаченных услуг → 18 000 ₽ к выплате сегодня (четверг 10 дек)
-    #   Алексей (50%) — 22 000 ₽ → 11 000 ₽
-    #   Стас (владелец, 100% отдельно от ФОТ) — 35 000 ₽
-    # Новый четверг 2026-12-10:
-    #   Илья (60%) — ещё 2 000 ₽ → 1 200 ₽ к следующей выплате (17 дек)
-    #   Стас (владелец) — 2 500 ₽
-    yc.transactions = [
-        {"id": 1, "date": "2026-12-04 14:00:00", "amount": 15000, "expense": {"type": "income"}, "record_id": 7103, "master_id": 1460233, "sold_item_type": "service"},
-        {"id": 2, "date": "2026-12-08 18:00:00", "amount": 15000, "expense": {"type": "income"}, "record_id": 7103, "master_id": 1460233, "sold_item_type": "service"},
-        {"id": 3, "date": "2026-12-06 16:00:00", "amount": 22000, "expense": {"type": "income"}, "record_id": 7102, "master_id": 1461618, "sold_item_type": "service"},
-        {"id": 4, "date": "2026-12-07 15:00:00", "amount": 35000, "expense": {"type": "income"}, "record_id": 7204, "master_id": 1461615, "sold_item_type": "service"},
-        {"id": 5, "date": "2026-12-10 12:55:00", "amount": 2000, "expense": {"type": "income"}, "record_id": 7202, "master_id": 1460233, "sold_item_type": "service"},
-        {"id": 6, "date": "2026-12-10 11:55:00", "amount": 2500, "expense": {"type": "income"}, "record_id": 7204, "master_id": 1461615, "sold_item_type": "service"},
-        {"id": 7, "date": "2026-12-10 13:10:00", "amount": 1900, "expense": {"type": "income"}, "sold_item_type": "goods_transaction"},
-    ]
+        yc.transactions = [
+            {"id": 1, "date": "2026-12-04 14:00:00", "amount": 15000, "expense": {"type": "income"}, "record_id": 7103, "master_id": 1460233, "sold_item_type": "service"},
+            {"id": 2, "date": "2026-12-08 18:00:00", "amount": 15000, "expense": {"type": "income"}, "record_id": 7103, "master_id": 1460233, "sold_item_type": "service"},
+            {"id": 3, "date": "2026-12-06 16:00:00", "amount": 22000, "expense": {"type": "income"}, "record_id": 7102, "master_id": 1461618, "sold_item_type": "service"},
+            {"id": 4, "date": "2026-12-07 15:00:00", "amount": 35000, "expense": {"type": "income"}, "record_id": 7204, "master_id": 1461615, "sold_item_type": "service"},
+            {"id": 5, "date": "2026-12-10 12:55:00", "amount": 2000, "expense": {"type": "income"}, "record_id": 7202, "master_id": 1460233, "sold_item_type": "service"},
+            {"id": 6, "date": "2026-12-10 11:55:00", "amount": 2500, "expense": {"type": "income"}, "record_id": 7204, "master_id": 1461615, "sold_item_type": "service"},
+            {"id": 7, "date": "2026-12-10 13:10:00", "amount": 1900, "expense": {"type": "income"}, "sold_item_type": "goods_transaction"},
+        ]
 
     # Бонусы 5%, пожелания гостя, заметка мастера и живой диалог с администратором
     database.add_loyalty_transaction(client_id=guest_cid, type_="earn", points=110, visit_record_id=7101)
@@ -411,6 +533,8 @@ def build_preview_state():
         "app": app,
         "club_api": club_api,
         "database": database,
+        "yc": yc,
+        "is_live_yc": is_live_yc,
         "tokens": tokens,
     }
 
@@ -504,7 +628,7 @@ PREVIEW_HTML = """<!DOCTYPE html>
 </head>
 <body>
   <div class="bench-bar">
-    <div class="bench-title">Мужская Эстетика · Стенд предпросмотра (Чт 10 дек · филиал 503759)</div>
+    <div class="bench-title">Мужская Эстетика · Стенд предпросмотра (__YC_MODE_LABEL__ · филиал 503759)</div>
     <div class="bench-links">
       <a class="bench-btn" data-p="browser" href="/preview/?as=browser">Браузер (установка)</a>
       <a class="bench-btn" data-p="login" href="/preview/?as=login">Вход Telegram</a>
@@ -514,6 +638,25 @@ PREVIEW_HTML = """<!DOCTYPE html>
       <a class="bench-btn" data-p="owner" href="/preview/?as=owner">Руководитель · Стас</a>
       <a class="bench-btn" href="https://malesthetic.pro/" target="_blank" rel="noopener noreferrer">Главный сайт ↗</a>
     </div>
+  </div>
+  <div id="bot-sim-bar" class="bench-bar" style="display:none;flex-direction:column;align-items:stretch;gap:10px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+      <div class="bench-title" style="color:#E6FC48;">Тест входа через @malesthetic_bot (?start=app_&lt;nonce&gt;) → идентификация в YClients</div>
+      <div style="font-size:11px;color:rgba(244,240,235,0.6);">1) Нажмите «Войти через @malesthetic_bot» на экране телефона · 2) Выберите телефон/роль ниже</div>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+      <select id="sim-preset" style="background:#000;color:#F4F0EB;border:1px solid rgba(244,240,235,0.22);padding:8px 10px;font-family:inherit;font-size:12px;">
+        <option value="guest:+79991112233:Dima_TG">Гость в YClients (Постоянник · +7 999 111-22-33 → Дмитрий Волков, 3 визита)</option>
+        <option value="guest:89185557788:Alex777">Гость с 2 дубль-картами в YClients (8 918 555-77-88 → склейка 2 карт → Постоянник)</option>
+        <option value="guest:+79997778899:Artem">Гость в YClients (Новенький · +7 999 777-88-99 → Артём Соколов, 1 визит)</option>
+        <option value="guest::NewGuest_TG">Новый гость из Telegram БЕЗ номера (покажет баннер привязки номера)</option>
+        <option value="ilya::Илья">Сотрудник · Мастер Илья Третьяков (60%)</option>
+        <option value="owner::Стас">Сотрудник · Руководитель Стас Мосин (owner)</option>
+      </select>
+      <input id="sim-phone" type="text" value="+79991112233" placeholder="Любой телефон (+7...)" style="background:#000;color:#F4F0EB;border:1px solid rgba(244,240,235,0.22);padding:8px 10px;font-family:inherit;font-size:12px;width:170px;">
+      <button id="sim-run-btn" type="button" class="bench-btn is-active">Подтвердить /start app_ в боте</button>
+    </div>
+    <div id="sim-result" style="font-size:12px;color:rgba(244,240,235,0.82);font-family:monospace;display:none;"></div>
   </div>
   <div class="phone-frame">
     <iframe id="pwa-frame" title="PWA Предпросмотр"></iframe>
@@ -529,6 +672,46 @@ PREVIEW_HTML = """<!DOCTYPE html>
     });
     const frame = document.getElementById('pwa-frame');
     frame.src = asRole === 'browser' ? '/club/' : ('/club/?__preview_standalone=' + encodeURIComponent(asRole));
+
+    if (asRole === 'login') {
+      const simBar = document.getElementById('bot-sim-bar');
+      const presetEl = document.getElementById('sim-preset');
+      const phoneEl = document.getElementById('sim-phone');
+      const runBtn = document.getElementById('sim-run-btn');
+      const resEl = document.getElementById('sim-result');
+      simBar.style.display = 'flex';
+      presetEl.addEventListener('change', () => {
+        const parts = presetEl.value.split(':');
+        phoneEl.value = parts[1] || '';
+        phoneEl.disabled = (parts[0] !== 'guest');
+      });
+      runBtn.addEventListener('click', async () => {
+        const parts = presetEl.value.split(':');
+        const kind = parts[0];
+        const tgName = parts[2] || 'Гость';
+        const phone = kind === 'guest' ? phoneEl.value.trim() : '';
+        resEl.style.display = 'block';
+        resEl.textContent = 'Отправляем подтверждение /start app_<nonce>…';
+        try {
+          const r = await fetch('/preview/simulate-bot', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ kind, phone, tg_name: tgName }),
+          });
+          const data = await r.json();
+          if (!data.ok) {
+            resEl.style.color = '#FF6B6B';
+            resEl.textContent = '⚠ ' + (data.message || data.error || 'Сначала нажмите «Войти через @malesthetic_bot» на экране телефона.');
+          } else {
+            resEl.style.color = '#E6FC48';
+            resEl.textContent = '✓ Бот подтвердил вход: роль=' + data.role + ', имя=' + data.resolved_name + ', карточек YClients найдено=' + data.yc_cards_matched + ' — приложение внутри телефона сейчас откроет кабинет!';
+          }
+        } catch (err) {
+          resEl.style.color = '#FF6B6B';
+          resEl.textContent = 'Ошибка: ' + err.message;
+        }
+      });
+    }
   </script>
 </body>
 </html>
@@ -571,7 +754,11 @@ def main():
     state = build_preview_state()
     app = state["app"]
     club_api = state["club_api"]
+    database = state["database"]
+    yc = state["yc"]
+    is_live_yc = state["is_live_yc"]
     tokens = state["tokens"]
+    sim_counter = {"n": 0}
 
     loop = asyncio.new_event_loop()
     loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
@@ -651,6 +838,71 @@ def main():
                 st, out_h, payload = dispatch_api("POST", q, hdrs, raw_body)
                 self._send(st, out_h, payload)
                 return
+            if parsed.path == "/preview/simulate-bot":
+                import secrets
+                try:
+                    body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except Exception:
+                    body = {}
+                with database._db() as conn:
+                    row = conn.execute(
+                        "SELECT nonce FROM applogin_nonces WHERE consumed = 0 AND token IS NULL ORDER BY created_at DESC LIMIT 1"
+                    ).fetchone()
+                if not row:
+                    self._send(
+                        409,
+                        {"Content-Type": "application/json; charset=utf-8"},
+                        json.dumps({
+                            "ok": False,
+                            "error": "no_pending_nonce",
+                            "message": "Сначала нажмите «Войти через @malesthetic_bot» на экране телефона (чтобы приложение создало ссылку входа).",
+                        }, ensure_ascii=False).encode("utf-8"),
+                    )
+                    return
+                nonce = row["nonce"]
+                kind = str(body.get("kind") or "guest")
+                phone = str(body.get("phone") or "").strip()
+                tg_name = str(body.get("tg_name") or "Гость").strip() or "Гость"
+
+                if kind == "owner":
+                    tg_id = OWNER_TG_ID
+                    role_out = "owner"
+                    resolved_name = "Стас Мосин"
+                    cards_cnt = 0
+                elif kind == "ilya":
+                    tg_id = MASTER_ILYA_TG_ID
+                    role_out = "master"
+                    resolved_name = "Илья Третьяков"
+                    cards_cnt = 0
+                else:
+                    sim_counter["n"] += 1
+                    digits10 = "".join(c for c in phone if c.isdigit())[-10:]
+                    tg_id = int("81" + digits10[-8:]) if len(digits10) == 10 else (820000000 + sim_counter["n"])
+                    cid = database.get_or_create_client(tg_id)
+                    yc_id, yc_card, yc_ids = club_api._resolve_yc_client_cards(yc, phone) if phone else (None, None, [])
+                    cards_cnt = len(yc_ids)
+                    yc_real_name = str((yc_card or {}).get("name") or "").strip()
+                    resolved_name = yc_real_name or tg_name
+                    database.update_client(cid, name=resolved_name, phone=(phone or None))
+                    if phone:
+                        database.save_consent(cid, True, source="preview_bot")
+                    role_out = "guest"
+
+                tok = f"sim_{kind}_{secrets.token_urlsafe(16)}"
+                database.create_web_session(tok, chat_id=tg_id, display_name=resolved_name, ttl_days=30)
+                database.applogin_authorize(nonce, tg_id, tok)
+                self._send(
+                    200,
+                    {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store"},
+                    json.dumps({
+                        "ok": True,
+                        "nonce": nonce,
+                        "role": role_out,
+                        "resolved_name": resolved_name,
+                        "yc_cards_matched": cards_cnt,
+                    }, ensure_ascii=False).encode("utf-8"),
+                )
+                return
             self._send(404, {"Content-Type": "text/plain; charset=utf-8"}, b"Not found")
 
         def do_GET(self):
@@ -664,10 +916,12 @@ def main():
                 return
 
             if parsed.path in ("/preview", "/preview/"):
+                mode_lbl = "YClients LIVE" if is_live_yc else "Тестовые данные YClients"
+                html_out = PREVIEW_HTML.replace("__YC_MODE_LABEL__", mode_lbl)
                 self._send(
                     200,
                     {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"},
-                    PREVIEW_HTML.encode("utf-8"),
+                    html_out.encode("utf-8"),
                 )
                 return
 
