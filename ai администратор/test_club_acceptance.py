@@ -213,6 +213,20 @@ class FakeYClients:
     def _clear_staff_day_caches(self, staff_id: int, date_str: str):
         pass
 
+    def send_phone_code(self, norm_phone: str) -> bool:
+        self._check_fail()
+        return len(str(norm_phone or "")) == 11 and str(norm_phone).startswith("7")
+
+    def verify_phone_code(self, norm_phone: str, code: str) -> tuple[bool, str]:
+        self._check_fail()
+        if str(code) != "4242":
+            return False, ""
+        for c in self.clients.values():
+            digits = "".join(ch for ch in str(c.get("phone") or "") if ch.isdigit())
+            if digits[-10:] == str(norm_phone)[-10:]:
+                return True, str(c.get("name") or "")
+        return True, ""
+
     def get_masters(self) -> list[dict]:
         self._check_fail()
         return [
@@ -1258,6 +1272,79 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(card_linked["upcoming"]), 1)
         self.assertEqual(card_linked["upcoming"][0]["record_id"], 9903)
         self.assertEqual(len(card_linked["history"]), 2)
+
+    async def test_10_phone_guaranteed_login_flows(self):
+        # A) Telegram login awaiting_phone -> complete_pending_for_chat -> ready
+        start_tg = await (await self.client.post("/api/club/login", json={})).json()
+        self.assertTrue(start_tg["ok"])
+        nonce = start_tg["nonce"]
+
+        poll0 = await (await self.client.post("/api/club/poll", json={"nonce": nonce})).json()
+        self.assertEqual(poll0["status"], "pending")
+
+        # Бот переводит вход без телефона в awaiting_phone (токен ещё НЕ отдаётся)
+        pending_tok = "tok_awaiting_phone_01"
+        self.database.create_web_session(pending_tok, chat_id=900888, display_name="Новый Гость", subject_kind="client")
+        self.assertTrue(self.database.applogin_set_awaiting_phone(nonce, 900888, pending_tok))
+
+        poll_wait = await (await self.client.post("/api/club/poll", json={"nonce": nonce})).json()
+        self.assertEqual(poll_wait["status"], "awaiting_phone")
+        self.assertNotIn("token", poll_wait)
+
+        # Гость нажал «📱 Поделиться номером» в боте -> номер сохранён и сессия открыта
+        cid_new = self.database.get_or_create_client(900888)
+        self.database.update_client(cid_new, name="Новый Гость", phone="79991112233")
+        self.database.save_consent(cid_new, True, source="telegram_contact")
+        self.assertEqual(self.database.applogin_complete_pending_for_chat(900888), 1)
+
+        poll_ready = await (await self.client.post("/api/club/poll", json={"nonce": nonce})).json()
+        self.assertEqual(poll_ready["status"], "ready")
+        self.assertEqual(poll_ready["token"], pending_tok)
+
+        me_tg = await (await self.client.get("/api/club/me", headers={"X-Session-Token": pending_tok})).json()
+        self.assertTrue(me_tg["phone_linked"])
+        self.assertEqual(me_tg["display_name"], "Дмитрий Тестов")
+
+        # B) Прямой вход по номеру телефона и SMS-коду YClients без Telegram
+        ph_start = await (await self.client.post(
+            "/api/club/login",
+            json={"mode": "phone_start", "phone": "+7 (999) 444-55-66"},
+        )).json()
+        self.assertTrue(ph_start["ok"])
+
+        ph_bad = await self.client.post(
+            "/api/club/login",
+            json={"mode": "phone_verify", "phone": "+7 (999) 444-55-66", "code": "0000"},
+        )
+        self.assertEqual(ph_bad.status, 400)
+
+        ph_ver = await (await self.client.post(
+            "/api/club/login",
+            json={"mode": "phone_verify", "phone": "+7 (999) 444-55-66", "code": "4242"},
+        )).json()
+        self.assertTrue(ph_ver["ok"])
+        self.assertTrue(ph_ver["phone_linked"])
+        ph_hdr = {"X-Session-Token": ph_ver["token"]}
+
+        me_ph = await (await self.client.get("/api/club/me", headers=ph_hdr)).json()
+        self.assertTrue(me_ph["ok"])
+        self.assertTrue(me_ph["phone_linked"])
+        self.assertEqual(me_ph["display_name"], "Сергей Второй")
+
+        # C) Привязка номера к существующей сессии руководителя/сотрудника (mode: phone_link)
+        owner_unlinked_tok = "tok_owner_no_phone"
+        self.database.create_web_session(owner_unlinked_tok, chat_id=OWNER_TG_ID, display_name="Стас Мосин", subject_kind="staff")
+        link_res = await (await self.client.post(
+            "/api/club/login",
+            headers={"X-Session-Token": owner_unlinked_tok},
+            json={"mode": "phone_link", "phone": "+7 918 777-66-55", "code": "4242"},
+        )).json()
+        self.assertTrue(link_res["ok"])
+        self.assertTrue(link_res["phone_linked"])
+
+        me_owner = await (await self.client.get("/api/club/me", headers={"X-Session-Token": owner_unlinked_tok})).json()
+        self.assertEqual(me_owner["role"], "owner")
+        self.assertTrue(me_owner["phone_linked"])
 
 
 if __name__ == "__main__":

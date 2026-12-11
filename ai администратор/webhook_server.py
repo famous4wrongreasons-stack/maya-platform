@@ -7183,6 +7183,46 @@ async def sub_create_handler(request: web.Request) -> web.Response:
     })
 
 
+# Временный буфер номера телефона, если авторизованный пользователь без привязанного номера
+# написал свой номер прямо в чат MAYA для оформления записи (хранится только в памяти 30 мин,
+# не открывает доступ к чужой истории YClients / баллам).
+_chat_transient_phones: dict[int, tuple[str, float]] = {}
+_CHAT_PHONE_RE = re.compile(r"(?:\+7|8|7)?[\s\-\(]*9\d{2}[\s\-\)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}")
+_NEED_PHONE_SENTINEL = "__NEED_PHONE__"
+
+
+def _remember_transient_chat_phone(chat_id: int | None, raw_text: str | None) -> None:
+    if not chat_id or not raw_text:
+        return
+    m = _CHAT_PHONE_RE.search(str(raw_text))
+    if not m:
+        return
+    digits = "".join(ch for ch in m.group(0) if ch.isdigit())
+    if len(digits) < 10:
+        return
+    norm = "7" + digits[-10:]
+    if norm == "79624476747":
+        return
+    _chat_transient_phones[int(chat_id)] = (norm, time.time())
+    if len(_chat_transient_phones) > 2048:
+        cutoff = time.time() - 1800
+        for k in [k for k, (_, ts) in _chat_transient_phones.items() if ts < cutoff]:
+            _chat_transient_phones.pop(k, None)
+
+
+def _get_transient_chat_phone(chat_id: int | None) -> str:
+    if not chat_id:
+        return ""
+    entry = _chat_transient_phones.get(int(chat_id))
+    if not entry:
+        return ""
+    norm, ts = entry
+    if time.time() - ts > 1800:
+        _chat_transient_phones.pop(int(chat_id), None)
+        return ""
+    return norm
+
+
 def _finalize_booking_for_chat(chat_id: int, cr: dict) -> str | None:
     """
     Оформляет запись для авторизованного клиента приложения. Имя/телефон берём из
@@ -7193,11 +7233,9 @@ def _finalize_booking_for_chat(chat_id: int, cr: dict) -> str | None:
     try:
         client = database.get_client(chat_id)
         name = (client or {}).get("name") or "Клиент"
-        phone = (client or {}).get("phone") or ""
+        phone = (client or {}).get("phone") or _get_transient_chat_phone(chat_id) or ""
         if not phone:
-            return ("Почти готово! Для записи нужен ваш номер телефона. Оформите эту запись "
-                    "один раз через @malesthetic_bot (я попрошу телефон) — дальше всё будет "
-                    "автоматически. Или позвоните: 8-962-447-67-47.")
+            return _NEED_PHONE_SENTINEL
         loyalty_quote = None
         requested_points = list(cr.get("pay_with_points") or [])
         if requested_points and client and client.get("id"):
@@ -9558,6 +9596,9 @@ async def chat_handler(request: web.Request) -> web.Response:
     def _saved_chat_response(payload: dict) -> web.Response:
         return _cabinet_response(_with_chat_turn_ids(payload, history))
 
+    if chat_mode == "client":
+        _remember_transient_chat_phone(chat_id, message)
+
     pending_decision, pending_job = _pending_owner_job_decision(chat_id, message, chat_mode)
     if pending_decision == "confirm" and pending_job:
         return await _run_owner_job_from_chat(request, chat_id, pending_job)
@@ -9849,20 +9890,27 @@ async def chat_handler(request: web.Request) -> web.Response:
 
     # Если ИИ готов оформить запись (request_booking) — клиент авторизован,
     # оформляем сами (в Telegram это делает контакт-флоу бота, в приложении — мы).
+    need_phone_action = None
     if contact_request:
         if chat_mode == "staff":
             response_text = STAFF_BOOKING_SCOPE_REPLY
             contact_request = None
         else:
             booking_msg = _finalize_booking_for_chat(chat_id, contact_request)
-            if booking_msg:
+            if booking_msg == _NEED_PHONE_SENTINEL:
+                response_text = (
+                    "Почти готово! Подтвердите ваш номер телефона кнопкой ниже в 1 касание — "
+                    "и сразу завершим запись."
+                )
+                need_phone_action = {"type": "link_phone", "label": "📱 Подтвердить номер в 1 касание"}
+            elif booking_msg:
                 response_text = booking_msg
 
     # Покупка из чата приложения — сертификат ИЛИ абонемент (общий слот gift_cert_action,
     # разделяем по kind). Вместо ссылки на бота отдаём in-app действие, которое
     # открывает нужный раздел приложения с оплатой картой.
     reply_link = None
-    cert_action = None
+    cert_action = need_phone_action
     chat_widget = widget_from_signal(gift_cert_action)
     if gift_cert_action:
         if gift_cert_action.get("kind") == "widget":
@@ -10087,6 +10135,9 @@ async def chat_stream_handler(request: web.Request) -> web.Response:
 
     def _saved_chat_response(payload: dict) -> web.Response:
         return _cabinet_response(_with_chat_turn_ids(payload, history))
+
+    if chat_mode == "client":
+        _remember_transient_chat_phone(chat_id, message)
 
     pending_decision, pending_job = _pending_owner_job_decision(chat_id, message, chat_mode)
     if pending_decision == "confirm" and pending_job:
@@ -10554,7 +10605,13 @@ async def chat_stream_handler(request: web.Request) -> web.Response:
             except Exception as e:
                 logger.error(f"chat_stream: booking finalize: {e}")
                 booking_msg = None
-            if booking_msg:
+            if booking_msg == _NEED_PHONE_SENTINEL:
+                response_text = (
+                    "Почти готово! Подтвердите ваш номер телефона кнопкой ниже в 1 касание — "
+                    "и сразу завершим запись."
+                )
+                fallback_action = {"type": "link_phone", "label": "📱 Подтвердить номер в 1 касание"}
+            elif booking_msg:
                 response_text = booking_msg
 
     cert_action = fallback_action

@@ -422,8 +422,10 @@ def _gate_should_skip(update: Update) -> bool:
         if any(data.startswith(p) for p in _GATE_ALLOWED_CALLBACK_PREFIXES):
             return True
 
-    # Разрешённые команды
+    # Разрешённые команды и передача собственного контакта Telegram (1 тап из приложения)
     msg = update.effective_message
+    if msg and msg.contact:
+        return True
     if msg and msg.text:
         first_word = msg.text.strip().split()[0] if msg.text.strip() else ""
         # Telegram-команды могут быть с @ботом — отрезаем
@@ -436,21 +438,9 @@ def _gate_should_skip(update: Update) -> bool:
         if _detect_master_self_intro(msg.text):
             return True
 
-        # Deep-link привязки номера из приложения (?start=linkphone): для привязки
-        # телефона достаточно согласия на ПДн (маркетинг по 152-ФЗ для этого не нужен).
-        # Если ПДн уже дано (в т.ч. в приложении) — пропускаем гейт, чтобы бот показал
-        # кнопку «Поделиться номером» сразу, в ОДИН ТАП, без повторного согласия.
-        if first_word == "/start" and "linkphone" in msg.text:
-            try:
-                if database.has_valid_consent_by_chat_id(user.id):
-                    return True
-            except Exception:
-                pass
-
-        # Deep-link нативного входа (?start=app_<nonce>): пропускаем мимо гейта.
-        # Сам вход (привязка web-сессии к Telegram-аккаунту) согласий бота не требует,
-        # как и прежний веб-виджет; согласие на ПДн приложение берёт своим экраном.
-        if first_word == "/start" and "app_" in msg.text:
+        # Deep-link привязки номера и входа из приложения (?start=linkphone / ?start=app_<nonce>):
+        # пропускаем без двухэкранного опроса, чтобы сразу в 1 касание показать кнопку «Поделиться номером».
+        if first_word == "/start" and ("linkphone" in msg.text or "app_" in msg.text):
             return True
 
     return False
@@ -547,71 +537,102 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             logger.error(f"sources first_touch для {user.id}: {e}")
 
-    # Deep-link из приложения «Поделитесь номером»: показываем родную кнопку
-    # Telegram «Поделиться контактом». Клиент жмёт один раз → handle_contact
-    # привяжет телефон к ЭТОМУ аккаунту и начислит welcome-баллы; в приложении
-    # кабинет подтянет карточку, визиты и баллы. App-first онбординг без SMS.
+    # Deep-link из приложения «Поделитесь номером»: сразу в 1 касание показываем
+    # родную кнопку Telegram «📱 Поделиться номером» (без промежуточных опросов).
     if payload == "linkphone":
         client_id = database.get_or_create_client(user.id)
-        if database.has_valid_consent(client_id):
-            client = database.get_client(user.id)
-            if client and client.get("phone"):
-                await update.message.reply_text(
-                    "Готово — номер уже привязан 🙂 Откройте «Личный кабинет» в "
-                    "приложении: там ваши баллы и история визитов.",
-                    reply_markup=_keyboard_for(user.id),
-                )
-            else:
-                kb = ReplyKeyboardMarkup(
-                    [[KeyboardButton("📱 Поделиться номером", request_contact=True)]],
-                    resize_keyboard=True, one_time_keyboard=True,
-                )
-                await update.message.reply_text(
-                    "Чтобы показать ваши баллы и историю визитов прямо в приложении, "
-                    "поделитесь номером — найду вас в нашей базе и всё подтяну.\n\n"
-                    "_Жмите кнопку ниже. Номер нужен только чтобы вас узнать._",
-                    parse_mode="Markdown",
-                    reply_markup=kb,
-                )
+        client = database.get_client(user.id)
+        if client and client.get("phone"):
+            pending_app_return.discard(user.id)
+            await update.message.reply_text(
+                "✅ *Ваш номер уже подтверждён!*\n\n"
+                "Нажмите кнопку ниже (или ◀ *М. Эстетика* слева вверху), чтобы сразу вернуться в приложение 👇",
+                parse_mode="Markdown",
+                reply_markup=_app_return_inline_kb(),
+            )
             return
-        # Согласия ещё нет → запоминаем «пришёл за привязкой номера» и пускаем в
-        # гейт согласия; СРАЗУ после согласия покажем кнопку-контакт (mkt-колбэк ниже).
-        pending_linkphone.add(user.id)
-        # пусть стандартный /start оформит согласие (не прерываем).
+        pending_app_return.add(user.id)
+        kb = ReplyKeyboardMarkup(
+            [[KeyboardButton("📱 Поделиться номером", request_contact=True)]],
+            resize_keyboard=True, one_time_keyboard=True,
+        )
+        await update.message.reply_text(
+            "📱 *Подтвердите номер в 1 касание*\n\n"
+            "Нажмите кнопку *«📱 Поделиться номером»* внизу экрана — я сразу определю ваш номер, "
+            "подтяну историю визитов и баллы из YClients и верну вас в приложение.\n\n"
+            "_Нажимая кнопку, вы даёте согласие на обработку данных для записи в барбершоп._",
+            parse_mode="Markdown",
+            reply_markup=kb,
+        )
+        return
 
     # Deep-link нативного входа из приложения (?start=app_<nonce>):
-    # standalone-приложение не может использовать веб-виджет Telegram (origin
-    # WKWebView не проходит проверку домена бота). Поэтому приложение генерит nonce,
-    # открывает эту ссылку, а бот привязывает к nonce web-сессию ЭТОГО Telegram-
-    # аккаунта; приложение опрашивает /api/applogin/poll и забирает токен.
-    # Сам вход согласий бота НЕ требует (как и прежний веб-виджет) — согласие на ПДн
-    # и доступ к MAYA приложение оформляет отдельным экраном (/api/consent/submit).
+    # если номер уже есть (или подтянулся из карточки мастера YClients) — сразу выдаём сессию.
+    # если номера ещё нет (у любого гостя, мастера или руководителя!) — держим токен
+    # в статусе awaiting_phone и сразу в 1 касание просим родной контакт Telegram,
+    # чтобы в приложение пользователь ВСЕГДА попадал уже с определённым номером.
     if payload and payload.startswith("app_"):
         nonce = payload[len("app_"):]
-        ok = False
+        token = ""
+        subject_kind = "staff" if _is_staff_chat_id(user.id) else "client"
+        _has_phone = False
         try:
             import web_auth
             token = web_auth._new_token()
-            subject_kind = "staff" if _is_staff_chat_id(user.id) else "client"
             tg_profile = normalize_tg_user({
                 "id": user.id,
                 "first_name": user.first_name,
                 "last_name": user.last_name,
                 "username": user.username,
             })
+            _client_id = database.get_or_create_client(user.id)
+            _client = database.get_client(user.id) or {}
+            _phone = (_client.get("phone") or "").strip()
+            # Для привязанного мастера/руководителя пробуем сразу взять номер из его карточки сотрудника YClients
+            if not _phone and subject_kind == "staff":
+                try:
+                    import business_rules as _br
+                    _mrow = database.get_master_by_chat_id(user.id)
+                    _sid = int(_mrow["yclients_staff_id"]) if (_mrow and _mrow.get("yclients_staff_id")) else (
+                        _br.OWNER_STAFF_ID if user.id in FOUNDER_IDS else 0
+                    )
+                    if _sid:
+                        _raw_staff = (await asyncio.to_thread(yc._get, f"company/{yc.company_id}/staff")).get("data", [])
+                        for _st in _raw_staff:
+                            if int(_st.get("id") or 0) == _sid:
+                                _cand = (
+                                    ((_st.get("user") or {}).get("phone") if isinstance(_st.get("user"), dict) else "")
+                                    or _st.get("phone")
+                                    or ""
+                                )
+                                _norm_st = web_auth.normalize_phone(str(_cand))
+                                if _norm_st:
+                                    database.update_client(_client_id, name=(_client.get("name") or _st.get("name") or tg_profile.get("display_name") or None), phone=_norm_st)
+                                    _phone = _norm_st
+                                break
+                except Exception as _st_err:
+                    logger.debug(f"applogin staff phone autofill skipped chat_id={user.id}: {_st_err}")
+            _has_phone = bool(_phone)
             database.create_web_session(
                 token,
                 chat_id=user.id,
-                display_name=tg_profile.get("display_name") or "",
+                phone_hash=database.pii_crypto.hash_phone(_phone) if _phone else None,
+                display_name=(_client.get("name") or tg_profile.get("display_name") or ""),
                 subject_kind=subject_kind,
                 tg_first_name=tg_profile.get("first_name") or "",
                 tg_last_name=tg_profile.get("last_name") or "",
                 tg_username=tg_profile.get("username") or "",
                 ttl_days=30,
             )
-            ok = database.applogin_authorize(nonce, user.id, token)
+            if _has_phone:
+                if not database.has_valid_consent(_client_id):
+                    database.save_consent(_client_id, True, source="telegram_app_login")
+                ok = database.applogin_authorize(nonce, user.id, token)
+            else:
+                ok = database.applogin_set_awaiting_phone(nonce, user.id, token)
         except Exception as e:
             logger.error(f"applogin authorize chat_id={user.id}: {e}")
+            ok = False
         if not ok:
             await update.message.reply_text(
                 "Ссылка для входа устарела 🙈 Откройте приложение и нажмите "
@@ -619,50 +640,30 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=_keyboard_for(user.id),
             )
             return
-        # Вход состоялся (сессия привязана выше → вход не сломается, даже если номер
-        # или согласие не дадут). Дальше — КЛИЕНТУ без телефона хотим выдать номер в
-        # ТОМ ЖЕ заходе, чтобы не гонять в бота второй раз (за linkphone).
-        _has_phone, _has_consent = False, False
-        try:
-            _client_id = database.get_or_create_client(user.id)
-            _client = database.get_client(user.id)
-            _has_phone = bool(_client and _client.get("phone"))
-            _has_consent = database.has_valid_consent(_client_id)
-        except Exception as e:
-            logger.error(f"app_login phone-prompt check chat_id={user.id}: {e}")
-        if subject_kind != "client" or _has_phone:
-            # Сотрудник или телефон уже есть → сразу даём кнопку мгновенного возврата в приложение.
+        if _has_phone:
             pending_app_return.discard(user.id)
             await update.message.reply_text(
                 "✅ *Вход в «Мужскую Эстетику» выполнен!*\n\n"
-                "Нажмите кнопку ниже (или ◀ *М. Эстетика* в левом верхнем углу экрана), "
-                "чтобы сразу вернуться в открытый кабинет 👇",
+                "Ваш номер определён автоматически. Нажмите кнопку ниже "
+                "(или ◀ *М. Эстетика* слева вверху), чтобы сразу вернуться в кабинет 👇",
                 parse_mode="Markdown",
                 reply_markup=_app_return_inline_kb(),
             )
             return
         pending_app_return.add(user.id)
-        if _has_consent:
-            # Согласие на ПДн уже есть → сразу кнопка номера (один заход).
-            kb = ReplyKeyboardMarkup(
-                [[KeyboardButton("📱 Поделиться номером", request_contact=True)]],
-                resize_keyboard=True, one_time_keyboard=True,
-            )
-            await update.message.reply_text(
-                "✅ Вход выполнен! Остался один шаг — поделитесь номером, и я "
-                "сразу подтяну ваши баллы и историю визитов прямо в приложение.\n\n"
-                "_Жмите кнопку ниже. Номер нужен только чтобы вас узнать._",
-                parse_mode="Markdown",
-                reply_markup=kb,
-            )
-            return
-        # Согласия ещё нет (приложение берёт его ПОСЛЕ входа — отсюда и был второй
-        # заход). Оформляем согласие ПРЯМО ЗДЕСЬ, в этом же заходе, и запоминаем
-        # интент: после согласия mkt-callback (~стр.2228) сам покажет кнопку номера.
-        # Один заход = вход + согласие + номер. НЕ прерываем — падаем в стандартный
-        # /start ниже, который покажет экран согласия (как и путь linkphone).
-        pending_linkphone.add(user.id)
-        # без return: ниже обычный flow оформит согласие, затем — кнопку номера.
+        kb = ReplyKeyboardMarkup(
+            [[KeyboardButton("📱 Поделиться номером", request_contact=True)]],
+            resize_keyboard=True, one_time_keyboard=True,
+        )
+        await update.message.reply_text(
+            "📱 *Осталось одно касание — подтвердите номер*\n\n"
+            "Нажмите кнопку *«📱 Поделиться номером»* внизу экрана, чтобы приложение сразу определило вас, "
+            "подтянуло ваши записи и бонусы YClients и открыло кабинет.\n\n"
+            "_Нажимая кнопку, вы подтверждаете вход и согласие на обработку данных для записи._",
+            parse_mode="Markdown",
+            reply_markup=kb,
+        )
+        return
 
     # Погашение сертификата администратором по QR-коду: /start redeem_<код>
     if payload and payload.startswith("redeem_"):
@@ -3024,6 +3025,9 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
         name = existing.get("name") or (update.effective_user.first_name or "").strip()
         try:
             database.update_client(client_id, name=name or None, phone=phone)
+            if not database.has_valid_consent(client_id):
+                database.save_consent(client_id, True, source="telegram_contact")
+            database.applogin_complete_pending_for_chat(chat_id)
         except Exception as e:
             logger.error(f"handle_contact (запрос MAYA) update_client: {e}")
         # Баллы за прошлые визиты — идемпотентно, раз уж узнали телефон
@@ -3072,8 +3076,17 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
     name = yc_name if (yc_name and (not prev_name or prev_name == tg_first)) else (prev_name or yc_name or tg_first)
     try:
         database.update_client(client_id, name=name or None, phone=phone)
+        if not database.has_valid_consent(client_id):
+            database.save_consent(client_id, True, source="telegram_contact")
     except Exception as e:
         logger.error(f"handle_contact update_client: {e}")
+
+    # Если этот контакт завершает вход в приложение (awaiting_phone) — сразу выпускаем сессию!
+    completed_app_nonces = 0
+    try:
+        completed_app_nonces = database.applogin_complete_pending_for_chat(chat_id)
+    except Exception as e:
+        logger.error(f"handle_contact applogin_complete_pending chat_id={chat_id}: {e}")
 
     # Подтягиваем welcome-баллы
     try:
@@ -3112,10 +3125,11 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Показываем актуальную карточку баллов
     loy_text, loy_kb = loyalty.build_balance_card(client_id)
     await update.message.reply_text(loy_text, parse_mode="Markdown", reply_markup=loy_kb)
-    if chat_id in pending_app_return:
+    if completed_app_nonces > 0 or chat_id in pending_app_return:
         pending_app_return.discard(chat_id)
         await update.message.reply_text(
-            "✅ *Авторизация завершена!* Нажмите кнопку ниже, чтобы сразу открыть приложение 👇",
+            "✅ *Номер подтверждён, вход в приложение выполнен!*\n\n"
+            "Нажмите кнопку ниже (или ◀ *М. Эстетика* слева вверху), чтобы сразу открыть ваш кабинет 👇",
             parse_mode="Markdown",
             reply_markup=_app_return_inline_kb(),
         )

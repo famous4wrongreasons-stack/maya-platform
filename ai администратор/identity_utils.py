@@ -59,13 +59,26 @@ def normalize_tg_user(user: dict | None) -> dict:
 
 
 def session_tg_user(session: dict | None) -> dict | None:
-    """Собирает tg_user из web_session с фолбэком на display_name."""
+    """Собирает tg_user из web_session с фолбэком на phone_hash и display_name."""
     sess = session if isinstance(session, dict) else {}
     chat_id = sess.get("chat_id")
     try:
         chat_id = int(chat_id) if chat_id not in (None, "") else None
     except (TypeError, ValueError):
         chat_id = None
+    if not chat_id and sess.get("phone_hash"):
+        try:
+            import database as _db_mod
+            with _db_mod._db() as _conn:
+                _r = _conn.execute(
+                    "SELECT telegram_chat_id FROM clients WHERE phone_hash = ? "
+                    "ORDER BY CASE WHEN telegram_chat_id > 0 THEN 0 ELSE 1 END, id DESC LIMIT 1",
+                    (str(sess["phone_hash"]),),
+                ).fetchone()
+                if _r and _r["telegram_chat_id"]:
+                    chat_id = int(_r["telegram_chat_id"])
+        except Exception:
+            chat_id = None
     if not chat_id:
         return None
 

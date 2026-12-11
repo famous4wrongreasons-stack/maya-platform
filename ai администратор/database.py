@@ -985,7 +985,8 @@ def find_client_by_phone(phone: str) -> dict | None:
         return None
     with _db() as conn:
         row = conn.execute(
-            "SELECT * FROM clients WHERE phone_hash = ? LIMIT 1",
+            "SELECT * FROM clients WHERE phone_hash = ? "
+            "ORDER BY CASE WHEN telegram_chat_id > 0 THEN 0 ELSE 1 END, id DESC LIMIT 1",
             (phone_hash,),
         ).fetchone()
         return _client_row_to_dict(row) if row else None
@@ -1162,8 +1163,12 @@ def _applogin_ensure(conn):
     conn.execute(
         "CREATE TABLE IF NOT EXISTS applogin_nonces ("
         " nonce TEXT PRIMARY KEY, created_at TEXT, chat_id INTEGER,"
-        " token TEXT, consumed INTEGER DEFAULT 0)"
+        " token TEXT, pending_token TEXT, consumed INTEGER DEFAULT 0)"
     )
+    try:
+        conn.execute("ALTER TABLE applogin_nonces ADD COLUMN pending_token TEXT")
+    except Exception:
+        pass
 
 
 def applogin_create(nonce: str):
@@ -1171,31 +1176,58 @@ def applogin_create(nonce: str):
         _applogin_ensure(conn)
         conn.execute(
             "INSERT OR REPLACE INTO applogin_nonces "
-            "(nonce, created_at, chat_id, token, consumed) VALUES (?, ?, NULL, NULL, 0)",
+            "(nonce, created_at, chat_id, token, pending_token, consumed) VALUES (?, ?, NULL, NULL, NULL, 0)",
             (nonce, datetime.now().isoformat(timespec="seconds")),
         )
 
 
 def applogin_authorize(nonce: str, chat_id: int, token: str) -> bool:
-    """Бот подтвердил вход: привязывает chat_id+сессию к свежему неиспользованному nonce."""
+    """Бот подтвердил вход (и телефон уже известен): сразу открывает токен для приложения."""
     fresh = (datetime.now() - timedelta(minutes=10)).isoformat(timespec="seconds")
     with _db() as conn:
         _applogin_ensure(conn)
         cur = conn.execute(
-            "UPDATE applogin_nonces SET chat_id = ?, token = ? "
+            "UPDATE applogin_nonces SET chat_id = ?, token = ?, pending_token = NULL "
             "WHERE nonce = ? AND consumed = 0 AND token IS NULL AND created_at >= ?",
             (int(chat_id), token, nonce, fresh),
         )
         return cur.rowcount > 0
 
 
+def applogin_set_awaiting_phone(nonce: str, chat_id: int, pending_token: str) -> bool:
+    """Вход начат в Telegram, но номер ещё не передан: держим токен в pending_token до кнопки контакта."""
+    fresh = (datetime.now() - timedelta(minutes=10)).isoformat(timespec="seconds")
+    with _db() as conn:
+        _applogin_ensure(conn)
+        cur = conn.execute(
+            "UPDATE applogin_nonces SET chat_id = ?, pending_token = ? "
+            "WHERE nonce = ? AND consumed = 0 AND token IS NULL AND created_at >= ?",
+            (int(chat_id), pending_token, nonce, fresh),
+        )
+        return cur.rowcount > 0
+
+
+def applogin_complete_pending_for_chat(chat_id: int) -> int:
+    """Переводит все ожидающие номера входы этого Telegram-аккаунта в статус ready."""
+    fresh = (datetime.now() - timedelta(minutes=10)).isoformat(timespec="seconds")
+    with _db() as conn:
+        _applogin_ensure(conn)
+        cur = conn.execute(
+            "UPDATE applogin_nonces SET token = pending_token, pending_token = NULL "
+            "WHERE chat_id = ? AND consumed = 0 AND token IS NULL "
+            "AND pending_token IS NOT NULL AND created_at >= ?",
+            (int(chat_id), fresh),
+        )
+        return int(cur.rowcount or 0)
+
+
 def applogin_poll(nonce: str) -> dict:
-    """Опрос из приложения. status: pending | ready(+token,chat_id) | expired. ready — один раз."""
+    """Опрос из приложения. status: pending | awaiting_phone | ready(+token,chat_id) | expired."""
     fresh = (datetime.now() - timedelta(minutes=10)).isoformat(timespec="seconds")
     with _db() as conn:
         _applogin_ensure(conn)
         row = conn.execute(
-            "SELECT chat_id, token, consumed, created_at FROM applogin_nonces WHERE nonce = ?",
+            "SELECT chat_id, token, pending_token, consumed, created_at FROM applogin_nonces WHERE nonce = ?",
             (nonce,),
         ).fetchone()
         if not row or row["created_at"] < fresh or row["consumed"]:
@@ -1203,6 +1235,8 @@ def applogin_poll(nonce: str) -> dict:
         if row["token"]:
             conn.execute("UPDATE applogin_nonces SET consumed = 1 WHERE nonce = ?", (nonce,))
             return {"status": "ready", "token": row["token"], "chat_id": row["chat_id"]}
+        if row["pending_token"]:
+            return {"status": "awaiting_phone", "chat_id": row["chat_id"]}
         return {"status": "pending"}
 
 

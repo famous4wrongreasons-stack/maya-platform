@@ -2160,7 +2160,7 @@ a {
   flex-shrink: 0;
 }
 
-/* ─── Нижнее меню в точности как в старом приложении (капсула AuroraTab), но с фирменным салатовым выделением #DFFF00 ─ */
+/* ─── Нижнее меню: чёрная капсула + жидкий салатовый метабол #DFFF00 как на видео ─── */
 
 .bottom-bar-wrap {
   position: absolute;
@@ -2168,68 +2168,116 @@ a {
   right: 14px;
   bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)));
   z-index: 30;
-  background: var(--nav-bg);
-  border: 1px solid rgba(36, 36, 36, 0.12);
-  border-radius: 22px;
-  box-shadow: 0 10px 28px rgba(20, 20, 20, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.34);
-  backdrop-filter: blur(22px) saturate(140%);
-  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  background: #111113;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 999px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   padding: 5px;
+  overflow: hidden;
+  -webkit-transform: translateZ(0);
+  transform: translateZ(0);
 }
 
 .app-shell.kbd-open .bottom-bar-wrap {
   display: none;
 }
 
+.nav-goo-svg {
+  position: absolute;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+/* Салатовый отсвет по нижнему бортику чёрной капсулы (как на видео) */
+.nav-rim-track {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.nav-rim-glow {
+  position: absolute;
+  left: 0;
+  bottom: -8px;
+  width: calc(100% / var(--nav-cols, 4));
+  height: 18px;
+  background: radial-gradient(ellipse at 50% 100%, rgba(223, 255, 0, 0.90) 0%, rgba(223, 255, 0, 0) 72%);
+  filter: blur(4px);
+  -webkit-filter: blur(4px);
+  opacity: 0.44;
+  will-change: transform, opacity;
+  pointer-events: none;
+}
+
 .bottom-nav {
   position: relative;
+  z-index: 2;
   display: grid;
   grid-template-columns: repeat(var(--nav-cols, 4), minmax(0, 1fr));
   align-items: center;
 }
 
-.nav-active-pill {
+/* Жидкий gooey-слой с двумя блобами (head + tail), растягивающимися каплей при переходе */
+.nav-goo-track {
+  position: absolute;
+  inset: 5px;
+  pointer-events: none;
+  z-index: 1;
+  filter: url(#me-nav-goo);
+  -webkit-filter: url(#me-nav-goo);
+}
+
+.nav-blob {
   position: absolute;
   top: 0;
   bottom: 0;
   left: 0;
   width: calc(100% / var(--nav-cols, 4));
-  border-radius: 17px;
-  background: var(--accent);
-  border: 1px solid rgba(20, 20, 20, 0.12);
-  box-shadow: 0 3px 10px rgba(20, 20, 20, 0.10);
-  transform: translate3d(calc(var(--active-idx, 0) * 100%), 0, 0);
-  transition: transform 0.36s cubic-bezier(0.32, 0.72, 0, 1);
-  pointer-events: none;
-  z-index: 0;
+  border-radius: 999px;
+  background: #DFFF00;
+  will-change: transform;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  transform-origin: 50% 50%;
+}
+
+@keyframes meNavIconPop {
+  0% { transform: scale(1); }
+  34% { transform: scale(0.85); }
+  70% { transform: scale(1.14); }
+  100% { transform: scale(1); }
 }
 
 .nav-tab {
   position: relative;
-  z-index: 1;
-  height: 40px;
+  z-index: 2;
+  height: 42px;
   padding: 2px;
-  border-radius: 17px;
+  border-radius: 999px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 3px;
-  color: rgba(36, 36, 36, 0.58);
-  transition: color 0.18s ease, transform 0.14s ease;
-}
-
-.nav-tab:active {
-  transform: scale(0.95);
+  color: rgba(244, 240, 235, 0.72);
+  -webkit-tap-highlight-color: transparent;
 }
 
 .nav-tab svg {
   width: 20px;
   height: 20px;
   stroke: currentColor;
-  stroke-width: 1.6;
+  stroke-width: 1.65;
   fill: none;
   flex-shrink: 0;
+}
+
+.nav-tab.is-popping svg {
+  animation: meNavIconPop 0.42s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .nav-tab-label {
@@ -2243,11 +2291,95 @@ a {
 }
 
 .nav-tab.active {
-  color: var(--accent-ink);
+  color: #111113;
 }
 
 .nav-tab.active .nav-tab-label {
   font-weight: 600;
+}
+
+/* ─── Вход по номеру телефона и подтверждение номера в 1 касание ────────────── */
+
+.auth-or-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 14px 4px;
+}
+
+.auth-or-divider::before,
+.auth-or-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line-strong);
+}
+
+.auth-or-text {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--ink-dim);
+  white-space: nowrap;
+}
+
+.phone-auth-card {
+  border-radius: 22px;
+  background: rgba(255, 255, 255, 0.36);
+  border: 1px solid var(--line-strong);
+  padding: 16px 17px;
+  margin-bottom: 14px;
+}
+
+.phone-input-row {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.phone-field-pill {
+  width: 100%;
+  min-height: 48px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: rgba(255, 255, 255, 0.68);
+  padding: 0 18px;
+  font-family: var(--font-mono);
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--ink-strong);
+  text-align: center;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.phone-field-pill:focus {
+  border-color: var(--ink-strong);
+  background: rgba(255, 255, 255, 0.90);
+}
+
+.phone-code-pill {
+  letter-spacing: 0.34em;
+  font-size: 19px;
+  font-weight: 600;
+}
+
+@keyframes meAwaitPulse {
+  0%, 100% { transform: scale(0.92); opacity: 0.65; }
+  50% { transform: scale(1.18); opacity: 1; }
+}
+
+.awaiting-pulse-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: #141414;
+  box-shadow: 0 0 0 4px rgba(223, 255, 0, 0.85);
+  animation: meAwaitPulse 1.3s ease-in-out infinite;
+  margin-right: 7px;
+  vertical-align: middle;
 }
 
 /* ─── Скрытая установка, контакты, шторки и состояния ──────────────────────── */

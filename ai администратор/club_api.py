@@ -283,6 +283,130 @@ def _verify_branch(yc, payload: dict | None = None) -> web.Response | None:
     return None
 
 
+def _synthetic_phone_chat_id(phone_hash: str) -> int:
+    """Детерминированный отрицательный ID для клиентов, вошедших по номеру телефона без Telegram."""
+    raw = str(phone_hash or "").strip()
+    try:
+        suffix = int(raw[:10], 16) if raw else 1
+    except ValueError:
+        suffix = 1
+    return -(1_000_000_000_000 + suffix)
+
+
+_PHONE_SEND_HITS: dict[str, list[float]] = {}
+_PHONE_CHECK_HITS: dict[str, list[float]] = {}
+
+
+def _club_rate_ok(bucket: dict[str, list[float]], key: str, limit: int, window_sec: float = 600.0) -> bool:
+    import time as _t
+    now_ts = _t.time()
+    arr = [ts for ts in bucket.get(key, []) if now_ts - ts < window_sec]
+    if len(arr) >= limit:
+        bucket[key] = arr
+        return False
+    arr.append(now_ts)
+    bucket[key] = arr
+    if len(bucket) > 2048:
+        for k in [k for k, v in bucket.items() if not v or (now_ts - v[-1]) >= window_sec]:
+            bucket.pop(k, None)
+    return True
+
+
+def _yc_send_phone_code_sync(yc, norm_phone: str) -> tuple[bool, str]:
+    """Отправляет 4-значный код подтверждения через YClients book_code/503759."""
+    if hasattr(yc, "send_phone_code"):
+        ok = bool(yc.send_phone_code(norm_phone))
+        return (ok, "" if ok else "Не удалось отправить код. Попробуйте через Telegram.")
+    try:
+        import requests as _req
+        base_url = getattr(yc, "base_url", "https://api.yclients.com/api/v1")
+        headers = getattr(yc, "headers", {})
+        resp = _req.post(f"{base_url}/book_code/{CLUB_COMPANY_ID}", headers=headers, json={"phone": norm_phone}, timeout=12)
+        data = resp.json() if resp.text else {}
+        if data.get("success"):
+            return True, ""
+        meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+        msg = str(meta.get("message") or "Не удалось отправить SMS-код. Войдите через Telegram.")
+        return False, msg
+    except Exception as exc:
+        logger.warning("YClients book_code failed: %s", exc)
+        return False, "Не удалось отправить код. Войдите в 1 касание через Telegram."
+
+
+def _yc_verify_phone_code_sync(yc, norm_phone: str, code: str) -> tuple[bool, str, str]:
+    """Проверяет SMS-код через YClients /user/auth. Возвращает (ok, yc_name, err_code)."""
+    if hasattr(yc, "verify_phone_code"):
+        ok, nm = yc.verify_phone_code(norm_phone, code)
+        return (bool(ok), str(nm or ""), "" if ok else "wrong_code")
+    try:
+        import requests as _req
+        base_url = getattr(yc, "base_url", "https://api.yclients.com/api/v1")
+        headers = getattr(yc, "headers", {})
+        resp = _req.post(f"{base_url}/user/auth", headers=headers, json={"phone": norm_phone, "code": code}, timeout=12)
+        data = resp.json() if resp.text else {}
+        if data.get("success"):
+            nm = str(((data.get("data") or {}).get("name") or "")).strip()
+            return True, nm, ""
+        return False, "", "wrong_code"
+    except Exception as exc:
+        logger.warning("YClients user/auth failed: %s", exc)
+        return False, "", "verify_failed"
+
+
+def _autofill_staff_phone_from_yc_sync(yc, staff_id: int) -> str:
+    """Если в карточке сотрудника YClients указан телефон — возвращает 7XXXXXXXXXX."""
+    if not staff_id or not hasattr(yc, "_get"):
+        return ""
+    try:
+        raw = yc._get(f"company/{CLUB_COMPANY_ID}/staff")
+        rows = raw.get("data", []) if isinstance(raw, dict) else []
+        for st in rows:
+            if int(st.get("id") or 0) == int(staff_id):
+                cand = (
+                    ((st.get("user") or {}).get("phone") if isinstance(st.get("user"), dict) else "")
+                    or st.get("phone")
+                    or ""
+                )
+                digits = _normalize_phone_digits(str(cand))
+                if len(digits) == 11 and digits.startswith("7"):
+                    return digits
+                break
+    except Exception as exc:
+        logger.debug("staff phone lookup skipped: %s", exc)
+    return ""
+
+
+def _match_bound_staff_chat_by_phone_sync(yc, norm_phone: str) -> int | None:
+    """Если подтверждённый телефон совпадает с телефоном привязанного мастера в YClients — возвращает его chat_id."""
+    pkey = _phone_key(norm_phone)
+    if not pkey or not hasattr(yc, "_get"):
+        return None
+    try:
+        raw = yc._get(f"company/{CLUB_COMPANY_ID}/staff")
+        rows = raw.get("data", []) if isinstance(raw, dict) else []
+        for st in rows:
+            sid = int(st.get("id") or 0)
+            if sid not in CLUB_MASTER_BY_ID:
+                continue
+            cand = (
+                ((st.get("user") or {}).get("phone") if isinstance(st.get("user"), dict) else "")
+                or st.get("phone")
+                or ""
+            )
+            if _phone_key(str(cand)) == pkey:
+                with database._db() as conn:
+                    r = conn.execute(
+                        "SELECT telegram_chat_id FROM masters_telegram "
+                        "WHERE yclients_staff_id = ? AND is_active = 1 AND telegram_chat_id IS NOT NULL LIMIT 1",
+                        (sid,),
+                    ).fetchone()
+                    if r and r["telegram_chat_id"]:
+                        return int(r["telegram_chat_id"])
+    except Exception:
+        pass
+    return None
+
+
 def resolve_club_identity(
     request: web.Request,
     body: dict,
@@ -300,9 +424,20 @@ def resolve_club_identity(
         if not sess:
             return None
         raw_cid = sess.get("chat_id")
-        if not raw_cid:
+        if raw_cid:
+            chat_id = int(raw_cid)
+        elif sess.get("phone_hash"):
+            ph = str(sess["phone_hash"]).strip()
+            with database._db() as conn:
+                row = conn.execute(
+                    "SELECT telegram_chat_id FROM clients WHERE phone_hash = ? "
+                    "ORDER BY CASE WHEN telegram_chat_id > 0 THEN 0 ELSE 1 END, id DESC LIMIT 1",
+                    (ph,),
+                ).fetchone()
+                if row and row["telegram_chat_id"]:
+                    chat_id = int(row["telegram_chat_id"])
+        if not chat_id:
             return None
-        chat_id = int(raw_cid)
         display_name = (
             sess.get("display_name")
             or sess.get("tg_first_name")
@@ -1146,6 +1281,131 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
+
+        mode = str(body.get("mode") or "telegram").strip().lower()
+        client_ip = (
+            (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+            or getattr(request, "remote", "")
+            or "local"
+        )
+
+        # ── Прямой вход / подтверждение по номеру телефона и SMS-коду YClients ──
+        if mode == "phone_start":
+            norm = _normalize_phone_digits(str(body.get("phone") or ""))
+            if len(norm) != 11 or not norm.startswith("7"):
+                return _json_response(
+                    {"ok": False, "error": "bad_phone", "message": "Введите корректный российский номер (+7 9XX XXX-XX-XX)."},
+                    status=400,
+                )
+            if not _club_rate_ok(_PHONE_SEND_HITS, f"ip:{client_ip}", 8) or not _club_rate_ok(_PHONE_SEND_HITS, f"ph:{norm}", 4):
+                return _json_response(
+                    {"ok": False, "error": "rate_limited", "message": "Код уже отправлялся недавно. Подождите пару минут или войдите через Telegram."},
+                    status=429,
+                )
+            sent_ok, err_msg = await asyncio.to_thread(_yc_send_phone_code_sync, yc, norm)
+            if not sent_ok:
+                return _json_response(
+                    {"ok": False, "error": "sms_send_failed", "message": err_msg},
+                    status=400,
+                )
+            return _json_response({
+                "ok": True,
+                "mode": "phone_start",
+                "mask": _mask_phone(norm),
+            })
+
+        if mode in ("phone_verify", "phone_link"):
+            norm = _normalize_phone_digits(str(body.get("phone") or ""))
+            code = "".join(ch for ch in str(body.get("code") or "") if ch.isdigit())
+            if len(norm) != 11 or not norm.startswith("7") or len(code) < 4:
+                return _json_response(
+                    {"ok": False, "error": "bad_input", "message": "Проверьте номер телефона и 4-значный код из сообщения."},
+                    status=400,
+                )
+            if not _club_rate_ok(_PHONE_CHECK_HITS, f"chk:{norm}", 6):
+                return _json_response(
+                    {"ok": False, "error": "rate_limited", "message": "Слишком много попыток ввода кода. Подождите несколько минут."},
+                    status=429,
+                )
+            ident_existing = None
+            if mode == "phone_link":
+                ident_existing = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+                if not ident_existing:
+                    return _json_response(
+                        {"ok": False, "error": "unauthorized", "message": "Сессия истекла. Войдите заново."},
+                        status=401,
+                    )
+
+            ver_ok, yc_auth_name, ver_err = await asyncio.to_thread(_yc_verify_phone_code_sync, yc, norm, code)
+            if not ver_ok:
+                msg = "Неверный код подтверждения. Проверьте цифры и попробуйте снова." if ver_err == "wrong_code" else "Не удалось проверить код. Повторите попытку."
+                return _json_response({"ok": False, "error": ver_err or "wrong_code", "message": msg}, status=400)
+
+            yc_card_name = ""
+            try:
+                _, yc_card, _ = await asyncio.to_thread(_resolve_yc_client_cards, yc, norm)
+                yc_card_name = str((yc_card or {}).get("name") or "").strip()
+            except Exception:
+                yc_card_name = ""
+
+            if mode == "phone_link" and ident_existing:
+                target_chat_id = int(ident_existing["chat_id"])
+                cid = ident_existing["client_id"] or database.get_or_create_client(target_chat_id)
+                cur_client = database.get_client(target_chat_id) or {}
+                final_name = cur_client.get("name") or yc_card_name or yc_auth_name or ident_existing["display_name"]
+                database.update_client(cid, name=final_name or None, phone=norm)
+                if not database.has_valid_consent(cid):
+                    database.save_consent(cid, True, source="club_phone_link")
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(loyalty.lazy_backfill_for_client, cid, norm)
+                return _json_response({
+                    "ok": True,
+                    "mode": "phone_link",
+                    "phone_linked": True,
+                    "phone_masked": _mask_phone(norm),
+                })
+
+            # mode == "phone_verify": прямой вход в приложение по подтверждённому номеру
+            ph_hash = pii_crypto.hash_phone(norm)
+            matched_client = database.find_client_by_phone(norm)
+            target_chat_id: int | None = None
+            if matched_client and matched_client.get("telegram_chat_id"):
+                target_chat_id = int(matched_client["telegram_chat_id"])
+            if not target_chat_id:
+                target_chat_id = await asyncio.to_thread(_match_bound_staff_chat_by_phone_sync, yc, norm)
+            if not target_chat_id:
+                target_chat_id = _synthetic_phone_chat_id(ph_hash)
+
+            cid = database.get_or_create_client(target_chat_id)
+            cur_client = database.get_client(target_chat_id) or {}
+            final_name = yc_card_name or cur_client.get("name") or yc_auth_name or "Гость"
+            database.update_client(cid, name=final_name, phone=norm)
+            if not database.has_valid_consent(cid):
+                database.save_consent(cid, True, source="club_phone_login")
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(loyalty.lazy_backfill_for_client, cid, norm)
+
+            is_staff = bool(
+                target_chat_id in _founder_ids()
+                or database.get_master_by_chat_id(target_chat_id)
+            )
+            new_token = secrets.token_urlsafe(32)
+            database.create_web_session(
+                new_token,
+                phone_hash=ph_hash,
+                chat_id=target_chat_id,
+                display_name=final_name,
+                subject_kind="staff" if is_staff else "client",
+                ttl_days=30,
+            )
+            return _json_response({
+                "ok": True,
+                "mode": "phone_verify",
+                "token": new_token,
+                "phone_linked": True,
+                "phone_masked": _mask_phone(norm),
+            })
+
         raw_nonce = str(body.get("nonce") or "").strip()
         if raw_nonce:
             if not _NONCE_RE.fullmatch(raw_nonce):
@@ -1202,15 +1462,26 @@ def register_club_routes(
             ident["client_id"] = cid
             ident["consent_given"] = True
 
+        # Для мастеров и руководителя автоматически подтягиваем номер из карточки сотрудника YClients, если в БД его ещё нет
+        if ident["role"] in ("master", "owner") and not ident["phone_linked"] and ident["staff_id"]:
+            st_phone = await asyncio.to_thread(_autofill_staff_phone_from_yc_sync, yc, int(ident["staff_id"]))
+            if st_phone:
+                cid = ident["client_id"] or database.get_or_create_client(ident["chat_id"])
+                database.update_client(cid, name=ident["display_name"] or None, phone=st_phone)
+                ident["client_id"] = cid
+                ident["phone"] = st_phone
+                ident["phone_linked"] = True
+                ident["phone_masked"] = _mask_phone(st_phone)
+
         yc_client_id: int | None = None
         yc_client_ids: list[int] = []
-        if ident["role"] == "guest" and ident["phone_linked"]:
+        if ident["phone_linked"]:
             try:
                 yc_client_id, yc_card, yc_client_ids = await asyncio.to_thread(
                     _resolve_yc_client_cards, yc, ident["phone"]
                 )
                 yc_name = str((yc_card or {}).get("name") or "").strip()
-                if yc_name:
+                if yc_name and ident["role"] == "guest":
                     ident["display_name"] = yc_name
                     if ident["client_id"]:
                         try:
