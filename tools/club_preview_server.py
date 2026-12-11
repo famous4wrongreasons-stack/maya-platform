@@ -636,6 +636,13 @@ PREVIEW_HTML = """<!DOCTYPE html>
       <a class="bench-btn" data-p="ilya" href="/preview/?as=ilya">Мастер · Илья 60%</a>
       <a class="bench-btn" data-p="alexey" href="/preview/?as=alexey">Мастер · Алексей 50%</a>
       <a class="bench-btn" data-p="owner" href="/preview/?as=owner">Руководитель · Стас</a>
+      <select id="size-preset" style="background:#000;color:#F4F0EB;border:1px solid rgba(244,240,235,0.22);padding:7px 9px;font-family:inherit;font-size:11px;">
+        <option value="440x956">iPhone 17 Pro Max (440×956)</option>
+        <option value="393x852">iPhone 16 / 17 (393×852)</option>
+        <option value="412x915">Android Ultra (412×915)</option>
+        <option value="375x812">iPhone mini (375×812)</option>
+        <option value="320x568">iPhone SE (320×568)</option>
+      </select>
       <a class="bench-btn" href="https://malesthetic.pro/" target="_blank" rel="noopener noreferrer">Главный сайт ↗</a>
     </div>
   </div>
@@ -671,6 +678,19 @@ PREVIEW_HTML = """<!DOCTYPE html>
       if (el.getAttribute('data-p') === asRole) el.classList.add('is-active');
     });
     const frame = document.getElementById('pwa-frame');
+    const phoneBox = document.querySelector('.phone-frame');
+    const sizeSelect = document.getElementById('size-preset');
+    function applyPhoneSize(val) {
+      const [w, h] = String(val || '440x956').split('x').map(Number);
+      if (phoneBox && w && h) {
+        phoneBox.style.width = w + 'px';
+        phoneBox.style.height = Math.min(h, Math.max(560, window.innerHeight - 150)) + 'px';
+      }
+    }
+    if (sizeSelect) {
+      applyPhoneSize(sizeSelect.value);
+      sizeSelect.addEventListener('change', () => applyPhoneSize(sizeSelect.value));
+    }
     frame.src = asRole === 'browser' ? '/app/' : ('/app/?__preview_standalone=' + encodeURIComponent(asRole));
 
     if (asRole === 'login') {

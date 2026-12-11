@@ -36,6 +36,7 @@
     ],
     owner: [
       { id: 'overview', label: 'Обзор', icon: 'chart' },
+      { id: 'schedule', label: 'Расписание', icon: 'clock' },
       { id: 'salaries', label: 'Зарплаты', icon: 'ruble' },
       { id: 'shifts', label: 'Смены', icon: 'shifts' },
     ],
@@ -279,6 +280,7 @@
     // Мастер: расписание и досье
     masterSchedule: {
       date: todayMoscowISO(),
+      staffId: null,
       loading: false,
       error: '',
       data: null,
@@ -582,7 +584,7 @@
       const orderType = params.get('order_type');
       const orderId = params.get('order_id');
 
-      if (me.role === 'master' && urlTab === 'schedule') {
+      if ((me.role === 'master' || me.role === 'owner') && urlTab === 'schedule') {
         state.activeTab = 'schedule';
         if (urlDate && /^\d{4}-\d{2}-\d{2}$/.test(urlDate)) {
           state.masterSchedule.date = urlDate;
@@ -671,6 +673,12 @@
     } else if (role === 'owner') {
       if (tabId === 'overview') {
         loadOwnerOverview();
+      } else if (tabId === 'schedule') {
+        if (!state.masterSchedule.staffId && state.me && state.me.staff_id) {
+          state.masterSchedule.staffId = Number(state.me.staff_id);
+        }
+        loadMasterSchedule();
+        syncMasterPushStatus();
       } else if (tabId === 'salaries') {
         loadOwnerSalaries();
       } else if (tabId === 'shifts') {
@@ -1277,13 +1285,18 @@
 
   // ─── Сценарии МАСТЕРА: Расписание, Досье + Заметка, Зарплата, Push ────────
 
-  async function loadMasterSchedule(newDate) {
+  async function loadMasterSchedule(newDate, newStaffId) {
     if (newDate) state.masterSchedule.date = newDate;
+    if (newStaffId) state.masterSchedule.staffId = Number(newStaffId);
     state.masterSchedule.loading = true;
     state.masterSchedule.error = '';
     render();
     try {
-      const res = await api('schedule', { date: state.masterSchedule.date });
+      const payload = { date: state.masterSchedule.date };
+      if (state.me && state.me.role === 'owner' && state.masterSchedule.staffId) {
+        payload.staff_id = Number(state.masterSchedule.staffId);
+      }
+      const res = await api('schedule', payload);
       state.masterSchedule.data = res;
     } catch (err) {
       state.masterSchedule.error = err.message || 'Не удалось загрузить расписание из YClients.';
@@ -1439,7 +1452,7 @@
     render();
     try {
       let endpoint = '';
-      const reg = await navigator.serviceWorker.getRegistration('/club/');
+      const reg = await navigator.serviceWorker.getRegistration('/app/');
       const sub = reg && reg.pushManager ? await reg.pushManager.getSubscription() : null;
       if (sub) {
         endpoint = sub.endpoint || '';
@@ -2284,21 +2297,57 @@
 
   // ─── КАБИНЕТ МАСТЕРА: Расписание, Зарплата, Уведомления ───────────────────
 
+  const OWNER_SCHEDULE_STAFF_LIST = [
+    { id: 1461615, short: 'Моё · Стас' },
+    { id: 1460233, short: 'Илья' },
+    { id: 1461618, short: 'Алексей' },
+    { id: 1461621, short: 'Максим' },
+    { id: 3278920, short: 'Александр' },
+  ];
+
   function renderMasterScheduleTab() {
     const ms = state.masterSchedule;
-    const today = todayMoscowISO();
+    const isOwner = Boolean(state.me && state.me.role === 'owner');
+    const ownSid = Number((state.me && state.me.staff_id) || 1461615);
+    const activeSid = isOwner ? Number(ms.staffId || ownSid) : ownSid;
+    const today = (state.me && state.me.salon && state.me.salon.today) || todayMoscowISO();
     const stripDates = [];
     for (let i = -1; i <= 5; i++) stripDates.push(addDaysISO(today, i));
     if (!stripDates.includes(ms.date)) stripDates.unshift(ms.date);
 
-    // Главный экран мастера: расписание на сегодня + быстрый переход к личной зарплате
+    let topCard = '';
+    if (isOwner) {
+      const mp = state.masterPush;
+      const pushBtn = mp.subscribed
+        ? '<button type="button" class="btn btn-surface btn-sm" data-act="disable-push" ' + (mp.busy ? 'disabled' : '') + '>Push вкл · Откл.</button>'
+        : '<button type="button" class="btn btn-accent btn-sm" data-act="enable-push" ' + (mp.busy ? 'disabled' : '') + '>' + (mp.busy ? '…' : 'Включить push') + '</button>';
+      topCard =
+        '<div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 13px;margin-bottom:10px;">' +
+        '<div><div class="eyebrow" style="margin-bottom:2px;">Руководитель · Мастер</div>' +
+        '<div style="font-size:13px;">' + (mp.subscribed ? 'Push о ваших записях активны' : 'Уведомления о ваших личных записях') + '</div></div>' +
+        pushBtn +
+        '</div>' +
+        (mp.error ? '<div class="banner banner-error">' + esc(mp.error) + '</div>' : '') +
+        (mp.info ? '<div class="banner banner-accent">' + esc(mp.info) + '</div>' : '') +
+        '<div class="date-strip" style="margin-bottom:10px;">' +
+        OWNER_SCHEDULE_STAFF_LIST.map((st) =>
+          '<button type="button" class="seg-tab ' + (activeSid === st.id ? 'active' : '') + '" style="flex:0 0 auto;" data-act="owner-sched-staff" data-sid="' + st.id + '">' +
+          esc(st.short) +
+          '</button>'
+        ).join('') +
+        '</div>';
+    } else {
+      topCard =
+        '<div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 13px;">' +
+        '<div><div class="eyebrow" style="margin-bottom:2px;">Четверговые выплаты</div><div style="font-size:13px;">Расчёт начислений и текущий цикл</div></div>' +
+        '<button type="button" class="btn btn-accent btn-sm" data-act="go-tab" data-tab="salary">Зарплата →</button>' +
+        '</div>';
+    }
+
     let html =
-      '<div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 13px;">' +
-      '<div><div class="eyebrow" style="margin-bottom:2px;">Четверговые выплаты</div><div style="font-size:13px;">Расчёт начислений и текущий цикл</div></div>' +
-      '<button type="button" class="btn btn-accent btn-sm" data-act="go-tab" data-tab="salary">Зарплата →</button>' +
-      '</div>' +
+      topCard +
       '<div class="section-head-row">' +
-      '<h2 class="section-label">Расписание · ' + esc(fmtDateHuman(ms.date)) + '</h2>' +
+      '<h2 class="section-label">' + (isOwner && activeSid === ownSid ? 'Моё расписание · ' : 'Расписание · ') + esc(fmtDateHuman(ms.date)) + '</h2>' +
       '<input type="date" id="master-date-picker" class="input mono" style="width:auto;padding:5px 8px;font-size:11px;" value="' + esc(ms.date) + '">' +
       '</div>' +
       '<div class="date-strip">';
@@ -2456,6 +2505,10 @@
   function renderOwnerOverviewTab() {
     const ov = state.ownerOverview;
     let html =
+      '<div class="card-subtle" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 13px;margin-bottom:12px;">' +
+      '<div><div class="eyebrow" style="margin-bottom:2px;">Личный приём · Стас Мосин</div><div style="font-size:13px;">Ваши записи клиентов и досье на сегодня</div></div>' +
+      '<button type="button" class="btn btn-accent btn-sm" data-act="go-tab" data-tab="schedule">Расписание →</button>' +
+      '</div>' +
       '<div class="seg-tabs">' +
       '<button type="button" class="seg-tab ' + (ov.period === 'day' ? 'active' : '') + '" data-act="owner-period" data-period="day">День</button>' +
       '<button type="button" class="seg-tab ' + (ov.period === 'week' ? 'active' : '') + '" data-act="owner-period" data-period="week">Неделя (Пн–Вс)</button>' +
@@ -2843,11 +2896,12 @@
       else mainInner = renderMasterNotificationsTab();
     } else if (role === 'owner') {
       if (state.activeTab === 'overview') mainInner = renderOwnerOverviewTab();
+      else if (state.activeTab === 'schedule') mainInner = renderMasterScheduleTab();
       else if (state.activeTab === 'salaries') mainInner = renderOwnerSalariesTab();
       else mainInner = renderOwnerShiftsTab();
     }
 
-    let navHTML = '<nav class="bottom-nav" aria-label="Основная навигация">';
+    let navHTML = '<nav class="bottom-nav" style="--nav-cols:' + tabs.length + ';" aria-label="Основная навигация">';
     for (const t of tabs) {
       const act = t.id === state.activeTab ? 'active' : '';
       navHTML +=
@@ -3054,6 +3108,8 @@
       loadChatMessages(false);
     } else if (act === 'master-date') {
       loadMasterSchedule(btn.getAttribute('data-date'));
+    } else if (act === 'owner-sched-staff') {
+      loadMasterSchedule(null, Number(btn.getAttribute('data-sid')));
     } else if (act === 'reload-master-schedule') {
       loadMasterSchedule();
     } else if (act === 'open-dossier') {
@@ -3169,19 +3225,43 @@
 
   let baseFullHeight = window.innerHeight || document.documentElement.clientHeight || 0;
 
+  function isTextEntryFocused() {
+    const el = document.activeElement;
+    if (!el) return false;
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA') return true;
+    if (tag === 'INPUT') {
+      const tp = String(el.type || 'text').toLowerCase();
+      return !['button', 'submit', 'reset', 'checkbox', 'radio', 'range'].includes(tp);
+    }
+    return Boolean(el.isContentEditable);
+  }
+
   function syncViewportMetrics() {
+    const root = document.getElementById('app');
     const vv = window.visualViewport;
     const winH = window.innerHeight || document.documentElement.clientHeight || 0;
+    baseFullHeight = Math.max(baseFullHeight, winH, vv ? Math.round(vv.height) : 0);
+
     if (!vv) {
-      document.documentElement.style.setProperty('--club-vvh', winH + 'px');
+      if (root) root.classList.remove('kbd-active');
       return;
     }
+
     const vvH = Math.round(vv.height);
     const vvTop = Math.max(0, Math.round(vv.offsetTop || 0));
-    baseFullHeight = Math.max(baseFullHeight, winH);
-    const kbdNow = baseFullHeight - vvH > 120;
-    document.documentElement.style.setProperty('--club-vvh', (kbdNow ? vvH : Math.max(winH, vvH)) + 'px');
-    document.documentElement.style.setProperty('--club-vvt', (kbdNow ? vvTop : 0) + 'px');
+    // Включаем фиксированную подстройку высоты ТОЛЬКО при реально открытой клавиатуре в поле ввода,
+    // чтобы на iOS Home Screen (iPhone Pro Max viewport-fit=cover) оболочка inset:0 всегда шла от края до края без обрезки!
+    const kbdNow = isTextEntryFocused() && (baseFullHeight - vvH > 120);
+
+    if (kbdNow) {
+      document.documentElement.style.setProperty('--club-vvh', vvH + 'px');
+      document.documentElement.style.setProperty('--club-vvt', vvTop + 'px');
+    } else {
+      document.documentElement.style.removeProperty('--club-vvh');
+      document.documentElement.style.removeProperty('--club-vvt');
+    }
+    if (root) root.classList.toggle('kbd-active', kbdNow);
 
     if (kbdNow !== state.keyboardOpen) {
       state.keyboardOpen = kbdNow;
@@ -3197,8 +3277,16 @@
     window.visualViewport.addEventListener('scroll', syncViewportMetrics);
   }
   window.addEventListener('resize', () => {
-    baseFullHeight = window.innerHeight || 0;
+    if (!isTextEntryFocused()) {
+      baseFullHeight = Math.max(baseFullHeight, window.innerHeight || 0);
+    }
     syncViewportMetrics();
+  });
+  window.addEventListener('orientationchange', () => {
+    setTimeout(() => {
+      baseFullHeight = window.innerHeight || 0;
+      syncViewportMetrics();
+    }, 180);
   });
   document.addEventListener('focusin', (e) => {
     if (e.target && (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT')) {
@@ -3273,8 +3361,11 @@
     navigator.serviceWorker.register('/app/service-worker.js', { scope: '/app/' }).catch(() => null);
     navigator.serviceWorker.addEventListener('message', (event) => {
       const msg = event.data || {};
-      if (msg.type === 'CLUB_PUSH_OPEN_SCHEDULE' && state.me && state.me.role === 'master') {
+      if (msg.type === 'CLUB_PUSH_OPEN_SCHEDULE' && state.me && (state.me.role === 'master' || state.me.role === 'owner')) {
         state.activeTab = 'schedule';
+        if (state.me.role === 'owner' && state.me.staff_id) {
+          state.masterSchedule.staffId = Number(state.me.staff_id);
+        }
         loadMasterSchedule(msg.date || todayMoscowISO());
       }
     });
