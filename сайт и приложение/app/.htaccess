@@ -1,16 +1,24 @@
 # Закрытое мобильное приложение «Мужская Эстетика» (/app/)
-Options -Indexes
 DirectoryIndex index.html
 
 # Защита серверных конфигов и резервных копий от прямого доступа
-<Files "tg-config.php">
-    Require all denied
-</Files>
-<Files "tenant-config.php">
-    Require all denied
-</Files>
-<FilesMatch "\.(env|ini|log|conf|pem|sqlite|sqlite3|db|bak|sesstoken|py)$">
-    Require all denied
+<FilesMatch "^(tg-config|tenant-config)\.php$">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>
+<FilesMatch "(\.bak|\.pre-|\.(env|ini|log|conf|pem|sqlite|sqlite3|db|sesstoken|py)$)">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
 </FilesMatch>
 
 <IfModule mod_headers.c>
