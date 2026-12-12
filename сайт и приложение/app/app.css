@@ -1143,11 +1143,25 @@ html.ios-portrait-lock #app {
   flex: 1 0 108px;
   min-width: 108px;
   padding: 9px 6px;
+  border: 0;
   border-left: 1px solid var(--line);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   display: flex;
   align-items: center;
   gap: 7px;
   overflow: hidden;
+}
+
+.yc-col-head.is-editable {
+  cursor: pointer;
+  transition: background-color 0.16s ease;
+}
+
+.yc-col-head.is-editable:active {
+  background: rgba(24, 24, 24, 0.07);
 }
 
 .yc-col-head.single {
@@ -1381,8 +1395,11 @@ html.ios-portrait-lock #app {
   position: absolute;
   left: 4px;
   right: 4px;
+  width: calc(100% - 8px);
   border-radius: 8px;
-  border: 1px dashed rgba(36, 36, 36, 0.18);
+  border: 1px dashed rgba(36, 36, 36, 0.22);
+  background: rgba(255, 255, 255, 0.22);
+  padding: 0 4px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1390,9 +1407,21 @@ html.ios-portrait-lock #app {
   font-size: 8.5px;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--ink-faint);
-  pointer-events: none;
+  color: var(--ink-dim);
+  pointer-events: auto;
+  cursor: pointer;
   z-index: 2;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.yc-free-gap:active {
+  background: rgba(223, 255, 0, 0.42);
+  border-color: rgba(24, 24, 24, 0.45);
+  color: var(--ink-strong);
+}
+
+.yc-col-track:not(.off-day) {
+  cursor: cell;
 }
 
 .yc-now-line {

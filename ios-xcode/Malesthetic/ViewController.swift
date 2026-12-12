@@ -172,7 +172,8 @@ final class ViewController: UIViewController, WKScriptMessageHandler, WKNavigati
         let scheme = (url.scheme ?? "").lowercased()
 
         // Системные звонки, мессенджеры и карты открываем в нативных приложениях iOS
-        if ["tel", "mailto", "sms", "tg", "whatsapp", "yandexmaps", "dgis"].contains(scheme) {
+        if !["http", "https", "about", "blob", "data", "javascript", "file"].contains(scheme), !scheme.isEmpty {
+            // Любые внешние схемы (tel:, tg:, whatsapp:, СБП bank100000000111://, sberpay://, tinkoffbank:// и др.)
             HapticsManager.shared.trigger("medium")
             UIApplication.shared.open(url, options: [:], completionHandler: nil)
             decisionHandler(.cancel)

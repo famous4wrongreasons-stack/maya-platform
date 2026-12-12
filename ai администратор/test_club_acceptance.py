@@ -587,13 +587,15 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         self._orig_yk_status = yukassa_api.get_payment_status
         self._orig_yk_conf = yukassa_api.is_configured
 
-        async def _fake_create_payment(*, amount_rub, description, return_url, customer_phone=None, metadata=None, idempotence_key=None):
+        async def _fake_create_payment(*, amount_rub, description, return_url, customer_phone=None, customer_email=None, metadata=None, idempotence_key=None):
             pid = f"yk_test_{len(self.yk_payments) + 1}"
             self.yk_payments[pid] = {
                 "id": pid,
                 "status": "pending",
                 "paid": False,
                 "amount_rub": amount_rub,
+                "customer_phone": customer_phone,
+                "customer_email": customer_email,
                 "return_url": return_url,
                 "metadata": metadata or {},
                 "idempotence_key": idempotence_key,
@@ -1357,6 +1359,115 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(pub_from_path, pub_from_inline)
         finally:
             os.unlink(pem_path)
+
+    async def test_11_grid_booking_move_cert_delivery_and_master_auto_role(self):
+        # 1. Автоопределение роли мастера по Яндекс ID / контакту без ручной привязки в Telegram
+        self.database.upsert_staff_login_contact(1461621, phone="+7 918 555-44-51", email="maxim.master@yandex.ru")
+        ya_master_tok = "tok_yandex_maxim_1"
+        self.database.create_web_session(
+            ya_master_tok,
+            chat_id=-8000123456789,
+            email="maxim.master@yandex.ru",
+            display_name="Максим Чурсинов",
+            subject_kind="client",
+        )
+        me_maxim = await (await self.client.get("/api/club/me", headers={"X-Session-Token": ya_master_tok})).json()
+        self.assertTrue(me_maxim["ok"])
+        self.assertEqual(me_maxim["role"], "master")
+        self.assertEqual(me_maxim["staff_id"], 1461621)
+
+        # 2. Интерактивная сетка YClients: руководитель создаёт запись, переносит её (неразрушающий PUT) и отменяет
+        owner_tok = "tok_owner_grid_1"
+        self.database.create_web_session(owner_tok, chat_id=OWNER_TG_ID, display_name="Стас Мосин", subject_kind="staff")
+        owner_hdr = {"X-Session-Token": owner_tok}
+
+        b_res = await (await self.client.post(
+            "/api/club/schedule",
+            headers=owner_hdr,
+            json={
+                "mode": "staff_book",
+                "staff_id": 1461618,
+                "date": "2026-12-15",
+                "time": "14:00",
+                "service_ids": [101],
+                "client_name": "Дмитрий Сетка",
+                "client_phone": "+7 (962) 111-22-33",
+                "request_id": "grid_book_1",
+            },
+        )).json()
+        self.assertTrue(b_res["ok"], b_res)
+        created_rid = int(b_res["record_id"])
+        self.assertGreater(created_rid, 0)
+
+        # Досье возвращает staff_id, service_ids, телефон для руководителя
+        dos = await (await self.client.post(
+            "/api/club/dossier",
+            headers=owner_hdr,
+            json={"record_id": created_rid},
+        )).json()
+        self.assertTrue(dos["ok"])
+        self.assertEqual(dos["record"]["staff_id"], 1461618)
+
+        # Перенос записи из сетки к другому мастеру / на другое время сохраняет тот же record_id
+        mv_res = await (await self.client.post(
+            "/api/club/schedule",
+            headers=owner_hdr,
+            json={
+                "mode": "staff_move",
+                "record_id": created_rid,
+                "date": "2026-12-15",
+                "time": "16:00",
+                "target_staff_id": 1460233,
+            },
+        )).json()
+        self.assertTrue(mv_res["ok"], mv_res)
+        self.assertEqual(int(mv_res["record_id"]), created_rid)
+        self.assertEqual(int(mv_res["staff_id"]), 1460233)
+
+        # Отмена записи из сетки
+        cn_res = await (await self.client.post(
+            "/api/club/schedule",
+            headers=owner_hdr,
+            json={"mode": "staff_cancel", "record_id": created_rid},
+        )).json()
+        self.assertTrue(cn_res["ok"])
+
+        # 3. Покупка электронного сертификата ЮKassa с выбором доставки (Email / WhatsApp / Telegram) даже без привязанного к боту номера
+        new_guest_tok = "tok_cert_guest_email"
+        self.database.create_web_session(new_guest_tok, chat_id=-8000999888777, display_name="Покупатель Подарка")
+        g_hdr = {"X-Session-Token": new_guest_tok}
+
+        cert_em = await (await self.client.post(
+            "/api/club/cert",
+            headers=g_hdr,
+            json={
+                "mode": "create",
+                "amount": 5000,
+                "expected_price": 5000,
+                "delivery_channel": "email",
+                "delivery_contact": "friend@example.com",
+                "recipient_name": "Артём",
+                "request_id": "cert_em_1",
+            },
+        )).json()
+        self.assertTrue(cert_em["ok"], cert_em)
+        self.assertEqual(cert_em["delivery_channel"], "email")
+        self.assertEqual(cert_em["delivery_contact"], "friend@example.com")
+        yk_rec = self.yk_payments[cert_em["payment_id"]]
+        self.assertEqual(yk_rec["customer_email"], "friend@example.com")
+
+        # Подтверждаем оплату ЮKassa и проверяем однократную выдачу и сохранённые реквизиты доставки
+        self.yk_payments[cert_em["payment_id"]]["status"] = "succeeded"
+        self.yk_payments[cert_em["payment_id"]]["paid"] = True
+        st_em = await (await self.client.post(
+            "/api/club/cert",
+            headers=g_hdr,
+            json={"mode": "status", "code": cert_em["code"]},
+        )).json()
+        self.assertTrue(st_em["ok"])
+        self.assertTrue(st_em["is_active"])
+        self.assertEqual(st_em["delivery_channel"], "email")
+        self.assertEqual(st_em["delivery_contact"], "friend@example.com")
 
 
 if __name__ == "__main__":

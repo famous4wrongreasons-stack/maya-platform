@@ -1074,9 +1074,11 @@ async def _process_record_create(app: Application, record_id: int) -> dict:
         return {"status": "master_not_bound", "staff_id": staff_id}
 
     # Telegram-канал есть не у всех: мастер может быть зарегистрирован ТОЛЬКО в
-    # приложении (web-push), без запуска бота. Тогда Telegram пропускаем, но
-    # пуш в приложение всё равно шлём (это и есть «пуши членам команды»).
-    has_tg = bool(master.get("telegram_chat_id"))
+    # приложении (web-push / Яндекс ID), без положительного Telegram chat_id.
+    try:
+        has_tg = bool(master.get("telegram_chat_id") and int(master["telegram_chat_id"]) > 0)
+    except (TypeError, ValueError):
+        has_tg = False
 
     # 4. Mute — про Telegram-уведомления. Замьютивший мастер не получит Telegram,
     # но запись в приложении (web-push) всё равно увидит.
@@ -1179,7 +1181,7 @@ async def _process_record_create(app: Application, record_id: int) -> dict:
             _push_body = f"{_push_body}\n{money_short}"
         await _send_master_push(
             master, title="Новая запись", body=_push_body,
-            url="/app/?panel=schedule", tag=f"record-create-{record_id}",
+            url="/app/?tab=schedule", tag=f"record-create-{record_id}",
             data={"record_id": record_id, "event": "record.create", "advice": (advice or "")},
         )
     except Exception as e:
@@ -1322,7 +1324,10 @@ async def _process_record_update(app: Application, record_id: int) -> dict:
 
     # ── Уведомление новому/текущему мастеру ────────────────────────────
     if new_master:
-        _new_tg = bool(new_master.get("telegram_chat_id"))
+        try:
+            _new_tg = bool(new_master.get("telegram_chat_id") and int(new_master["telegram_chat_id"]) > 0)
+        except (TypeError, ValueError):
+            _new_tg = False
         _new_muted = _new_tg and database.is_master_muted(new_master["telegram_chat_id"])
         # Telegram новому мастеру (если есть канал и не в mute) — в своём try
         if _new_tg and not _new_muted:
@@ -1356,7 +1361,7 @@ async def _process_record_update(app: Application, record_id: int) -> dict:
                 new_master,
                 title=push_title,
                 body=_record_push_body(record),
-                url="/app/?panel=schedule",
+                url="/app/?tab=schedule",
                 tag=f"record-update-{record_id}",
                 data={"record_id": record_id, "event": "record.update"},
             )
@@ -1371,7 +1376,10 @@ async def _process_record_update(app: Application, record_id: int) -> dict:
     if transferred and old_master:
         client_name = _truncate_name(client.get("name"))
         when = _format_datetime(record.get("date") or record.get("datetime"))
-        _old_tg = bool(old_master.get("telegram_chat_id"))
+        try:
+            _old_tg = bool(old_master.get("telegram_chat_id") and int(old_master["telegram_chat_id"]) > 0)
+        except (TypeError, ValueError):
+            _old_tg = False
         _old_muted = _old_tg and database.is_master_muted(old_master["telegram_chat_id"])
         # Telegram старому мастеру — best-effort, в своём try
         if _old_tg and not _old_muted:
@@ -1397,7 +1405,7 @@ async def _process_record_update(app: Application, record_id: int) -> dict:
                 old_master,
                 title="Запись передана другому мастеру",
                 body=f"{when} · {client_name}",
-                url="/app/?panel=schedule",
+                url="/app/?tab=schedule",
                 tag=f"record-transfer-old-{record_id}",
                 data={"record_id": record_id, "event": "record.transfer"},
             )
@@ -1472,7 +1480,10 @@ async def _process_record_delete(app: Application, record_id: int, payload: dict
             except Exception:
                 pass
             _cancel_word = "Запись отменена клиентом" if _cancel_by_client else "Запись отменена"
-            _del_tg = bool(master.get("telegram_chat_id"))
+            try:
+                _del_tg = bool(master.get("telegram_chat_id") and int(master["telegram_chat_id"]) > 0)
+            except (TypeError, ValueError):
+                _del_tg = False
             _del_muted = _del_tg and database.is_master_muted(master["telegram_chat_id"])
             # Telegram (если есть канал и не в mute) — в своём try
             if _del_tg and not _del_muted:
@@ -1499,7 +1510,7 @@ async def _process_record_delete(app: Application, record_id: int, payload: dict
                     master,
                     title=_cancel_word,
                     body=f"{when} · {client_name}",
-                    url="/app/?panel=schedule",
+                    url="/app/?tab=schedule",
                     tag=f"record-delete-{record_id}",
                     data={"record_id": record_id, "event": "record.delete"},
                 )
@@ -13628,6 +13639,125 @@ async def start_webhook_server(bot_app: Application):
     web_app.router.add_options("/api/panel/journal_set_client_data", panel_options_handler)
 
     import club_api
+    if hasattr(database, "ensure_club_masters_seeded"):
+        try:
+            database.ensure_club_masters_seeded(club_api.CLUB_MASTERS_CATALOG)
+        except Exception as exc:
+            logger.error(f"ensure_club_masters_seeded failed: {exc}")
+
+    async def _club_record_event_bridge(event_kind: str, record_id: int, snapshot: dict | None = None) -> None:
+        """Мгновенный триггер Web Push и Telegram-уведомлений при записи/переносе/отмене из /app/."""
+        try:
+            rid = int(record_id or 0)
+            if rid <= 0:
+                return
+            if event_kind == "create":
+                await _process_record_create(bot_app, rid)
+            elif event_kind == "update":
+                await _process_record_update(bot_app, rid)
+            elif event_kind == "delete":
+                await _process_record_delete(bot_app, rid, {"resource_id": rid, "data": snapshot or {}})
+        except Exception as exc:
+            logger.error(f"_club_record_event_bridge({event_kind}, {record_id}): {exc}")
+
+    async def yclients_records_watch_loop(app_inst: Application) -> None:
+        """Резервная автосинхронизация записей YClients (каждые 45 сек, сегодня..+14 дней).
+        Гарантирует доставку Web Push и Telegram-уведомлений о новой записи, переносе и отмене
+        из ЛЮБОГО источника (виджет сайта, админка YClients, звонок), даже если внешний HTTP-webhook
+        не дошёл или был отключён на стороне YClients."""
+        seeded = False
+        await asyncio.sleep(4)
+        while True:
+            try:
+                now_msk = club_api.now_moscow()
+                d_from = now_msk.date().isoformat()
+                d_to = (now_msk.date() + timedelta(days=14)).isoformat()
+                raw_recs = await asyncio.to_thread(_yc.get_company_records, d_from, d_to, 15, True)
+                if isinstance(raw_recs, list):
+                    existing_states = {
+                        int(s["record_id"]): s
+                        for s in (database.list_record_states() if hasattr(database, "list_record_states") else [])
+                        if s.get("record_id")
+                    }
+                    active_seen: set[int] = set()
+                    for rec in raw_recs:
+                        if not isinstance(rec, dict) or not rec.get("id"):
+                            continue
+                        rid = int(rec["id"])
+                        if _is_gift_cert_record(rec):
+                            continue
+                        att = _record_attendance(rec)
+                        is_cancelled = bool(rec.get("deleted")) or (att == -1)
+                        if is_cancelled:
+                            if seeded and rid in existing_states:
+                                old_st = existing_states.pop(rid)
+                                await _process_record_delete(
+                                    app_inst,
+                                    rid,
+                                    {
+                                        "resource_id": rid,
+                                        "data": {
+                                            "id": rid,
+                                            "staff_id": rec.get("staff_id") or old_st.get("staff_id"),
+                                            "datetime": rec.get("datetime") or old_st.get("datetime"),
+                                            "client": rec.get("client") or {},
+                                        },
+                                    },
+                                )
+                            continue
+
+                        active_seen.add(rid)
+                        if not seeded:
+                            # Первый тик после старта сервера: тихо инициализируем снимки без спама старыми записями
+                            if rid not in existing_states:
+                                database.mark_record_processed(rid, "record.create")
+                                _save_record_state(rec, rid)
+                            continue
+
+                        if rid not in existing_states:
+                            await _process_record_create(app_inst, rid)
+                        else:
+                            old_st = existing_states[rid]
+                            staff_obj = rec.get("staff") if isinstance(rec.get("staff"), dict) else {}
+                            cur_sid = int(staff_obj.get("id") or rec.get("staff_id") or 0)
+                            cur_dt = _record_datetime(rec)
+                            cur_sig = _services_signature(rec)
+                            if (
+                                (old_st.get("staff_id") and cur_sid and int(old_st["staff_id"]) != cur_sid)
+                                or (old_st.get("datetime") and cur_dt and str(old_st["datetime"]) != cur_dt)
+                                or ((old_st.get("services_sig") or "") != (cur_sig or ""))
+                                or _visit_just_completed(rec, old_st)
+                            ):
+                                await _process_record_update(app_inst, rid)
+
+                    if seeded:
+                        now_cmp = now_msk.strftime("%Y-%m-%d %H:%M")
+                        max_cmp = f"{d_to} 23:59"
+                        for old_rid, old_st in list(existing_states.items()):
+                            if old_rid in active_seen:
+                                continue
+                            st_dt = str(old_st.get("datetime") or "")
+                            if st_dt and now_cmp <= st_dt <= max_cmp:
+                                # Перепроверяем запись напрямую в YClients перед отправкой пуша об отмене
+                                direct = await asyncio.to_thread(_yc.get_record, old_rid)
+                                if not direct or direct.get("deleted") or _record_attendance(direct) == -1:
+                                    await _process_record_delete(
+                                        app_inst,
+                                        old_rid,
+                                        {
+                                            "resource_id": old_rid,
+                                            "data": direct or {
+                                                "id": old_rid,
+                                                "staff_id": old_st.get("staff_id"),
+                                                "datetime": st_dt,
+                                            },
+                                        },
+                                    )
+                    seeded = True
+            except Exception as watch_exc:
+                logger.warning(f"yclients_records_watch_loop warning: {watch_exc}")
+            await asyncio.sleep(45)
+
     club_api.register_club_routes(
         web_app,
         yc=_yc,
@@ -13636,6 +13766,8 @@ async def start_webhook_server(bot_app: Application):
         save_push_fn=_save_master_push_subscription_sqlite,
         delete_push_fn=_delete_master_push_subscription_sqlite,
         push_db_fn=_push_db,
+        send_push_fn=_send_master_push,
+        on_record_event_fn=_club_record_event_bridge,
         get_payment_poller_fn=lambda: _poll_payment_fn,
         get_sub_poller_fn=lambda: _poll_sub_payment_fn,
     )
@@ -13659,4 +13791,5 @@ async def start_webhook_server(bot_app: Application):
     asyncio.create_task(master_shift_reminder_loop(bot_app))
     asyncio.create_task(waitlist_admin_alert_loop(bot_app))
     asyncio.create_task(maya_operating_rhythm_loop(bot_app))
+    asyncio.create_task(yclients_records_watch_loop(bot_app))
     logger.info(f"📡 Webhook-сервер слушает {bind_host}:{bind_port}")

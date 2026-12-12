@@ -1104,9 +1104,21 @@ def verify_web_login_code(phone_hash: str, code_hash: str, max_attempts: int = 5
         return True
 
 
+def _ensure_web_sessions_cols(conn):
+    for ddl in (
+        "ALTER TABLE web_sessions ADD COLUMN staff_id INTEGER",
+        "ALTER TABLE web_sessions ADD COLUMN email_enc TEXT",
+    ):
+        try:
+            conn.execute(ddl)
+        except Exception:
+            pass
+
+
 def create_web_session(token: str, *, phone_hash: str | None = None,
                        chat_id: int | None = None, vk_user_id: int | None = None,
                        yandex_user_id: str | None = None,
+                       staff_id: int | None = None, email: str = "",
                        display_name: str = "", subject_kind: str = "client",
                        tg_first_name: str = "", tg_last_name: str = "",
                        tg_username: str = "", tg_photo_url: str = "",
@@ -1115,16 +1127,29 @@ def create_web_session(token: str, *, phone_hash: str | None = None,
     now = datetime.now()
     now_s = now.isoformat(timespec="seconds")
     exp_s = (now + timedelta(days=ttl_days)).isoformat(timespec="seconds")
+    email_enc = pii_crypto.encrypt(email.strip().lower()) if (email or "").strip() else None
     with _db() as conn:
+        _ensure_web_sessions_cols(conn)
         conn.execute(
             "INSERT OR REPLACE INTO web_sessions "
-            "(token, subject_kind, chat_id, phone_hash, vk_user_id, yandex_user_id, display_name, "
+            "(token, subject_kind, chat_id, staff_id, phone_hash, email_enc, vk_user_id, yandex_user_id, display_name, "
             " tg_first_name, tg_last_name, tg_username, tg_photo_url, "
             " created_at, expires_at, last_seen_at, revoked) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
-            (token, subject_kind, chat_id, phone_hash, vk_user_id, yandex_user_id,
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            (token, subject_kind, chat_id, staff_id, phone_hash, email_enc, vk_user_id, yandex_user_id,
              display_name, tg_first_name, tg_last_name, tg_username, tg_photo_url,
              now_s, exp_s, now_s),
+        )
+
+
+def set_web_session_staff(token: str, staff_id: int, subject_kind: str = "staff"):
+    if not token or not staff_id:
+        return
+    with _db() as conn:
+        _ensure_web_sessions_cols(conn)
+        conn.execute(
+            "UPDATE web_sessions SET staff_id = ?, subject_kind = ? WHERE token = ?",
+            (int(staff_id), subject_kind, token),
         )
 
 
@@ -1707,11 +1732,27 @@ def new_cert_code(amount: int) -> str:
     return f"MEC-{amount}-{suffix}"
 
 
+def _ensure_gift_cert_delivery_cols(conn):
+    for ddl in (
+        "ALTER TABLE gift_certificates ADD COLUMN delivery_channel TEXT",
+        "ALTER TABLE gift_certificates ADD COLUMN delivery_contact_enc TEXT",
+        "ALTER TABLE gift_certificates ADD COLUMN buyer_email_enc TEXT",
+        "ALTER TABLE gift_certificates ADD COLUMN delivery_notified_at TEXT",
+    ):
+        try:
+            conn.execute(ddl)
+        except Exception:
+            pass
+
+
 def _cert_row_to_dict(row) -> dict:
-    """Расшифровывает recipient_name/phone из строки certs."""
+    """Расшифровывает recipient_name/phone и реквизиты доставки из строки certs."""
     d = dict(row)
     d["recipient_name"] = pii_crypto.decrypt(d.get("recipient_name_enc"))
     d["recipient_phone"] = pii_crypto.decrypt(d.get("recipient_phone_enc"))
+    d["delivery_channel"] = (d.get("delivery_channel") or "").strip().lower()
+    d["delivery_contact"] = pii_crypto.decrypt(d.get("delivery_contact_enc")) if d.get("delivery_contact_enc") else ""
+    d["buyer_email"] = pii_crypto.decrypt(d.get("buyer_email_enc")) if d.get("buyer_email_enc") else ""
     return d
 
 
@@ -1724,25 +1765,47 @@ def save_gift_certificate(
     buyer_chat_id: int = None,
     yukassa_payment_id: str = None,
     payment_status: str = "paid",
+    delivery_channel: str = "",
+    delivery_contact: str = "",
+    buyer_email: str = "",
 ):
-    """Сохраняет выпущенный сертификат. Имя/телефон получателя шифрует."""
+    """Сохраняет выпущенный сертификат. Имя/телефон/контакт получателя шифрует."""
     with _db() as conn:
+        _ensure_gift_cert_delivery_cols(conn)
         # Legacy-столбец recipient_phone имеет NOT NULL — пишем пустую строку,
         # реальный (зашифрованный) телефон уходит в recipient_phone_enc.
         conn.execute(
             "INSERT INTO gift_certificates ("
             "code, amount, recipient_phone, recipient_name, "
             "recipient_phone_enc, recipient_phone_hash, recipient_name_enc, "
-            "buyer_chat_id, issued_at, expires_at, payment_status, yukassa_payment_id"
-            ") VALUES (?, ?, '', NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "buyer_chat_id, issued_at, expires_at, payment_status, yukassa_payment_id, "
+            "delivery_channel, delivery_contact_enc, buyer_email_enc"
+            ") VALUES (?, ?, '', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 code, amount,
-                pii_crypto.encrypt(recipient_phone),
-                pii_crypto.hash_phone(recipient_phone),
-                pii_crypto.encrypt(recipient_name),
+                pii_crypto.encrypt(recipient_phone) if recipient_phone else None,
+                pii_crypto.hash_phone(recipient_phone) if recipient_phone else None,
+                pii_crypto.encrypt(recipient_name) if recipient_name else None,
                 buyer_chat_id, _now(), expires_at, payment_status, yukassa_payment_id,
+                (delivery_channel or "").strip().lower() or None,
+                pii_crypto.encrypt(delivery_contact) if delivery_contact else None,
+                pii_crypto.encrypt(buyer_email) if buyer_email else None,
             ),
         )
+
+
+def mark_cert_delivery_notified(code: str) -> bool:
+    """Идемпотентно отмечает, что уведомление/доставка по оплаченному сертификату отправлена."""
+    if not code:
+        return False
+    with _db() as conn:
+        _ensure_gift_cert_delivery_cols(conn)
+        cur = conn.execute(
+            "UPDATE gift_certificates SET delivery_notified_at = ? "
+            "WHERE code = ? AND delivery_notified_at IS NULL",
+            (_now(), code),
+        )
+        return cur.rowcount > 0
 
 
 def get_gift_certificate(code: str) -> dict | None:
@@ -2070,6 +2133,166 @@ def list_masters() -> list[dict]:
         rows = conn.execute(
             "SELECT * FROM masters_telegram ORDER BY id"
         ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def _ensure_staff_login_contacts_table(conn):
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS staff_login_contacts ("
+        " yclients_staff_id INTEGER PRIMARY KEY,"
+        " phone_key TEXT,"
+        " phone_enc TEXT,"
+        " email_lower TEXT,"
+        " updated_at TEXT NOT NULL"
+        ")"
+    )
+
+
+def ensure_club_masters_seeded(masters_catalog: list[dict]) -> None:
+    """Гарантирует наличие всех 5 мастеров филиала в masters_telegram (для Web Push и ролей)."""
+    now_s = _now()
+    with _db() as conn:
+        _ensure_staff_login_contacts_table(conn)
+        for item in (masters_catalog or []):
+            sid = int(item.get("id") or 0)
+            if not sid:
+                continue
+            full_name = str(item.get("name") or f"Мастер {sid}").strip()
+            existing = conn.execute(
+                "SELECT id, full_name, is_active FROM masters_telegram WHERE yclients_staff_id = ?",
+                (sid,),
+            ).fetchone()
+            if not existing:
+                conn.execute(
+                    "INSERT INTO masters_telegram (yclients_staff_id, full_name, is_active, created_at) "
+                    "VALUES (?, ?, 1, ?)",
+                    (sid, full_name, now_s),
+                )
+            elif not (existing["full_name"] or "").strip():
+                conn.execute(
+                    "UPDATE masters_telegram SET full_name = ? WHERE yclients_staff_id = ?",
+                    (full_name, sid),
+                )
+
+
+def bind_master_telegram_auto(yclients_staff_id: int, telegram_chat_id: int, full_name: str = "") -> bool:
+    """Автоматически привязывает положительный Telegram chat_id к сотруднику YClients,
+    если у сотрудника ещё нет привязанного Telegram или это тот же chat_id."""
+    if not yclients_staff_id or not telegram_chat_id or int(telegram_chat_id) <= 0:
+        return False
+    sid = int(yclients_staff_id)
+    cid = int(telegram_chat_id)
+    now_s = _now()
+    with _db() as conn:
+        other = conn.execute(
+            "SELECT yclients_staff_id FROM masters_telegram WHERE telegram_chat_id = ? AND yclients_staff_id != ?",
+            (cid, sid),
+        ).fetchone()
+        if other:
+            return False
+        row = conn.execute(
+            "SELECT telegram_chat_id, full_name FROM masters_telegram WHERE yclients_staff_id = ?",
+            (sid,),
+        ).fetchone()
+        if not row:
+            conn.execute(
+                "INSERT INTO masters_telegram "
+                "(yclients_staff_id, telegram_chat_id, full_name, bound_at, is_active, created_at) "
+                "VALUES (?, ?, ?, ?, 1, ?)",
+                (sid, cid, full_name or f"Мастер {sid}", now_s, now_s),
+            )
+            return True
+        cur_cid = row["telegram_chat_id"]
+        if cur_cid and int(cur_cid) == cid:
+            conn.execute(
+                "UPDATE masters_telegram SET is_active = 1 WHERE yclients_staff_id = ?",
+                (sid,),
+            )
+            return True
+        if not cur_cid:
+            conn.execute(
+                "UPDATE masters_telegram SET telegram_chat_id = ?, bound_at = ?, is_active = 1, "
+                "full_name = COALESCE(NULLIF(full_name, ''), ?) WHERE yclients_staff_id = ?",
+                (cid, now_s, full_name or f"Мастер {sid}", sid),
+            )
+            return True
+    return False
+
+
+def upsert_staff_login_contact(yclients_staff_id: int, *, phone: str = "", email: str = "") -> dict:
+    digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
+    pkey = digits[-10:] if len(digits) >= 10 else ""
+    norm_phone = ("7" + pkey) if pkey else ""
+    em = str(email or "").strip().lower()
+    now_s = _now()
+    with _db() as conn:
+        _ensure_staff_login_contacts_table(conn)
+        conn.execute(
+            "INSERT INTO staff_login_contacts (yclients_staff_id, phone_key, phone_enc, email_lower, updated_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(yclients_staff_id) DO UPDATE SET "
+            "phone_key = CASE WHEN excluded.phone_key != '' THEN excluded.phone_key ELSE staff_login_contacts.phone_key END, "
+            "phone_enc = CASE WHEN excluded.phone_enc IS NOT NULL THEN excluded.phone_enc ELSE staff_login_contacts.phone_enc END, "
+            "email_lower = CASE WHEN excluded.email_lower != '' THEN excluded.email_lower ELSE staff_login_contacts.email_lower END, "
+            "updated_at = excluded.updated_at",
+            (
+                int(yclients_staff_id),
+                pkey,
+                pii_crypto.encrypt(norm_phone) if norm_phone else None,
+                em,
+                now_s,
+            ),
+        )
+    return {"staff_id": int(yclients_staff_id), "phone_key": pkey, "email": em}
+
+
+def list_staff_login_contacts() -> dict[int, dict]:
+    out: dict[int, dict] = {}
+    with _db() as conn:
+        _ensure_staff_login_contacts_table(conn)
+        rows = conn.execute("SELECT * FROM staff_login_contacts").fetchall()
+        for r in rows:
+            sid = int(r["yclients_staff_id"])
+            ph = pii_crypto.decrypt(r["phone_enc"]) if r["phone_enc"] else ""
+            out[sid] = {
+                "staff_id": sid,
+                "phone_key": str(r["phone_key"] or ""),
+                "phone": ph or "",
+                "email": str(r["email_lower"] or ""),
+                "updated_at": str(r["updated_at"] or ""),
+            }
+    return out
+
+
+def match_staff_id_by_local_contact(*, phone: str = "", email: str = "") -> int | None:
+    digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
+    pkey = digits[-10:] if len(digits) >= 10 else ""
+    em = str(email or "").strip().lower()
+    if not pkey and not em:
+        return None
+    with _db() as conn:
+        _ensure_staff_login_contacts_table(conn)
+        if pkey:
+            row = conn.execute(
+                "SELECT yclients_staff_id FROM staff_login_contacts WHERE phone_key = ? LIMIT 1",
+                (pkey,),
+            ).fetchone()
+            if row and row["yclients_staff_id"]:
+                return int(row["yclients_staff_id"])
+        if em:
+            row = conn.execute(
+                "SELECT yclients_staff_id FROM staff_login_contacts WHERE email_lower = ? LIMIT 1",
+                (em,),
+            ).fetchone()
+            if row and row["yclients_staff_id"]:
+                return int(row["yclients_staff_id"])
+    return None
+
+
+def list_record_states() -> list[dict]:
+    """Возвращает все сохранённые снимки состояния записей YClients."""
+    with _db() as conn:
+        rows = conn.execute("SELECT * FROM record_state").fetchall()
         return [dict(r) for r in rows]
 
 

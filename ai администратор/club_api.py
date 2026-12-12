@@ -18,9 +18,11 @@ import contextlib
 from datetime import date, datetime, time as dtime, timedelta
 import json
 import logging
+import os
 import re
 import secrets
 import sqlite3
+import time
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
@@ -376,32 +378,71 @@ def _autofill_staff_phone_from_yc_sync(yc, staff_id: int) -> str:
     return ""
 
 
-def _match_bound_staff_chat_by_phone_sync(yc, norm_phone: str) -> int | None:
-    """Если подтверждённый телефон совпадает с телефоном привязанного мастера в YClients — возвращает его chat_id."""
-    pkey = _phone_key(norm_phone)
-    if not pkey or not hasattr(yc, "_get"):
-        return None
+_CLUB_YC_STAFF_CACHE: dict[str, Any] = {"rows": [], "ts": 0.0}
+
+
+def _get_yc_staff_rows_cached_sync(yc) -> list[dict]:
+    now_ts = time.monotonic()
+    cached = _CLUB_YC_STAFF_CACHE.get("rows") or []
+    if cached and (now_ts - float(_CLUB_YC_STAFF_CACHE.get("ts") or 0.0)) < 120.0:
+        return cached
+    if not yc or not hasattr(yc, "_get"):
+        return cached
     try:
         raw = yc._get(f"company/{CLUB_COMPANY_ID}/staff")
         rows = raw.get("data", []) if isinstance(raw, dict) else []
-        for st in rows:
-            sid = int(st.get("id") or 0)
-            if sid not in CLUB_MASTER_BY_ID:
-                continue
-            cand = (
-                ((st.get("user") or {}).get("phone") if isinstance(st.get("user"), dict) else "")
-                or st.get("phone")
-                or ""
-            )
-            if _phone_key(str(cand)) == pkey:
-                with database._db() as conn:
-                    r = conn.execute(
-                        "SELECT telegram_chat_id FROM masters_telegram "
-                        "WHERE yclients_staff_id = ? AND is_active = 1 AND telegram_chat_id IS NOT NULL LIMIT 1",
-                        (sid,),
-                    ).fetchone()
-                    if r and r["telegram_chat_id"]:
-                        return int(r["telegram_chat_id"])
+        if isinstance(rows, list) and rows:
+            _CLUB_YC_STAFF_CACHE["rows"] = rows
+            _CLUB_YC_STAFF_CACHE["ts"] = now_ts
+            return rows
+    except Exception as exc:
+        logger.debug("staff list cache skipped: %s", exc)
+    return cached
+
+
+def _match_staff_id_by_contact_sync(yc, phone: str = "", email: str = "") -> int | None:
+    """Определяет staff_id сотрудника филиала 503759 по телефону или email."""
+    pkey = _phone_key(phone)
+    em = str(email or "").strip().lower()
+    if not pkey and not em:
+        return None
+    if hasattr(database, "match_staff_id_by_local_contact"):
+        try:
+            local_sid = database.match_staff_id_by_local_contact(phone=phone, email=em)
+            if local_sid in CLUB_MASTER_BY_ID:
+                return int(local_sid)
+        except Exception:
+            pass
+    for st in _get_yc_staff_rows_cached_sync(yc):
+        sid = int(st.get("id") or 0)
+        if sid not in CLUB_MASTER_BY_ID:
+            continue
+        u_obj = st.get("user") if isinstance(st.get("user"), dict) else {}
+        if pkey:
+            for cp in (u_obj.get("phone"), st.get("phone")):
+                if cp and _phone_key(str(cp)) == pkey:
+                    return sid
+        if em:
+            for ce in (u_obj.get("email"), st.get("email")):
+                if ce and str(ce).strip().lower() == em:
+                    return sid
+    return None
+
+
+def _match_bound_staff_chat_by_phone_sync(yc, norm_phone: str) -> int | None:
+    """Если подтверждённый телефон совпадает с телефоном мастера в YClients — возвращает его chat_id."""
+    sid = _match_staff_id_by_contact_sync(yc, phone=norm_phone)
+    if not sid:
+        return None
+    try:
+        with database._db() as conn:
+            r = conn.execute(
+                "SELECT telegram_chat_id FROM masters_telegram "
+                "WHERE yclients_staff_id = ? AND is_active = 1 AND telegram_chat_id IS NOT NULL LIMIT 1",
+                (sid,),
+            ).fetchone()
+            if r and r["telegram_chat_id"]:
+                return int(r["telegram_chat_id"])
     except Exception:
         pass
     return None
@@ -412,10 +453,13 @@ def resolve_club_identity(
     body: dict,
     *,
     verify_init_data_fn: Callable[[str], dict | None] | None = None,
+    yc: Any = None,
 ) -> dict | None:
     """Устанавливает личность и роль строго на сервере (guest | master | owner)."""
     token = _extract_session_token(request, body)
     chat_id: int | None = None
+    sess_staff_id: int | None = None
+    sess_email = ""
     display_name = ""
     username = ""
 
@@ -438,6 +482,16 @@ def resolve_club_identity(
                     chat_id = int(row["telegram_chat_id"])
         if not chat_id:
             return None
+        if sess.get("staff_id"):
+            try:
+                cand_sess_sid = int(sess["staff_id"])
+                if cand_sess_sid in CLUB_MASTER_BY_ID:
+                    sess_staff_id = cand_sess_sid
+            except (TypeError, ValueError):
+                pass
+        if sess.get("email_enc"):
+            with contextlib.suppress(Exception):
+                sess_email = (pii_crypto.decrypt(sess["email_enc"]) or "").strip().lower()
         display_name = (
             sess.get("display_name")
             or sess.get("tg_first_name")
@@ -458,6 +512,13 @@ def resolve_club_identity(
     if not chat_id:
         return None
 
+    client_row = database.get_client(chat_id)
+    client_id = int(client_row["id"]) if client_row and client_row.get("id") else None
+    phone = (client_row.get("phone") or "").strip() if client_row else ""
+    phone_hash = (client_row.get("phone_hash") or "") if client_row else ""
+    if phone and not phone_hash:
+        phone_hash = pii_crypto.hash_phone(phone)
+
     is_owner = chat_id in _founder_ids()
     master_row = database.get_master_by_chat_id(chat_id)
     master_staff_id: int | None = None
@@ -466,9 +527,31 @@ def resolve_club_identity(
         if cand_sid in CLUB_MASTER_BY_ID:
             master_staff_id = cand_sid
 
+    if master_staff_id is None and sess_staff_id in CLUB_MASTER_BY_ID:
+        master_staff_id = sess_staff_id
+
+    # Автоматическая синхронизация роли мастера по подтверждённому телефону или email из карточки YClients
+    if master_staff_id is None and (phone or sess_email):
+        matched_sid = _match_staff_id_by_contact_sync(yc, phone=phone, email=sess_email)
+        if matched_sid in CLUB_MASTER_BY_ID:
+            master_staff_id = matched_sid
+            if chat_id > 0 and hasattr(database, "bind_master_telegram_auto"):
+                with contextlib.suppress(Exception):
+                    database.bind_master_telegram_auto(
+                        matched_sid,
+                        chat_id,
+                        full_name=CLUB_MASTER_BY_ID[matched_sid]["name"],
+                    )
+            if token and hasattr(database, "set_web_session_staff"):
+                with contextlib.suppress(Exception):
+                    database.set_web_session_staff(token, matched_sid)
+
+    if master_staff_id == business_rules.OWNER_STAFF_ID:
+        is_owner = True
+
     if is_owner:
         role = "owner"
-        staff_id = master_staff_id or business_rules.OWNER_STAFF_ID
+        staff_id = business_rules.OWNER_STAFF_ID
     elif master_staff_id is not None:
         role = "master"
         staff_id = master_staff_id
@@ -476,12 +559,6 @@ def resolve_club_identity(
         role = "guest"
         staff_id = None
 
-    client_row = database.get_client(chat_id)
-    client_id = int(client_row["id"]) if client_row and client_row.get("id") else None
-    phone = (client_row.get("phone") or "").strip() if client_row else ""
-    phone_hash = (client_row.get("phone_hash") or "") if client_row else ""
-    if phone and not phone_hash:
-        phone_hash = pii_crypto.hash_phone(phone)
     if client_row and (client_row.get("name") or "").strip():
         display_name = (client_row.get("name") or "").strip()
     elif role in ("master", "owner") and staff_id in CLUB_MASTER_BY_ID and not display_name:
@@ -500,6 +577,7 @@ def resolve_club_identity(
         "phone_hash": phone_hash,
         "phone_linked": bool(_phone_key(phone)),
         "phone_masked": _mask_phone(phone),
+        "email": sess_email,
         "consent_given": consent_given,
     }
 
@@ -1238,11 +1316,29 @@ def register_club_routes(
     save_push_fn: Callable[..., bool] | None = None,
     delete_push_fn: Callable[[str], Any] | None = None,
     push_db_fn: Callable[[], sqlite3.Connection] | None = None,
+    send_push_fn: Callable[..., Any] | None = None,
+    on_record_event_fn: Callable[..., Any] | None = None,
     get_payment_poller_fn: Callable[[], Any] | None = None,
     get_sub_poller_fn: Callable[[], Any] | None = None,
     now_fn: Callable[[], datetime] = now_moscow,
 ) -> None:
     """Монтирует все эндпоинты `/api/club/*` и `/api/yookassa/webhook` в `web_app`."""
+    if hasattr(database, "ensure_club_masters_seeded"):
+        with contextlib.suppress(Exception):
+            database.ensure_club_masters_seeded(CLUB_MASTERS_CATALOG)
+
+    def _resolve_ident(request: web.Request, body: dict) -> dict | None:
+        return resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn, yc=yc)
+
+    def _fire_record_event(kind: str, record_id: Any, snapshot: dict | None = None) -> None:
+        if not on_record_event_fn or not record_id:
+            return
+        try:
+            rid = int(record_id)
+            if rid > 0:
+                asyncio.create_task(on_record_event_fn(kind, rid, snapshot))
+        except Exception as exc:
+            logger.debug("_fire_record_event skipped: %s", exc)
 
     def _ensure_push_session_col():
         if not push_db_fn:
@@ -1341,7 +1437,7 @@ def register_club_routes(
                 )
             ident_existing = None
             if mode == "phone_link":
-                ident_existing = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+                ident_existing = _resolve_ident(request, body)
                 if not ident_existing:
                     return _json_response(
                         {"ok": False, "error": "unauthorized", "message": "Сессия истекла. Войдите заново."},
@@ -1603,10 +1699,10 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response(
-                {"ok": False, "error": "unauthorized", "message": "Сессия истекла. Войдите через @malesthetic_bot."},
+                {"ok": False, "error": "unauthorized", "message": "Сессия истекла. Войдите снова."},
                 status=401,
             )
         if body.get("accept_pdn") is True:
@@ -1689,7 +1785,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         live_by_id: dict[int, dict] = {}
@@ -1734,7 +1830,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         try:
@@ -1852,7 +1948,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         try:
@@ -1891,7 +1987,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         try:
@@ -1919,7 +2015,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         if not ident["phone_linked"]:
@@ -2005,6 +2101,7 @@ def register_club_routes(
             )
             if res.get("success"):
                 yc._clear_staff_day_caches(staff_id, date_str)
+                _fire_record_event("create", res.get("record_id"))
                 ok_payload = {
                     "ok": True,
                     "record_id": res.get("record_id"),
@@ -2048,7 +2145,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         if not ident["phone_linked"]:
@@ -2125,6 +2222,7 @@ def register_club_routes(
                 }, status=err.status)
 
             new_dt = res["datetime"]
+            _fire_record_event("update", res.get("record_id"))
             ok_payload = {
                 "ok": True,
                 "record_id": int(res["record_id"]),
@@ -2141,7 +2239,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         if not ident["phone_linked"]:
@@ -2179,6 +2277,7 @@ def register_club_routes(
             except Exception as exc:
                 logger.warning("loyalty refund on cancel warning: %s", exc)
 
+            _fire_record_event("delete", record_id)
             ok_payload = {"ok": True, "record_id": int(res["record_id"]), "cancelled": True}
             if req_id:
                 database.club_idempotency_set("cancel", actor_key, req_id, 200, ok_payload)
@@ -2212,7 +2311,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
 
@@ -2292,6 +2391,9 @@ def register_club_routes(
                 "issued_at": str(c.get("issued_at") or "")[:10],
                 "status": c_status,
                 "status_label": c_status_label,
+                "recipient_name": c.get("recipient_name") or "",
+                "delivery_channel": c.get("delivery_channel") or "",
+                "delivery_contact": c.get("delivery_contact") or "",
             })
 
         # Абонементы — только active / expired (pending_payment не показываем как активный продукт!)
@@ -2374,7 +2476,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         text = str(body.get("wishes") if body.get("wishes") is not None else (body.get("text") or ""))
@@ -2405,7 +2507,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         try:
@@ -2420,7 +2522,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         text = str(body.get("text") or body.get("message") or "").strip()
@@ -2500,7 +2602,145 @@ def register_club_routes(
                     base += "/"
         return f"{base}?{params_qs}"
 
-    async def _reconcile_cert_order(code: str, *, live_status: str | None = None) -> dict | None:
+    _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]{2,}$")
+    _TG_USER_RE = re.compile(r"^@?[A-Za-z][A-Za-z0-9_]{3,31}$")
+    _DELIVERY_LABELS = {
+        "telegram": "Telegram",
+        "whatsapp": "WhatsApp",
+        "email": "Почта (E-mail)",
+    }
+
+    async def _deliver_paid_certificate(bot_app: Any, code: str) -> None:
+        """Отправляет электронный сертификат покупателю/получателю и уведомляет владельца (1 раз)."""
+        if not hasattr(database, "mark_cert_delivery_notified"):
+            return
+        cert = database.get_gift_certificate(code)
+        if not cert or (cert.get("payment_status") != "paid"):
+            return
+        if not database.mark_cert_delivery_notified(code):
+            return
+
+        amount = int(cert.get("amount") or 0)
+        exp = str(cert.get("expires_at") or "")[:10]
+        rec_name = (cert.get("recipient_name") or "Гость").strip()
+        channel = (cert.get("delivery_channel") or "").strip().lower()
+        contact = (cert.get("delivery_contact") or cert.get("recipient_phone") or "").strip()
+        buyer_cid = int(cert.get("buyer_chat_id") or 0)
+        ch_label = _DELIVERY_LABELS.get(channel, "Профиль приложения")
+
+        cert_card_text = (
+            f"🎁 Электронный подарочный сертификат «Мужская Эстетика»\n\n"
+            f"Номинал: {amount:,} ₽\n".replace(",", " ")
+            + f"Код сертификата: {code}\n"
+            + f"Получатель: {rec_name}\n"
+            + f"Действует до: {exp}\n"
+            + f"Салон: Ставрополь, ул. Лермонтова, 343 (+7 962 447-67-47)\n\n"
+            + "Назовите или покажите этот код при визите в салон."
+        )
+
+        bot = getattr(bot_app, "bot", None) if bot_app else None
+        auto_sent_to = []
+
+        if bot and buyer_cid > 0:
+            try:
+                await bot.send_message(chat_id=buyer_cid, text=cert_card_text)
+                auto_sent_to.append(f"покупателю в Telegram ({buyer_cid})")
+            except Exception as exc:
+                logger.warning("cert buyer tg send skipped: %s", exc)
+
+        if bot and channel == "telegram" and contact:
+            target_tg_cid: int | None = None
+            try:
+                if contact.startswith("@") or _TG_USER_RE.fullmatch(contact):
+                    uname = contact.lstrip("@").lower()
+                    with database._db() as conn:
+                        r = conn.execute(
+                            "SELECT telegram_chat_id FROM clients WHERE LOWER(username) = ? AND telegram_chat_id > 0 LIMIT 1",
+                            (uname,),
+                        ).fetchone()
+                        if r and r["telegram_chat_id"]:
+                            target_tg_cid = int(r["telegram_chat_id"])
+                else:
+                    found_c = database.find_client_by_phone(contact)
+                    if found_c and found_c.get("telegram_chat_id") and int(found_c["telegram_chat_id"]) > 0:
+                        target_tg_cid = int(found_c["telegram_chat_id"])
+                if target_tg_cid and target_tg_cid != buyer_cid:
+                    await bot.send_message(chat_id=target_tg_cid, text=cert_card_text)
+                    auto_sent_to.append(f"получателю в Telegram ({contact})")
+            except Exception as exc:
+                logger.warning("cert recipient tg send skipped: %s", exc)
+
+        if channel == "email" and contact and _EMAIL_RE.fullmatch(contact):
+            smtp_host = str(getattr(config, "SMTP_HOST", "") or os.environ.get("SMTP_HOST", "")).strip()
+            smtp_user = str(getattr(config, "SMTP_USER", "") or os.environ.get("SMTP_USER", "")).strip()
+            smtp_pass = str(getattr(config, "SMTP_PASSWORD", "") or os.environ.get("SMTP_PASSWORD", "")).strip()
+            if smtp_host and smtp_user and smtp_pass:
+                def _send_smtp():
+                    import smtplib
+                    from email.message import EmailMessage
+                    smtp_port = int(getattr(config, "SMTP_PORT", 465) or 465)
+                    msg = EmailMessage()
+                    msg["Subject"] = f"Подарочный сертификат «Мужская Эстетика» на {amount} ₽"
+                    msg["From"] = smtp_user
+                    msg["To"] = contact
+                    msg.set_content(cert_card_text)
+                    if smtp_port == 465:
+                        with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=12) as srv:
+                            srv.login(smtp_user, smtp_pass)
+                            srv.send_message(msg)
+                    else:
+                        with smtplib.SMTP(smtp_host, smtp_port, timeout=12) as srv:
+                            srv.starttls()
+                            srv.login(smtp_user, smtp_pass)
+                            srv.send_message(msg)
+                try:
+                    await asyncio.to_thread(_send_smtp)
+                    auto_sent_to.append(f"на почту {contact}")
+                except Exception as exc:
+                    logger.warning("cert smtp send failed: %s", exc)
+
+        if bot:
+            import urllib.parse as _up
+            quick_link = ""
+            if channel == "whatsapp" and contact:
+                wa_digits = "".join(ch for ch in contact if ch.isdigit())
+                if wa_digits.startswith("8") and len(wa_digits) == 11:
+                    wa_digits = "7" + wa_digits[1:]
+                if wa_digits:
+                    quick_link = f"https://wa.me/{wa_digits}?text={_up.quote(cert_card_text)}"
+            elif channel == "telegram" and contact:
+                if contact.startswith("@") or _TG_USER_RE.fullmatch(contact):
+                    quick_link = f"https://t.me/{contact.lstrip('@')}?text={_up.quote(cert_card_text)}"
+                else:
+                    tg_digits = "".join(ch for ch in contact if ch.isdigit())
+                    if tg_digits.startswith("8") and len(tg_digits) == 11:
+                        tg_digits = "7" + tg_digits[1:]
+                    if tg_digits:
+                        quick_link = f"https://t.me/+{tg_digits}"
+            elif channel == "email" and contact:
+                quick_link = (
+                    f"mailto:{contact}?subject={_up.quote(f'Подарочный сертификат Мужская Эстетика {amount} ₽')}"
+                    f"&body={_up.quote(cert_card_text)}"
+                )
+
+            admin_msg = (
+                f"💳 Оплачен подарочный сертификат ЮKassa!\n\n"
+                f"• Сумма: {amount} ₽\n"
+                f"• Код: {code} (до {exp})\n"
+                f"• Получатель: {rec_name}\n"
+                f"• Куда отправить: {ch_label}" + (f" → {contact}" if contact else "") + "\n"
+                + (f"• Автодоставка: {', '.join(auto_sent_to)}\n" if auto_sent_to else "")
+                + (f"\nОтправить сертификат в 1 нажатие:\n{quick_link}" if quick_link else "")
+            )
+            targets = list(_founder_ids())
+            for admin_cid in targets:
+                try:
+                    await bot.send_message(chat_id=int(admin_cid), text=admin_msg, disable_web_page_preview=True)
+                except Exception as exc:
+                    logger.warning("cert admin notify skipped (%s): %s", admin_cid, exc)
+
+    async def _reconcile_cert_order(code: str, *, live_status: str | None = None, bot_app: Any = None) -> dict | None:
+        just_paid = False
         async with _get_lock(_ORDER_LOCKS, f"cert:{code}"):
             cert = database.get_gift_certificate(code)
             if not cert:
@@ -2515,22 +2755,49 @@ def register_club_routes(
                 if yk_status == "succeeded":
                     transitioned = database.mark_cert_paid(code, yukassa_payment_id=pay_id)
                     pay_st = "paid"
+                    just_paid = True
                     logger.info("cert %s payment succeeded (first_activation=%s)", code, transitioned)
                 elif yk_status == "canceled":
                     if hasattr(database, "mark_cert_canceled"):
                         database.mark_cert_canceled(code)
                     pay_st = "canceled"
+            elif pay_st == "paid" and not cert.get("delivery_notified_at"):
+                just_paid = True
             cert_fresh = database.get_gift_certificate(code) or cert
             final_st = cert_fresh.get("payment_status") or pay_st
-            return {
-                "order_type": "cert",
-                "code": code,
-                "amount": int(cert_fresh.get("amount") or 0),
-                "status": "active" if final_st == "paid" else final_st,
-                "is_active": final_st == "paid",
-                "expires_at": str(cert_fresh.get("expires_at") or "")[:10],
-                "buyer_chat_id": cert_fresh.get("buyer_chat_id"),
-            }
+        if just_paid or final_st == "paid":
+            with contextlib.suppress(Exception):
+                await _deliver_paid_certificate(bot_app or web_app.get("bot_app"), code)
+        return {
+            "order_type": "cert",
+            "code": code,
+            "amount": int(cert_fresh.get("amount") or 0),
+            "status": "active" if final_st == "paid" else final_st,
+            "is_active": final_st == "paid",
+            "expires_at": str(cert_fresh.get("expires_at") or "")[:10],
+            "recipient_name": cert_fresh.get("recipient_name") or "",
+            "delivery_channel": cert_fresh.get("delivery_channel") or "",
+            "delivery_contact": cert_fresh.get("delivery_contact") or "",
+            "buyer_chat_id": cert_fresh.get("buyer_chat_id"),
+        }
+
+    async def _watch_club_cert_payment(bot_app: Any, code: str, payment_id: str) -> None:
+        delays = [4, 5, 6, 8, 10, 12, 15, 20, 25, 30] + [30] * 25
+        for delay in delays:
+            await asyncio.sleep(delay)
+            try:
+                cert = database.get_gift_certificate(code)
+                if not cert:
+                    return
+                if cert.get("payment_status") in ("paid", "canceled"):
+                    if cert.get("payment_status") == "paid":
+                        await _deliver_paid_certificate(bot_app, code)
+                    return
+                st = await _reconcile_cert_order(code, bot_app=bot_app)
+                if st and st.get("status") in ("active", "paid", "canceled"):
+                    return
+            except Exception as exc:
+                logger.debug("_watch_club_cert_payment(%s): %s", code, exc)
 
     async def _reconcile_sub_order(sub_id: int, *, live_status: str | None = None) -> dict | None:
         async with _get_lock(_ORDER_LOCKS, f"sub:{sub_id}"):
@@ -2576,7 +2843,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
 
@@ -2602,14 +2869,6 @@ def register_club_routes(
                 out_state["certificate_issued"] = True
             return _json_response({"ok": True, **out_state})
 
-        if not ident["phone_linked"]:
-            return _json_response({
-                "ok": False,
-                "error": "phone_required",
-                "message": "Подтвердите номер телефона в @malesthetic_bot для отправки чека 54-ФЗ.",
-                "link_phone_url": f"https://t.me/{BOT_USERNAME}?start=linkphone",
-            }, status=409)
-
         try:
             amount = int(body.get("amount") or 0)
         except (TypeError, ValueError):
@@ -2622,6 +2881,89 @@ def register_club_routes(
             }, status=400)
         if body.get("expected_price") is not None and int(body.get("expected_price") or 0) != amount:
             return _json_response({"ok": False, "error": "price_mismatch", "message": "Сумма заказа не совпадает с каталогом салона."}, status=400)
+
+        raw_channel = body.get("delivery_channel")
+        delivery_channel = str(raw_channel or "").strip().lower()
+        delivery_contact = str(body.get("delivery_contact") or "").strip()[:160]
+        receipt_contact = str(body.get("receipt_contact") or "").strip()[:160]
+
+        if raw_channel is not None:
+            if delivery_channel not in ("telegram", "whatsapp", "email"):
+                return _json_response({
+                    "ok": False,
+                    "error": "invalid_delivery_channel",
+                    "message": "Выберите, куда отправить сертификат: Telegram, WhatsApp или Почта.",
+                }, status=400)
+            if not delivery_contact:
+                return _json_response({
+                    "ok": False,
+                    "error": "missing_delivery_contact",
+                    "message": "Укажите контакт, куда отправить электронный сертификат.",
+                }, status=400)
+            if delivery_channel == "email":
+                if not _EMAIL_RE.fullmatch(delivery_contact):
+                    return _json_response({
+                        "ok": False,
+                        "error": "bad_email",
+                        "message": "Введите корректный адрес электронной почты (например, name@mail.ru).",
+                    }, status=400)
+            elif delivery_channel == "whatsapp":
+                wa_norm = _normalize_phone_digits(delivery_contact)
+                if len(wa_norm) != 11 or not wa_norm.startswith("7"):
+                    return _json_response({
+                        "ok": False,
+                        "error": "bad_whatsapp_phone",
+                        "message": "Введите корректный номер WhatsApp (+7 9XX XXX-XX-XX).",
+                    }, status=400)
+                delivery_contact = "+" + wa_norm
+            elif delivery_channel == "telegram":
+                tg_norm_ph = _normalize_phone_digits(delivery_contact)
+                if len(tg_norm_ph) == 11 and tg_norm_ph.startswith("7"):
+                    delivery_contact = "+" + tg_norm_ph
+                elif _TG_USER_RE.fullmatch(delivery_contact):
+                    delivery_contact = "@" + delivery_contact.lstrip("@")
+                else:
+                    return _json_response({
+                        "ok": False,
+                        "error": "bad_telegram_contact",
+                        "message": "Укажите @username в Telegram или номер телефона (+7 9XX XXX-XX-XX).",
+                    }, status=400)
+        else:
+            if not ident["phone_linked"] and not ident.get("email"):
+                return _json_response({
+                    "ok": False,
+                    "error": "phone_required",
+                    "message": "Укажите телефон или почту для отправки чека 54-ФЗ и электронного сертификата.",
+                    "link_phone_url": f"https://t.me/{BOT_USERNAME}?start=linkphone",
+                }, status=409)
+            delivery_channel = "telegram"
+            delivery_contact = ("+" + _normalize_phone_digits(ident["phone"])) if ident["phone_linked"] else (ident.get("email") or "")
+
+        receipt_phone = ""
+        receipt_email = ""
+        if ident["phone_linked"]:
+            receipt_phone = ident["phone"]
+        if ident.get("email") and _EMAIL_RE.fullmatch(ident["email"]):
+            receipt_email = ident["email"]
+
+        if delivery_channel == "email" and _EMAIL_RE.fullmatch(delivery_contact):
+            receipt_email = receipt_email or delivery_contact
+        elif delivery_channel in ("whatsapp", "telegram") and delivery_contact.startswith("+7"):
+            receipt_phone = receipt_phone or delivery_contact
+
+        if receipt_contact:
+            rc_ph = _normalize_phone_digits(receipt_contact)
+            if len(rc_ph) == 11 and rc_ph.startswith("7"):
+                receipt_phone = receipt_phone or ("+" + rc_ph)
+            elif _EMAIL_RE.fullmatch(receipt_contact):
+                receipt_email = receipt_email or receipt_contact
+
+        if not receipt_phone and not receipt_email:
+            return _json_response({
+                "ok": False,
+                "error": "receipt_contact_required",
+                "message": "Укажите телефон (+7...) или e-mail для отправки электронного чека ЮKassa (54-ФЗ).",
+            }, status=400)
 
         if not yukassa_api.is_configured():
             return _json_response({"ok": False, "error": "payments_unavailable", "message": "Оплата временно недоступна."}, status=503)
@@ -2636,9 +2978,12 @@ def register_club_routes(
                     return _json_response(cached[1], status=cached[0])
 
             rec_name = str(body.get("recipient_name") or ident["display_name"] or "Гость").strip()[:80]
-            rec_phone = _normalize_phone_digits(str(body.get("recipient_phone") or ident["phone"]))
-            if len(rec_phone) != 11 or not rec_phone.startswith("7"):
-                rec_phone = _normalize_phone_digits(ident["phone"])
+            cand_rec_phone = (
+                delivery_contact if delivery_contact.startswith("+7")
+                else str(body.get("recipient_phone") or receipt_phone or ident["phone"] or "")
+            )
+            rec_phone = _normalize_phone_digits(cand_rec_phone)
+            stored_rec_phone = ("+" + rec_phone) if (len(rec_phone) == 11 and rec_phone.startswith("7")) else ""
 
             code = ""
             for _ in range(5):
@@ -2654,37 +2999,59 @@ def register_club_routes(
             database.save_gift_certificate(
                 code=code,
                 amount=amount,
-                recipient_phone="+" + rec_phone,
+                recipient_phone=stored_rec_phone,
                 recipient_name=rec_name,
                 expires_at=expires_at,
                 buyer_chat_id=ident["chat_id"],
                 payment_status="pending",
+                delivery_channel=delivery_channel,
+                delivery_contact=delivery_contact,
+                buyer_email=receipt_email,
             )
             return_url = _safe_club_return_url(
                 str(body.get("return_url") or ""),
                 f"order_type=cert&order_id={code}",
             )
             try:
-                payment = await yukassa_api.create_payment(
-                    amount_rub=amount,
-                    description=f"Подарочный сертификат «Мужская Эстетика» на {amount} ₽ ({code})",
-                    return_url=return_url,
-                    customer_phone=ident["phone"],
-                    metadata={"cert_code": code, "buyer_chat_id": str(ident["chat_id"]), "source": "club_pwa"},
-                    idempotence_key=f"cert-{code}",
-                )
+                pay_kwargs: dict[str, Any] = {
+                    "amount_rub": amount,
+                    "description": f"Подарочный сертификат «Мужская Эстетика» на {amount} ₽ ({code})",
+                    "return_url": return_url,
+                    "customer_phone": receipt_phone or "",
+                    "metadata": {
+                        "cert_code": code,
+                        "buyer_chat_id": str(ident["chat_id"]),
+                        "delivery_channel": delivery_channel,
+                        "source": "club_pwa",
+                    },
+                    "idempotence_key": f"cert-{code}",
+                }
+                if receipt_email:
+                    pay_kwargs["customer_email"] = receipt_email
+                try:
+                    payment = await yukassa_api.create_payment(**pay_kwargs)
+                except TypeError:
+                    pay_kwargs.pop("customer_email", None)
+                    payment = await yukassa_api.create_payment(**pay_kwargs)
             except Exception as exc:
                 logger.error("yukassa cert create failed: %s", exc)
                 if hasattr(database, "mark_cert_canceled"):
                     database.mark_cert_canceled(code)
-                return _json_response({"ok": False, "error": "payment_init_failed", "message": "Не удалось создать счёт в ЮKassa."}, status=502)
+                exc_s = str(exc)
+                err_msg = (
+                    "Секретный ключ API ЮKassa устарел и требует перевыпуска в личном кабинете ЮKassa (Интеграция → Ключи API)."
+                    if "401" in exc_s
+                    else "Не удалось создать счёт в ЮKassa. Попробуйте через минуту."
+                )
+                return _json_response({"ok": False, "error": "payment_init_failed", "message": err_msg}, status=502)
 
             payment_id = str(payment.get("id") or payment.get("payment_id") or "")
             database.set_cert_payment_id(code, payment_id)
             poller = get_payment_poller_fn() if get_payment_poller_fn else None
             bot_app = request.app.get("bot_app")
-            if poller and bot_app:
+            if poller and bot_app and ident["chat_id"] > 0:
                 asyncio.create_task(poller(bot_app, code, payment_id))
+            asyncio.create_task(_watch_club_cert_payment(bot_app, code, payment_id))
 
             ok_payload = {
                 "ok": True,
@@ -2694,6 +3061,9 @@ def register_club_routes(
                 "amount": amount,
                 "status": "pending",
                 "is_active": False,
+                "delivery_channel": delivery_channel,
+                "delivery_contact": delivery_contact,
+                "recipient_name": rec_name,
                 "payment_id": payment_id,
                 "confirmation_url": payment["confirmation_url"],
             }
@@ -2706,7 +3076,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
 
@@ -2900,7 +3270,175 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
+        mode = str(body.get("mode") or "view").strip().lower()
+
+        if mode == "staff_book":
+            staff_id, err_resp = _require_master_or_owner(ident, body)
+            if err_resp:
+                return err_resp
+            assert ident is not None and staff_id is not None
+
+            date_str = str(body.get("date") or "").strip()
+            time_str = str(body.get("time") or "").strip()
+            if not (_DATE_RE.fullmatch(date_str) and _TIME_RE.fullmatch(time_str)):
+                return _json_response(
+                    {"ok": False, "error": "bad_datetime", "message": "Выберите корректные дату и время записи."},
+                    status=400,
+                )
+            service_ids = _parse_service_ids(body.get("service_ids") or body.get("services"))
+            if not service_ids:
+                return _json_response(
+                    {"ok": False, "error": "missing_services", "message": "Выберите хотя бы одну услугу для записи."},
+                    status=400,
+                )
+            client_name = str(body.get("client_name") or "").strip()[:80]
+            if len(client_name) < 2:
+                return _json_response(
+                    {"ok": False, "error": "bad_client_name", "message": "Введите имя клиента (минимум 2 символа)."},
+                    status=400,
+                )
+            raw_phone = str(body.get("client_phone") or "").strip()
+            norm_phone = _normalize_phone_digits(raw_phone)
+            if len(norm_phone) != 11 or not norm_phone.startswith("7"):
+                return _json_response(
+                    {"ok": False, "error": "bad_client_phone", "message": "Введите корректный телефон клиента (+7 9XX XXX-XX-XX)."},
+                    status=400,
+                )
+            comment = str(body.get("comment") or "").strip()[:500]
+            iso_dt = f"{date_str}T{time_str}:00"
+            req_id = str(body.get("request_id") or "").strip()[:120]
+            actor_key = f"staff:{ident['chat_id']}"
+
+            async with _get_lock(_USER_LOCKS, f"staff_book:{staff_id}:{date_str}"):
+                if req_id:
+                    cached = database.club_idempotency_get("staff_book", actor_key, req_id)
+                    if cached:
+                        return _json_response(cached[1], status=cached[0])
+
+                res = await asyncio.to_thread(
+                    yc.create_booking,
+                    staff_id,
+                    service_ids,
+                    iso_dt,
+                    client_name,
+                    "+" + norm_phone,
+                    comment,
+                )
+                if not res.get("success"):
+                    code = res.get("code") or "booking_failed"
+                    st_http = 409 if code == "slot_taken" else (502 if code == "yclients_unavailable" else 400)
+                    return _json_response({
+                        "ok": False,
+                        "error": code,
+                        "message": res.get("error") or "Не удалось создать запись в YClients. Проверьте свободное время.",
+                    }, status=st_http)
+
+                yc._clear_staff_day_caches(staff_id, date_str)
+                _fire_record_event("create", res.get("record_id"))
+                ok_payload = {
+                    "ok": True,
+                    "record_id": res.get("record_id"),
+                    "staff_id": staff_id,
+                    "master_name": CLUB_MASTER_BY_ID[staff_id]["name"],
+                    "date": date_str,
+                    "time": time_str,
+                    "client_name": client_name,
+                    "service_ids": service_ids,
+                }
+                if req_id:
+                    database.club_idempotency_set("staff_book", actor_key, req_id, 200, ok_payload)
+                return _json_response(ok_payload, status=200)
+
+        if mode in ("staff_move", "staff_cancel"):
+            if not ident or ident["role"] not in ("master", "owner") or not ident["staff_id"]:
+                return _json_response({"ok": False, "error": "forbidden", "message": "Доступно только сотрудникам салона."}, status=403)
+            try:
+                record_id = int(body.get("record_id") or 0)
+            except (TypeError, ValueError):
+                record_id = 0
+            if record_id <= 0:
+                return _json_response({"ok": False, "error": "bad_record_id", "message": "Не указан ID записи."}, status=400)
+
+            rec, author_staff_id, err_resp = await _load_verified_master_record(ident, record_id)
+            if err_resp:
+                return err_resp
+            assert rec is not None and author_staff_id is not None
+
+            old_dt = _parse_record_msk(rec)
+            old_date_str = old_dt.strftime("%Y-%m-%d") if old_dt else ""
+            old_sid_raw = rec.get("staff_id") or ((rec.get("staff") or {}).get("id") if isinstance(rec.get("staff"), dict) else None)
+            old_sid = int(old_sid_raw) if old_sid_raw else author_staff_id
+
+            if mode == "staff_cancel":
+                with contextlib.suppress(Exception):
+                    database.mark_cancel_actor(record_id, "staff")
+                res = await asyncio.to_thread(yc.cancel_booking, record_id)
+                if not (res or {}).get("success"):
+                    return _json_response({
+                        "ok": False,
+                        "error": "cancel_failed",
+                        "message": (res or {}).get("error") or "YClients отклонил отмену записи.",
+                    }, status=409)
+                if old_date_str:
+                    yc._clear_staff_day_caches(old_sid, old_date_str)
+                with contextlib.suppress(Exception):
+                    loyalty.refund_for_cancelled_record(record_id)
+                _fire_record_event("delete", record_id, rec)
+                return _json_response({"ok": True, "record_id": record_id, "cancelled": True})
+
+            new_date = str(body.get("date") or "").strip()
+            new_time = str(body.get("time") or "").strip()
+            if not (_DATE_RE.fullmatch(new_date) and _TIME_RE.fullmatch(new_time)):
+                return _json_response(
+                    {"ok": False, "error": "bad_datetime", "message": "Укажите новые дату и время записи."},
+                    status=400,
+                )
+            target_sid = old_sid
+            if body.get("target_staff_id") is not None and str(body.get("target_staff_id")).strip() != "":
+                try:
+                    cand_target = int(body["target_staff_id"])
+                except (TypeError, ValueError):
+                    return _json_response({"ok": False, "error": "bad_staff"}, status=400)
+                if ident["role"] == "master" and cand_target != author_staff_id:
+                    return _json_response(
+                        {"ok": False, "error": "forbidden", "message": "Передача записи другому мастеру доступна руководителю."},
+                        status=403,
+                    )
+                if cand_target not in CLUB_MASTER_BY_ID:
+                    return _json_response({"ok": False, "error": "bad_staff"}, status=400)
+                target_sid = cand_target
+
+            new_dt_str = f"{new_date} {new_time}:00"
+            with contextlib.suppress(Exception):
+                database.mark_reschedule_actor(record_id, "staff")
+            res = await asyncio.to_thread(
+                yc.reschedule_booking,
+                record_id,
+                new_dt_str,
+                None,
+                target_sid if target_sid != old_sid else None,
+            )
+            if not (res or {}).get("success"):
+                return _json_response({
+                    "ok": False,
+                    "error": "reschedule_failed",
+                    "message": (res or {}).get("error") or "Новое время недоступно в YClients. Исходная запись сохранена.",
+                }, status=409)
+
+            if old_date_str:
+                yc._clear_staff_day_caches(old_sid, old_date_str)
+            yc._clear_staff_day_caches(target_sid, new_date)
+            _fire_record_event("update", record_id)
+            return _json_response({
+                "ok": True,
+                "record_id": int(res.get("record_id") or record_id),
+                "date": new_date,
+                "time": new_time,
+                "staff_id": target_sid,
+                "master_name": CLUB_MASTER_BY_ID[target_sid]["name"],
+            })
+
         staff_id, err_resp = _require_master_or_owner(ident, body)
         if err_resp:
             return err_resp
@@ -3027,7 +3565,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         try:
@@ -3092,22 +3630,44 @@ def register_club_routes(
         )
 
         rec_dt = _parse_record_msk(rec)
+        rec_sid_raw = rec.get("staff_id") or ((rec.get("staff") or {}).get("id") if isinstance(rec.get("staff"), dict) else None)
+        try:
+            rec_sid_val = int(rec_sid_raw) if rec_sid_raw is not None else author_staff_id
+        except (TypeError, ValueError):
+            rec_sid_val = author_staff_id
         rec_svcs = [
             str(s.get("title") or "Услуга").strip()
             for s in (rec.get("services") or [])
             if isinstance(s, dict)
         ]
+        rec_svc_ids = [
+            int(s["id"])
+            for s in (rec.get("services") or [])
+            if isinstance(s, dict) and str(s.get("id") or "").isdigit()
+        ]
+        rec_total_cost = sum(
+            round(float(s.get("cost") if s.get("cost") is not None else (s.get("price_min") or 0))) * max(1, int(s.get("amount") or 1))
+            for s in (rec.get("services") or [])
+            if isinstance(s, dict)
+        )
+        rec_dur_min = max(15, round(int(rec.get("seance_length") or rec.get("length") or 3600) / 60))
 
         return _json_response({
             "ok": True,
             "record": {
                 "record_id": record_id,
+                "staff_id": rec_sid_val,
+                "master_name": CLUB_MASTER_BY_ID.get(rec_sid_val, {}).get("name") or "Мастер",
                 "date": rec_dt.strftime("%Y-%m-%d") if rec_dt else "",
                 "time": rec_dt.strftime("%H:%M") if rec_dt else "",
+                "duration_min": rec_dur_min,
+                "total_cost": rec_total_cost,
                 "services": rec_svcs,
+                "service_ids": rec_svc_ids,
             },
             "client": {
                 "name": c_name,
+                "phone": c_phone if ident["role"] == "owner" else _mask_phone(c_phone),
                 "completed_visits": summ["completed_visits"],
                 "status_code": summ["status_code"],
                 "status_label": summ["status_label"],
@@ -3133,7 +3693,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         try:
@@ -3172,7 +3732,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         pub_key = derive_vapid_public_key_b64url(vapid_private_key)
@@ -3188,7 +3748,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         if ident["role"] not in ("master", "owner") or not ident["staff_id"]:
@@ -3204,17 +3764,49 @@ def register_club_routes(
 
         if mode == "status":
             bound = False
-            if endpoint and push_db_fn:
+            devices_count = 0
+            if push_db_fn:
                 try:
                     with contextlib.closing(push_db_fn()) as conn:
-                        row = conn.execute(
-                            "SELECT staff_id FROM master_push_subscriptions WHERE endpoint = ? LIMIT 1",
-                            (endpoint,),
+                        cnt_row = conn.execute(
+                            "SELECT COUNT(*) AS cnt FROM master_push_subscriptions WHERE staff_id = ?",
+                            (int(ident["staff_id"]),),
                         ).fetchone()
-                        bound = bool(row and int(row["staff_id"] or 0) == int(ident["staff_id"]))
+                        devices_count = int((cnt_row["cnt"] if cnt_row else 0) or 0)
+                        if endpoint:
+                            row = conn.execute(
+                                "SELECT staff_id FROM master_push_subscriptions WHERE endpoint = ? LIMIT 1",
+                                (endpoint,),
+                            ).fetchone()
+                            bound = bool(row and int(row["staff_id"] or 0) == int(ident["staff_id"]))
                 except Exception:
                     bound = False
-            return _json_response({"ok": True, "subscribed": bound})
+            return _json_response({"ok": True, "subscribed": bound, "devices_count": devices_count})
+
+        if mode == "test":
+            if not send_push_fn:
+                return _json_response({"ok": False, "error": "push_sender_unavailable", "message": "Сервис отправки Web Push не подключён."}, status=503)
+            master_obj = database.get_master_by_staff_id(int(ident["staff_id"])) or {
+                "yclients_staff_id": int(ident["staff_id"]),
+                "staff_id": int(ident["staff_id"]),
+                "telegram_chat_id": int(ident["chat_id"]),
+                "full_name": ident["display_name"],
+            }
+            sent_cnt = await send_push_fn(
+                master_obj,
+                title="Мужская Эстетика · Проверка Push",
+                body=f"Уведомления для {CLUB_MASTER_BY_ID[int(ident['staff_id'])]['name']} активны и доставляются мгновенно.",
+                url="/app/?tab=schedule",
+                tag=f"test-push-{ident['staff_id']}-{int(time.time())}",
+                data={"event": "push.test"},
+            )
+            if not sent_cnt:
+                return _json_response({
+                    "ok": False,
+                    "error": "no_active_devices",
+                    "message": "Нет активной подписки устройства. Откройте приложение с иконки «На экран Домой» (PWA) и нажмите «Включить Web Push».",
+                }, status=409)
+            return _json_response({"ok": True, "sent": int(sent_cnt)})
 
         keys = sub.get("keys") if isinstance(sub.get("keys"), dict) else {}
         if not endpoint or not keys.get("p256dh") or not keys.get("auth"):
@@ -3276,7 +3868,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         if ident["role"] not in ("master", "owner") or not ident["staff_id"]:
@@ -3410,7 +4002,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         o_err = _require_owner(ident)
         if o_err:
             return o_err
@@ -3516,7 +4108,7 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn)
+        ident = _resolve_ident(request, body)
         o_err = _require_owner(ident)
         if o_err:
             return o_err
@@ -3601,6 +4193,65 @@ def register_club_routes(
                 "salon_hours": {"open": SALON_OPEN_TIME, "close": SALON_CLOSE_TIME},
                 "masters": masters_shifts,
             })
+
+        if mode == "staff_access_list":
+            local_map = database.list_staff_login_contacts() if hasattr(database, "list_staff_login_contacts") else {}
+            yc_rows = await asyncio.to_thread(_get_yc_staff_rows_cached_sync, yc)
+            yc_by_sid = {int(r["id"]): r for r in (yc_rows or []) if isinstance(r, dict) and r.get("id")}
+            db_masters = {
+                int(m["yclients_staff_id"]): m
+                for m in (database.list_masters() or [])
+                if m.get("yclients_staff_id")
+            }
+            items = []
+            for cat in CLUB_MASTERS_CATALOG:
+                sid = cat["id"]
+                st = yc_by_sid.get(sid) or {}
+                u_obj = st.get("user") if isinstance(st.get("user"), dict) else {}
+                yc_ph = _normalize_phone_digits(str(u_obj.get("phone") or st.get("phone") or ""))
+                yc_em = str(u_obj.get("email") or st.get("email") or "").strip().lower()
+                loc = local_map.get(sid) or {}
+                db_m = db_masters.get(sid) or {}
+                eff_ph = loc.get("phone") or (("+" + yc_ph) if yc_ph else "")
+                eff_em = loc.get("email") or yc_em
+                items.append({
+                    "staff_id": sid,
+                    "name": cat["name"],
+                    "is_owner": sid == business_rules.OWNER_STAFF_ID,
+                    "phone": eff_ph,
+                    "phone_masked": _mask_phone(eff_ph),
+                    "email": eff_em,
+                    "yc_has_phone": bool(yc_ph),
+                    "telegram_bound": bool(db_m.get("telegram_chat_id") and int(db_m["telegram_chat_id"]) > 0),
+                })
+            return _json_response({"ok": True, "masters": items})
+
+        if mode == "staff_access_save":
+            try:
+                target_sid = int(body.get("staff_id") or 0)
+            except (TypeError, ValueError):
+                target_sid = 0
+            if target_sid not in CLUB_MASTER_BY_ID:
+                return _json_response({"ok": False, "error": "bad_staff", "message": "Выберите мастера филиала."}, status=400)
+            raw_ph = str(body.get("phone") or "").strip()
+            raw_em = str(body.get("email") or "").strip().lower()
+            norm_ph = _normalize_phone_digits(raw_ph) if raw_ph else ""
+            if raw_ph and (len(norm_ph) != 11 or not norm_ph.startswith("7")):
+                return _json_response({"ok": False, "error": "bad_phone", "message": "Введите телефон мастера в формате +7 9XX XXX-XX-XX."}, status=400)
+            if raw_em and not _EMAIL_RE.fullmatch(raw_em):
+                return _json_response({"ok": False, "error": "bad_email", "message": "Введите корректный e-mail мастера (Яндекс ID)."}, status=400)
+            if not norm_ph and not raw_em:
+                return _json_response({"ok": False, "error": "empty_contact", "message": "Укажите телефон или e-mail мастера для входа."}, status=400)
+            saved = database.upsert_staff_login_contact(target_sid, phone=norm_ph, email=raw_em)
+            if norm_ph:
+                found_c = database.find_client_by_phone(norm_ph)
+                if found_c and found_c.get("telegram_chat_id") and int(found_c["telegram_chat_id"]) > 0:
+                    database.bind_master_telegram_auto(
+                        target_sid,
+                        int(found_c["telegram_chat_id"]),
+                        full_name=CLUB_MASTER_BY_ID[target_sid]["name"],
+                    )
+            return _json_response({"ok": True, "saved": saved, "master_name": CLUB_MASTER_BY_ID[target_sid]["name"]})
 
         if mode not in ("preview", "apply"):
             return _json_response({"ok": False, "error": "bad_mode"}, status=400)

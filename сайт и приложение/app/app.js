@@ -22,6 +22,7 @@
     chatDraft: 'me_club_chat_draft_v1',
     chatDraftMsgId: 'me_club_chat_msg_id_v1',
     pendingOrder: 'me_club_pending_order_v1',
+    standaloneInstalled: 'me_club_standalone_installed_v1',
   };
 
   const API_URL = window.__CLUB_API_URL || '/app/api-proxy.php';
@@ -384,9 +385,23 @@
 
   function isStandaloneMode() {
     try {
-      if (window.navigator && window.navigator.standalone === true) return true;
-      if (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) return true;
-      if (document.referrer && document.referrer.indexOf('android-app://') === 0) return true;
+      const nativeBridge = Boolean(
+        window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.haptic
+      );
+      const standaloneNow = Boolean(
+        nativeBridge ||
+        (window.navigator && window.navigator.standalone === true) ||
+        (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+        (document.referrer && document.referrer.indexOf('android-app://') === 0)
+      );
+      if (standaloneNow) {
+        safeStorageSet(STORAGE_KEYS.standaloneInstalled, '1');
+        return true;
+      }
+      // Сохраняем признак установленной TWA/PWA при возврате с внешнего редиректа Яндекс ID или ЮKassa
+      if (safeStorageGet(STORAGE_KEYS.standaloneInstalled) === '1' && detectInstallPlatform() !== 'desktop') {
+        return true;
+      }
     } catch (_e) {}
     return false;
   }
@@ -472,6 +487,14 @@
       purchaseBusy: false,
       purchaseReqId: '',
       orderCheck: null,
+      certForm: {
+        amount: 3000,
+        channel: 'telegram', // 'telegram' | 'whatsapp' | 'email'
+        contact: '',
+        recipientName: '',
+        receiptContact: '',
+        error: '',
+      },
     },
 
     // Чат: AI-ассистент салона MAYA (консультация и запись в YClients)
@@ -512,6 +535,43 @@
       noteDraft: '',
       noteSaving: false,
       noteSavedMsg: '',
+      moveOpen: false,
+      moveStaffId: 0,
+      moveDate: '',
+      moveTime: '',
+      moveSlots: [],
+      moveSlotsLoading: false,
+      moveBusy: false,
+      moveError: '',
+      cancelConfirmOpen: false,
+      cancelBusy: false,
+    },
+    staffBook: {
+      open: false,
+      staffId: 0,
+      date: todayMoscowISO(),
+      time: '12:00',
+      clientName: '',
+      clientPhone: '',
+      comment: '',
+      services: [],
+      servicesLoading: false,
+      selectedServiceIds: [],
+      slots: [],
+      slotsLoading: false,
+      busy: false,
+      reqId: '',
+      error: '',
+    },
+    staffAccess: {
+      open: false,
+      loading: false,
+      items: [],
+      editingSid: 0,
+      phoneDraft: '',
+      emailDraft: '',
+      busy: false,
+      error: '',
     },
     masterSalary: {
       cycle: 'default',
@@ -522,7 +582,9 @@
     masterPush: {
       permission: typeof Notification !== 'undefined' ? Notification.permission : 'unsupported',
       subscribed: false,
+      devicesCount: 0,
       busy: false,
+      testBusy: false,
       error: '',
       info: '',
     },
@@ -639,9 +701,15 @@
       data = { ok: false, error: 'bad_json', message: 'Некорректный ответ сервера.' };
     }
 
-    if (resp.status === 401 && action !== 'poll' && action !== 'login') {
+    if (
+      resp.status === 401 &&
+      action !== 'poll' &&
+      action !== 'login' &&
+      action !== 'yandex_auth' &&
+      action !== 'yandex_start'
+    ) {
       handleSessionExpired();
-      const err = new Error(data.message || 'Сессия истекла. Войдите через @malesthetic_bot.');
+      const err = new Error(data.message || 'Сессия истекла. Войдите снова.');
       err.code = 'unauthorized';
       err.status = 401;
       throw err;
@@ -800,8 +868,11 @@
     cleanOAuthUrlParams();
 
     if (isYaCallback && yaErr) {
+      const yaErrDesc = params.get('error_description') || '';
       state.oauthReturnStatus = state.standalone ? '' : 'error';
-      state.oauthReturnError = 'Вход через Яндекс ID был отменён.';
+      state.oauthReturnError = yaErr === 'access_denied'
+        ? 'Вход через Яндекс ID был отменён.'
+        : ('Яндекс ID вернул ошибку' + (yaErrDesc ? (': ' + yaErrDesc) : (' (' + yaErr + ')')) + '. Попробуйте ещё раз.');
       state.authError = state.oauthReturnError;
       state.authStatus = 'login';
       render();
@@ -1150,7 +1221,7 @@
       const allowedViews = ROLE_ALLOWED_VIEWS[me.role] || ROLE_ALLOWED_VIEWS.guest;
 
       const params = new URLSearchParams(window.location.search);
-      const urlTab = params.get('tab');
+      const urlTab = params.get('tab') || params.get('panel');
       const urlDate = params.get('date');
       const orderType = params.get('order_type');
       const orderId = params.get('order_id');
@@ -1694,8 +1765,74 @@
     }
   }
 
-  async function purchaseCertificate(amount) {
+  function openShopCertCheckout(amount) {
+    if (!state.card.data && !state.card.loading) {
+      loadGuestCard(true);
+    }
+    const cf = state.card.certForm;
+    if (amount && [2000, 3000, 5000].includes(Number(amount))) {
+      cf.amount = Number(amount);
+    }
+    cf.error = '';
+    state.modal = { type: 'shop', data: {} };
+    render();
+  }
+
+  async function purchaseCertificate(amountOverride) {
     if (state.card.purchaseBusy) return;
+    const cf = state.card.certForm;
+    const amount = Number(amountOverride || cf.amount || 3000);
+    const channel = cf.channel || 'telegram';
+    const contact = String(cf.contact || '').trim();
+    const recipientName = String(cf.recipientName || '').trim();
+    const receiptContact = String(cf.receiptContact || '').trim();
+
+    cf.error = '';
+    if (!contact) {
+      cf.error =
+        channel === 'email'
+          ? 'Укажите E-mail, куда отправить электронный сертификат.'
+          : (channel === 'whatsapp'
+              ? 'Укажите номер телефона WhatsApp (+7...), куда отправить сертификат.'
+              : 'Укажите @username или номер телефона в Telegram для отправки сертификата.');
+      triggerHaptic('warning');
+      render();
+      return;
+    }
+    if (channel === 'email' && !/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(contact)) {
+      cf.error = 'Проверьте формат E-mail (например, name@mail.ru).';
+      triggerHaptic('warning');
+      render();
+      return;
+    }
+    if (channel === 'whatsapp') {
+      const digits = contact.replace(/\D/g, '');
+      if (digits.length < 10 || digits.length > 15) {
+        cf.error = 'Введите корректный номер WhatsApp (+7 9XX XXX-XX-XX).';
+        triggerHaptic('warning');
+        render();
+        return;
+      }
+    }
+    if (channel === 'telegram') {
+      const digits = contact.replace(/\D/g, '');
+      const isPhone = digits.length === 11 && (digits[0] === '7' || digits[0] === '8');
+      const isTgUser = /^@?[A-Za-z][A-Za-z0-9_]{3,31}$/.test(contact);
+      if (!isPhone && !isTgUser) {
+        cf.error = 'Для Telegram укажите @username или российский номер (+7 9XX XXX-XX-XX).';
+        triggerHaptic('warning');
+        render();
+        return;
+      }
+      const hasLinkedPhone = Boolean(state.me && state.me.phone_linked);
+      if (!isPhone && !hasLinkedPhone && !receiptContact) {
+        cf.error = 'Укажите ваш телефон (+7...) или E-mail для отправки фискального чека ЮKassa (54-ФЗ).';
+        triggerHaptic('warning');
+        render();
+        return;
+      }
+    }
+
     state.card.purchaseBusy = true;
     const reqId = state.card.purchaseReqId || newReqId('cert');
     state.card.purchaseReqId = reqId;
@@ -1704,8 +1841,12 @@
       const returnUrl = window.location.origin + '/app/';
       const res = await api('cert', {
         mode: 'create',
-        amount: Number(amount),
-        expected_price: Number(amount),
+        amount: amount,
+        expected_price: amount,
+        delivery_channel: channel,
+        delivery_contact: contact,
+        recipient_name: recipientName,
+        receipt_contact: receiptContact,
         return_url: returnUrl,
         request_id: reqId,
       });
@@ -1715,12 +1856,14 @@
         JSON.stringify({ orderType: 'cert', orderId: res.order_id || res.code })
       );
       if (res.confirmation_url) {
+        triggerHaptic('medium');
         window.location.href = res.confirmation_url;
         return;
       }
     } catch (err) {
       state.card.purchaseReqId = '';
-      showToast(err.message || 'Не удалось создать заказ сертификата.', true);
+      cf.error = err.message || 'Не удалось создать счёт в ЮKassa.';
+      showToast(cf.error, true);
     } finally {
       state.card.purchaseBusy = false;
       render();
@@ -2067,16 +2210,328 @@
       noteDraft: '',
       noteSaving: false,
       noteSavedMsg: '',
+      moveOpen: false,
+      moveStaffId: 0,
+      moveDate: '',
+      moveTime: '',
+      moveSlots: [],
+      moveSlotsLoading: false,
+      moveBusy: false,
+      moveError: '',
+      cancelConfirmOpen: false,
+      cancelBusy: false,
     };
     render();
     try {
       const res = await api('dossier', { record_id: recordId });
       state.dossier.data = res;
       state.dossier.noteDraft = (res.personal_note && res.personal_note.note) || '';
+      const rec = (res && res.record) || {};
+      state.dossier.moveStaffId = Number(rec.staff_id || (state.me && state.me.staff_id) || 1461615);
+      state.dossier.moveDate = rec.date || state.masterSchedule.date || todayMoscowISO();
+      state.dossier.moveTime = rec.time || '12:00';
     } catch (err) {
       state.dossier.error = err.message || 'Не удалось открыть досье клиента.';
     } finally {
       state.dossier.loading = false;
+      render();
+    }
+  }
+
+  async function loadDossierMoveSlots() {
+    const ds = state.dossier;
+    if (!ds.open || !ds.moveStaffId || !ds.moveDate) return;
+    ds.moveSlotsLoading = true;
+    render();
+    try {
+      const rec = (ds.data && ds.data.record) || {};
+      const svcIds = Array.isArray(rec.service_ids) ? rec.service_ids : [];
+      const res = await api('slots', {
+        staff_id: Number(ds.moveStaffId),
+        date: ds.moveDate,
+        service_ids: svcIds,
+      });
+      ds.moveSlots = Array.isArray(res.slots) ? res.slots : [];
+    } catch (_e) {
+      ds.moveSlots = [];
+    } finally {
+      ds.moveSlotsLoading = false;
+      render();
+    }
+  }
+
+  function toggleDossierMove() {
+    const ds = state.dossier;
+    ds.moveOpen = !ds.moveOpen;
+    ds.cancelConfirmOpen = false;
+    ds.moveError = '';
+    render();
+    if (ds.moveOpen) {
+      loadDossierMoveSlots();
+    }
+  }
+
+  async function submitDossierMove() {
+    const ds = state.dossier;
+    if (!ds.open || !ds.recordId || ds.moveBusy) return;
+    if (!ds.moveDate || !ds.moveTime) {
+      ds.moveError = 'Укажите дату и новое время записи.';
+      render();
+      return;
+    }
+    ds.moveBusy = true;
+    ds.moveError = '';
+    render();
+    try {
+      const res = await api('schedule', {
+        mode: 'staff_move',
+        record_id: ds.recordId,
+        date: ds.moveDate,
+        time: ds.moveTime,
+        target_staff_id: Number(ds.moveStaffId || 0) || undefined,
+      });
+      ds.open = false;
+      showToast('Запись перенесена на ' + fmtDateHuman(res.date) + ' · ' + res.time + ' (' + (res.master_name || 'YClients') + ').');
+      await loadMasterSchedule();
+    } catch (err) {
+      ds.moveBusy = false;
+      ds.moveError = err.message || 'Не удалось перенести запись. Исходный визит сохранён.';
+      render();
+    }
+  }
+
+  async function submitDossierCancel() {
+    const ds = state.dossier;
+    if (!ds.open || !ds.recordId || ds.cancelBusy) return;
+    ds.cancelBusy = true;
+    ds.moveError = '';
+    render();
+    try {
+      await api('schedule', {
+        mode: 'staff_cancel',
+        record_id: ds.recordId,
+      });
+      ds.open = false;
+      showToast('Запись отменена в YClients.');
+      await loadMasterSchedule();
+    } catch (err) {
+      ds.cancelBusy = false;
+      ds.moveError = err.message || 'Не удалось отменить запись.';
+      render();
+    }
+  }
+
+  // ─── Создание новой записи прямо из сетки графика YClients ────────────────
+
+  async function loadStaffBookCatalog(staffId, dateStr, selectedSvcIds) {
+    const sb = state.staffBook;
+    sb.servicesLoading = true;
+    sb.slotsLoading = true;
+    render();
+    try {
+      const svcRes = await api('services', { staff_id: Number(staffId) });
+      sb.services = Array.isArray(svcRes.services) ? svcRes.services : [];
+      const validIds = new Set(sb.services.map((s) => Number(s.id)));
+      sb.selectedServiceIds = (selectedSvcIds || sb.selectedServiceIds || []).filter((id) => validIds.has(Number(id)));
+      if (!sb.selectedServiceIds.length && sb.services.length) {
+        const defaultHaircut = sb.services.find((s) => /стрижк/i.test(s.title)) || sb.services[0];
+        if (defaultHaircut) sb.selectedServiceIds = [Number(defaultHaircut.id)];
+      }
+    } catch (err) {
+      sb.services = [];
+      sb.error = err.message || 'Не удалось загрузить услуги мастера.';
+    } finally {
+      sb.servicesLoading = false;
+    }
+
+    await refreshStaffBookSlots();
+  }
+
+  async function refreshStaffBookSlots() {
+    const sb = state.staffBook;
+    if (!sb.staffId || !sb.date) {
+      sb.slotsLoading = false;
+      render();
+      return;
+    }
+    sb.slotsLoading = true;
+    render();
+    try {
+      const slRes = await api('slots', {
+        staff_id: Number(sb.staffId),
+        date: sb.date,
+        service_ids: sb.selectedServiceIds,
+      });
+      sb.slots = Array.isArray(slRes.slots) ? slRes.slots : [];
+      if (sb.slots.length && (!sb.time || !/^\d{2}:\d{2}$/.test(sb.time))) {
+        sb.time = sb.slots[0];
+      }
+    } catch (_e) {
+      sb.slots = [];
+    } finally {
+      sb.slotsLoading = false;
+      render();
+    }
+  }
+
+  function openStaffBookModal(prefillStaffId, prefillTime, prefillDate) {
+    if (!state.me || (state.me.role !== 'master' && state.me.role !== 'owner')) return;
+    const isOwner = state.me.role === 'owner';
+    const ownSid = Number(state.me.staff_id || 1461615);
+    let sid = ownSid;
+    if (isOwner) {
+      if (prefillStaffId && STAFF_CATALOG.some((s) => s.id === Number(prefillStaffId))) {
+        sid = Number(prefillStaffId);
+      } else if (state.masterSchedule.staffFilter !== 'all' && Number(state.masterSchedule.staffFilter)) {
+        sid = Number(state.masterSchedule.staffFilter);
+      } else if (state.masterSchedule.columns && state.masterSchedule.columns.length) {
+        const wCol = state.masterSchedule.columns.find((c) => c.is_working) || state.masterSchedule.columns[0];
+        sid = Number(wCol.staff_id || ownSid);
+      }
+    }
+    const dt = prefillDate || state.masterSchedule.date || todayMoscowISO();
+    const tm = prefillTime && /^\d{2}:\d{2}$/.test(prefillTime) ? prefillTime : '12:00';
+    state.staffBook = {
+      open: true,
+      staffId: sid,
+      date: dt,
+      time: tm,
+      clientName: '',
+      clientPhone: '+7',
+      comment: '',
+      services: [],
+      servicesLoading: true,
+      selectedServiceIds: [],
+      slots: [],
+      slotsLoading: true,
+      busy: false,
+      reqId: newReqId('sbook'),
+      error: '',
+    };
+    triggerHaptic('light');
+    render();
+    loadStaffBookCatalog(sid, dt, []);
+  }
+
+  async function submitStaffBook() {
+    const sb = state.staffBook;
+    if (!sb.open || sb.busy) return;
+    sb.error = '';
+    if (!sb.clientName || sb.clientName.trim().length < 2) {
+      sb.error = 'Введите имя клиента.';
+      triggerHaptic('warning');
+      render();
+      return;
+    }
+    const phDigits = String(sb.clientPhone || '').replace(/\D/g, '');
+    if (phDigits.length !== 11 || (phDigits[0] !== '7' && phDigits[0] !== '8')) {
+      sb.error = 'Введите корректный телефон клиента (+7 9XX XXX-XX-XX).';
+      triggerHaptic('warning');
+      render();
+      return;
+    }
+    if (!sb.selectedServiceIds.length) {
+      sb.error = 'Выберите хотя бы одну услугу.';
+      triggerHaptic('warning');
+      render();
+      return;
+    }
+    if (!sb.date || !sb.time) {
+      sb.error = 'Выберите дату и время записи.';
+      triggerHaptic('warning');
+      render();
+      return;
+    }
+    sb.busy = true;
+    render();
+    try {
+      const res = await api('schedule', {
+        mode: 'staff_book',
+        staff_id: Number(sb.staffId),
+        date: sb.date,
+        time: sb.time,
+        service_ids: sb.selectedServiceIds,
+        client_name: sb.clientName.trim(),
+        client_phone: sb.clientPhone.trim(),
+        comment: sb.comment.trim(),
+        request_id: sb.reqId || newReqId('sbook'),
+      });
+      sb.open = false;
+      showToast('Клиент ' + (res.client_name || sb.clientName.trim()) + ' записан на ' + fmtDateHuman(res.date) + ' · ' + res.time + '!');
+      await loadMasterSchedule(res.date);
+    } catch (err) {
+      sb.busy = false;
+      sb.reqId = newReqId('sbook');
+      sb.error = err.message || 'Не удалось создать запись в YClients.';
+      render();
+    }
+  }
+
+  function openGridShiftEditorForColumn(staffId) {
+    if (!state.me || state.me.role !== 'owner') return;
+    const ms = state.masterSchedule;
+    const cols = ms.columns || [];
+    const targetSid = Number(staffId) || (ms.staffFilter !== 'all' ? Number(ms.staffFilter) : Number(state.me.staff_id || 1461615));
+    const col = cols.find((c) => Number(c.staff_id) === targetSid);
+    const cat = STAFF_CATALOG.find((x) => x.id === targetSid) || { name: 'Мастер' };
+    openShiftEditor(targetSid, (col && col.master_name) || cat.name, {
+      date: ms.date,
+      is_working: Boolean(col && col.is_working),
+      slots: (col && col.shift_slots) || [],
+      bookings: ((col && col.records) || []).map((r) => ({
+        record_id: r.record_id,
+        time: r.time,
+        end_time: r.end_time,
+        client_name: r.client_name,
+      })),
+    });
+  }
+
+  async function openStaffAccessModal() {
+    if (!state.me || state.me.role !== 'owner') return;
+    state.staffAccess = {
+      open: true,
+      loading: true,
+      items: [],
+      editingSid: 0,
+      phoneDraft: '',
+      emailDraft: '',
+      busy: false,
+      error: '',
+    };
+    render();
+    try {
+      const res = await api('shift', { mode: 'staff_access_list' });
+      state.staffAccess.items = Array.isArray(res.masters) ? res.masters : [];
+    } catch (err) {
+      state.staffAccess.error = err.message || 'Не удалось загрузить доступы мастеров.';
+    } finally {
+      state.staffAccess.loading = false;
+      render();
+    }
+  }
+
+  async function saveStaffAccessItem() {
+    const sa = state.staffAccess;
+    if (!sa.open || !sa.editingSid || sa.busy) return;
+    sa.busy = true;
+    sa.error = '';
+    render();
+    try {
+      const res = await api('shift', {
+        mode: 'staff_access_save',
+        staff_id: sa.editingSid,
+        phone: sa.phoneDraft,
+        email: sa.emailDraft,
+      });
+      showToast('Данные для входа мастера ' + (res.master_name || '') + ' сохранены.');
+      const listRes = await api('shift', { mode: 'staff_access_list' });
+      sa.items = Array.isArray(listRes.masters) ? listRes.masters : [];
+      sa.editingSid = 0;
+    } catch (err) {
+      sa.error = err.message || 'Не удалось сохранить контакты мастера.';
+    } finally {
+      sa.busy = false;
       render();
     }
   }
@@ -2135,20 +2590,39 @@
       typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
     state.masterPush.error = '';
     try {
+      let endpoint = '';
       if ('serviceWorker' in navigator && 'PushManager' in window) {
         const reg = await navigator.serviceWorker.getRegistration('/app/');
         const sub = reg && reg.pushManager ? await reg.pushManager.getSubscription() : null;
         if (sub && sub.endpoint) {
-          const st = await api('push', { mode: 'status', endpoint: sub.endpoint });
-          state.masterPush.subscribed = Boolean(st.subscribed);
-        } else {
-          state.masterPush.subscribed = false;
+          endpoint = sub.endpoint;
         }
       }
+      const st = await api('push', { mode: 'status', endpoint });
+      state.masterPush.devicesCount = Number(st.devices_count || 0);
+      state.masterPush.subscribed = Boolean(st.subscribed) || (!endpoint && state.masterPush.devicesCount > 0);
     } catch (_e) {
       state.masterPush.subscribed = false;
     }
     render();
+  }
+
+  async function sendTestMasterPush() {
+    if (state.masterPush.testBusy) return;
+    state.masterPush.testBusy = true;
+    state.masterPush.error = '';
+    state.masterPush.info = '';
+    render();
+    try {
+      const res = await api('push', { mode: 'test' });
+      state.masterPush.info = 'Тестовое уведомление отправлено на ваши устройства (' + (res.sent || 1) + '). Проверьте баннер на экране телефона!';
+      showToast('Тестовый Push отправлен!');
+    } catch (err) {
+      state.masterPush.error = err.message || 'Не удалось отправить тестовое уведомление.';
+    } finally {
+      state.masterPush.testBusy = false;
+      render();
+    }
   }
 
   async function enableMasterPushByClick() {
@@ -2350,7 +2824,7 @@
 
   async function applyShiftChange() {
     const ed = state.ownerShifts.editor;
-    if (!ed || ed.busy || !ed.preview) return;
+    if (!ed || ed.busy) return;
     ed.busy = true;
     ed.error = '';
     render();
@@ -2367,10 +2841,15 @@
       state.ownerShifts.editor = null;
       showToast(
         res.is_working
-          ? 'Смена сохранена и перечитана из YClients (свободных слотов для гостей: ' + slotsCount + ').'
-          : 'Назначен выходной — график перечитан из YClients.'
+          ? 'Смена сохранена в YClients (свободных слотов: ' + slotsCount + ').'
+          : 'Назначен выходной — график обновлён в YClients.'
       );
-      await loadOwnerShifts();
+      if (state.activeTab === 'schedule') {
+        await loadMasterSchedule();
+      }
+      if (state.activeTab === 'shifts' || state.ownerShifts.data) {
+        await loadOwnerShifts();
+      }
     } catch (err) {
       ed.busy = false;
       ed.error = err.message || 'Не удалось сохранить смену в YClients.';
@@ -3456,23 +3935,28 @@
           '<span class="badge ' + (c.status === 'active' ? 'badge-accent' : '') + '">' + esc(c.status_label) + '</span>' +
           '</div>' +
           '<div class="mono" style="font-size:12px;">Код: ' + esc(c.code) + '</div>' +
+          (c.delivery_channel && c.delivery_contact
+            ? '<div class="mono" style="font-size:10.5px;color:var(--ink-dim);margin-top:3px;">Отправка: ' +
+              esc(c.delivery_channel === 'email' ? 'Почта' : (c.delivery_channel === 'whatsapp' ? 'WhatsApp' : 'Telegram')) +
+              ' · ' + esc(c.delivery_contact) + '</div>'
+            : '') +
           '<div class="mono" style="font-size:11px;color:var(--ink-dim);margin-top:3px;">Действует до ' + esc(fmtDateHuman(c.expires_at)) + '</div>' +
           '</div>';
       }
     }
 
-    // Магазин онлайн · ЮKassa (только подарочные сертификаты)
+    // Магазин онлайн · ЮKassa (электронные подарочные сертификаты с выбором доставки)
     const cat = d.catalog || { certificates: [] };
     html +=
       '<div id="guest-shop-section" class="section-head-row"><h3 class="section-label">Магазин · Сертификаты</h3><span class="section-rule"></span></div>' +
       '<div class="atile">' +
-      '<div style="font-size:12.5px;color:var(--ink-dim);margin-bottom:12px;">Электронный подарочный сертификат действует 12 месяцев и появляется в карте сразу после подтверждения оплаты в ЮKassa.</div>' +
+      '<div style="font-size:12.5px;color:var(--ink-dim);margin-bottom:12px;">Электронный подарочный сертификат действует 12 месяцев. Оплата через <strong>ЮKassa</strong> (Карта / СБП / T-Pay / SberPay) с доставкой на <strong>Почту</strong>, <strong>WhatsApp</strong> или <strong>Telegram</strong>.</div>' +
       '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;">';
     for (const item of (cat.certificates || [])) {
       html +=
-        '<button type="button" class="btn btn-surface" style="flex-direction:column;padding:12px 6px;border-radius:16px;min-height:58px;" data-act="buy-cert" data-amount="' + esc(item.amount) + '" ' + (state.card.purchaseBusy ? 'disabled' : '') + '>' +
-        '<span class="mono" style="font-size:13px;">' + esc(fmtRub(item.amount)) + '</span>' +
-        '<span style="font-size:8.5px;color:var(--ink-dim);margin-top:3px;">Купить</span>' +
+        '<button type="button" class="btn btn-surface" style="flex-direction:column;padding:12px 6px;border-radius:16px;min-height:58px;" data-act="open-cert-checkout" data-amount="' + esc(item.amount) + '" ' + (state.card.purchaseBusy ? 'disabled' : '') + '>' +
+        '<span class="mono" style="font-size:13px;font-weight:600;">' + esc(fmtRub(item.amount)) + '</span>' +
+        '<span style="font-size:8.5px;color:var(--ink-dim);margin-top:3px;">Оформить</span>' +
         '</button>';
     }
     html += '</div></div>';
@@ -3672,7 +4156,8 @@
     const minColPx = nCols === 1 ? 260 : 114;
     const innerMinW = GUTTER_PX + nCols * minColPx;
 
-    // 1. Шапка колонок мастеров (как в журнале YClients: портрет + имя + часы смены)
+    // 1. Шапка колонок мастеров (у руководителя нажатие открывает изменение графика смены мастера)
+    const isOwner = Boolean(state.me && state.me.role === 'owner');
     let colHeadersHTML = '<div class="yc-col-headers">';
     for (const col of visibleCols) {
       const shiftHrs =
@@ -3682,14 +4167,19 @@
       const avInner = col.photo
         ? '<img src="' + esc(col.photo) + '" alt="" loading="lazy" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'inline\';"><span style="display:none;">' + esc(col.initials) + '</span>'
         : esc(col.initials);
+      const headTag = isOwner ? 'button type="button"' : 'div';
+      const headClose = isOwner ? 'button' : 'div';
+      const headAct = isOwner
+        ? ' data-act="grid-edit-shift" data-sid="' + esc(col.staff_id) + '" title="Изменить смену мастера"'
+        : '';
       colHeadersHTML +=
-        '<div class="yc-col-head ' + (nCols === 1 ? 'single' : '') + '">' +
+        '<' + headTag + ' class="yc-col-head ' + (nCols === 1 ? 'single ' : '') + (isOwner ? 'is-editable' : '') + '"' + headAct + '>' +
         '<span class="yc-col-avatar">' + avInner + '</span>' +
         '<div class="yc-col-meta">' +
         '<div class="yc-col-name">' + esc(nCols === 1 ? col.master_name : col.short_name) + '</div>' +
-        '<div class="yc-col-hours">' + esc(shiftHrs) + ' · ' + esc((col.records || []).length) + ' зап.</div>' +
+        '<div class="yc-col-hours">' + esc(shiftHrs) + (isOwner ? ' ✎' : '') + ' · ' + esc((col.records || []).length) + ' зап.</div>' +
         '</div>' +
-        '</div>';
+        '</' + headClose + '>';
     }
     colHeadersHTML += '</div>';
 
@@ -3742,7 +4232,7 @@
       }
       intervals.sort((a, b) => a.sMin - b.sMin);
 
-      // Пунктирные свободные окна >= 45 мин внутри рабочей смены
+      // Пунктирные свободные окна >= 45 мин внутри рабочей смены (нажатие сразу открывает запись на это время)
       if (col.is_working) {
         const wFrom = col.shift_slots && col.shift_slots.length
           ? Math.max(startMin, parseHHMMToMin(col.shift_slots[0].from) || startMin)
@@ -3756,20 +4246,22 @@
           if (iv.sMin - cursor >= 45) {
             const gTop = Math.round(10 + ((cursor - startMin) / 60) * HOUR_PX + 2);
             const gH = Math.max(22, Math.round(((iv.sMin - cursor) / 60) * HOUR_PX - 4));
+            const startHH = minToHHMM(cursor);
             trackInner +=
-              '<div class="yc-free-gap" style="top:' + gTop + 'px;height:' + gH + 'px;">' +
-              (nCols <= 2 ? ('Свободно ' + minToHHMM(cursor) + '–' + minToHHMM(iv.sMin)) : (minToHHMM(cursor))) +
-              '</div>';
+              '<button type="button" class="yc-free-gap is-clickable" style="top:' + gTop + 'px;height:' + gH + 'px;" data-act="open-staff-book" data-sid="' + esc(col.staff_id) + '" data-time="' + esc(startHH) + '">' +
+              (nCols <= 2 ? ('+ Свободно ' + startHH + '–' + minToHHMM(iv.sMin)) : ('+ ' + startHH)) +
+              '</button>';
           }
           cursor = Math.max(cursor, iv.eMin);
         }
         if (wTo - cursor >= 45) {
           const gTop = Math.round(10 + ((cursor - startMin) / 60) * HOUR_PX + 2);
           const gH = Math.max(22, Math.round(((wTo - cursor) / 60) * HOUR_PX - 4));
+          const startHH = minToHHMM(cursor);
           trackInner +=
-            '<div class="yc-free-gap" style="top:' + gTop + 'px;height:' + gH + 'px;">' +
-            (nCols <= 2 ? ('Свободно ' + minToHHMM(cursor) + '–' + minToHHMM(wTo)) : (minToHHMM(cursor))) +
-            '</div>';
+            '<button type="button" class="yc-free-gap is-clickable" style="top:' + gTop + 'px;height:' + gH + 'px;" data-act="open-staff-book" data-sid="' + esc(col.staff_id) + '" data-time="' + esc(startHH) + '">' +
+            (nCols <= 2 ? ('+ Свободно ' + startHH + '–' + minToHHMM(wTo)) : ('+ ' + startHH)) +
+            '</button>';
         }
       }
 
@@ -3796,7 +4288,7 @@
       }
 
       canvasInner +=
-        '<div class="yc-col-track ' + (!col.is_working ? 'off-day' : '') + '" style="left:' + colLeftCalc + ';width:' + colWidthCalc + ';">' +
+        '<div class="yc-col-track ' + (!col.is_working ? 'off-day' : '') + '" style="left:' + colLeftCalc + ';width:' + colWidthCalc + ';" data-track-sid="' + esc(col.staff_id) + '" data-track-working="' + (col.is_working ? '1' : '0') + '">' +
         trackInner +
         '</div>';
     });
@@ -3893,16 +4385,20 @@
         '</div>';
     }
 
-    // Компактная панель: календарь, переключатель Сетка YClients / Список и Web Push
+    // Компактная панель: + Записать, График смены, Сетка / Список, календарь и Web Push
     html +=
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:10px;flex-wrap:wrap;">' +
-      '<div style="display:flex;gap:5px;">' +
-      '<button type="button" class="back-btn" style="' + (ms.viewMode === 'grid' ? 'background:var(--pill-dark);color:var(--pill-dark-ink);border-color:var(--pill-dark);' : '') + '" data-act="sched-view" data-mode="grid">Сетка YClients</button>' +
+      '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
+      '<button type="button" class="back-btn" style="background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:700;" data-act="open-staff-book">+ Записать</button>' +
+      (isOwner
+        ? '<button type="button" class="back-btn" data-act="grid-edit-shift" data-sid="' + esc(ms.staffFilter === 'all' ? (visibleCols[0] ? visibleCols[0].staff_id : ownSid) : ms.staffFilter) + '">✎ Смена</button>'
+        : '') +
+      '<button type="button" class="back-btn" style="' + (ms.viewMode === 'grid' ? 'background:var(--pill-dark);color:var(--pill-dark-ink);border-color:var(--pill-dark);' : '') + '" data-act="sched-view" data-mode="grid">Сетка</button>' +
       '<button type="button" class="back-btn" style="' + (ms.viewMode === 'list' ? 'background:var(--pill-dark);color:var(--pill-dark-ink);border-color:var(--pill-dark);' : '') + '" data-act="sched-view" data-mode="list">Список</button>' +
       '</div>' +
       '<div style="display:flex;align-items:center;gap:6px;">' +
       (mp.subscribed
-        ? '<button type="button" class="back-btn" data-act="disable-push" ' + (mp.busy ? 'disabled' : '') + '>🔔 Push вкл</button>'
+        ? '<button type="button" class="back-btn" data-act="go-tab" data-tab="notifications">🔔 Вкл</button>'
         : '<button type="button" class="back-btn" data-act="enable-push" ' + (mp.busy ? 'disabled' : '') + '>🔔 Push</button>') +
       '<input type="date" id="master-date-picker" class="input mono" style="width:auto;padding:5px 8px;font-size:10.5px;border-radius:999px;" value="' + esc(ms.date) + '">' +
       '</div>' +
@@ -4037,20 +4533,32 @@
 
   function renderMasterNotificationsTab() {
     const mp = state.masterPush;
+    const pushSupportedHere = typeof Notification !== 'undefined' && ('serviceWorker' in navigator) && ('PushManager' in window);
+    const hasServerDevices = Number(mp.devicesCount || 0) > 0;
     return (
       '<p class="eyebrow">Оповещения сотрудника</p>' +
       '<h1 class="page-title">Web Push</h1>' +
       '<div class="atile strong">' +
       '<div style="font-size:13px;color:var(--ink-dim);line-height:1.55;margin-bottom:14px;">' +
-      'Получайте уведомления о <strong>новой записи</strong>, <strong>переносе</strong> и <strong>отмене</strong> ваших визитов. Нажатие на уведомление открывает ваш график. При выходе из аккаунта подписка устройства отвязывается.' +
+      'Получайте уведомления о <strong>новой записи</strong>, <strong>переносе</strong> и <strong>отмене</strong> ваших визитов из любого источника (сайт, YClients, приложение). Нажатие на уведомление сразу открывает вашу сетку графика.' +
       '</div>' +
-      '<div class="data-row"><span style="color:var(--ink-dim);">Разрешение браузера</span><span class="mono">' + esc(mp.permission) + '</span></div>' +
-      '<div class="data-row" style="margin-bottom:14px;"><span style="color:var(--ink-dim);">Статус устройства</span><span class="badge ' + (mp.subscribed ? 'badge-ok' : '') + '">' + (mp.subscribed ? 'Подключено' : 'Не подключено') + '</span></div>' +
-      (mp.subscribed
-        ? '<button type="button" class="btn btn-outline btn-full" data-act="disable-push" ' + (mp.busy ? 'disabled' : '') + '>Отключить уведомления на устройстве</button>'
-        : '<button type="button" class="btn btn-primary btn-full" data-act="enable-push" ' + (mp.busy ? 'disabled' : '') + '>Включить Web Push уведомления</button>') +
+      '<div class="data-row"><span style="color:var(--ink-dim);">Подключено устройств на сервере</span><span class="mono" style="font-weight:600;">' + esc(mp.devicesCount || 0) + '</span></div>' +
+      '<div class="data-row"><span style="color:var(--ink-dim);">Разрешение текущего окна</span><span class="mono">' + esc(pushSupportedHere ? mp.permission : (hasServerDevices ? 'активно на iPhone PWA' : 'только в ярлыке Домой')) + '</span></div>' +
+      '<div class="data-row" style="margin-bottom:14px;"><span style="color:var(--ink-dim);">Статус оповещений</span><span class="badge ' + ((mp.subscribed || hasServerDevices) ? 'badge-ok' : '') + '">' + ((mp.subscribed || hasServerDevices) ? 'Подключено' : 'Не подключено') + '</span></div>' +
+      '<div style="display:flex;flex-direction:column;gap:8px;">' +
+      (pushSupportedHere
+        ? (mp.subscribed
+            ? '<button type="button" class="btn btn-outline btn-full" data-act="disable-push" ' + (mp.busy ? 'disabled' : '') + '>Отключить уведомления на этом устройстве</button>'
+            : '<button type="button" class="btn btn-primary btn-full" data-act="enable-push" ' + (mp.busy ? 'disabled' : '') + '>Включить Web Push уведомления</button>')
+        : (!hasServerDevices
+            ? '<div class="card-subtle" style="margin:0;font-size:12px;color:var(--ink-dim);">На iPhone системные Web Push приходят через ярлык Safari «На экран Домой». Откройте ярлык с рабочего стола и нажмите «Включить Web Push» один раз.</div>'
+            : '')) +
+      ((mp.subscribed || hasServerDevices)
+        ? '<button type="button" class="hero-cta-pill" data-act="test-push" ' + (mp.testBusy ? 'disabled' : '') + '><span>' + (mp.testBusy ? 'Отправляем пуш…' : 'Проверить пуш на телефон') + '</span></button>'
+        : '') +
       '</div>' +
-      (mp.info ? '<div class="banner">' + esc(mp.info) + '</div>' : '') +
+      '</div>' +
+      (mp.info ? '<div class="banner banner-accent">' + esc(mp.info) + '</div>' : '') +
       (mp.error ? '<div class="banner banner-error">' + esc(mp.error) + '</div>' : '')
     );
   }
@@ -4276,8 +4784,10 @@
   function renderOwnerShiftsTab() {
     const sh = state.ownerShifts;
     let html =
-      '<p class="eyebrow">График работы · YClients</p>' +
-      '<h1 class="page-title">Смены мастеров</h1>' +
+      '<div style="display:flex;align-items:flex-end;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">' +
+      '<div><p class="eyebrow">График работы · YClients</p><h1 class="page-title" style="margin-bottom:0;">Смены мастеров</h1></div>' +
+      '<button type="button" class="back-btn" data-act="open-staff-access">🔑 Вход мастеров</button>' +
+      '</div>' +
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px;">' +
       '<button type="button" class="back-btn" data-act="shifts-nav" data-delta="-7">← −7 дн</button>' +
       '<input type="date" id="owner-shifts-date" class="input mono" style="width:auto;padding:5px 9px;font-size:11px;" value="' + esc(sh.dateFrom) + '">' +
@@ -4351,14 +4861,69 @@
         const c = ds.data.client || {};
         const rec = ds.data.record || {};
         const wishes = (ds.data.wishes && ds.data.wishes.wishes) || '';
+        const isOwner = Boolean(state.me && state.me.role === 'owner');
+        let movePanelHTML = '';
+        if (ds.moveOpen) {
+          const masterChips = isOwner
+            ? '<div style="margin-bottom:10px;"><div class="field-label">Мастер записи</div><div class="chip-row">' +
+              STAFF_CATALOG.map((st) =>
+                '<button type="button" class="service-pill-chip ' + (Number(ds.moveStaffId) === st.id ? 'active' : '') + '" data-act="dossier-move-master" data-sid="' + st.id + '">' + esc(st.short) + '</button>'
+              ).join('') +
+              '</div></div>'
+            : '';
+          const slotsRow = ds.moveSlotsLoading
+            ? '<div class="mono" style="font-size:11px;color:var(--ink-dim);margin-bottom:8px;">Проверяем свободные окна YClients…</div>'
+            : (ds.moveSlots && ds.moveSlots.length
+                ? '<div style="margin-bottom:10px;"><div class="field-label">Свободные окна YClients</div><div class="chip-row">' +
+                  ds.moveSlots.map((tm) =>
+                    '<button type="button" class="service-pill-chip mono ' + (ds.moveTime === tm ? 'active' : '') + '" data-act="dossier-move-slot" data-time="' + esc(tm) + '">' + esc(tm) + '</button>'
+                  ).join('') +
+                  '</div></div>'
+                : '');
+          movePanelHTML =
+            '<div class="atile strong" style="margin-bottom:10px;">' +
+            '<div class="eyebrow" style="margin-bottom:8px;">Перенос записи (неразрушающий PUT · сохраняет услуги и скидки)</div>' +
+            masterChips +
+            '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">' +
+            '<div><label class="field-label" for="dossier-move-date">Дата</label><input id="dossier-move-date" type="date" class="input mono" value="' + esc(ds.moveDate) + '"></div>' +
+            '<div><label class="field-label" for="dossier-move-time">Время</label><input id="dossier-move-time" type="time" class="input mono" value="' + esc(ds.moveTime) + '"></div>' +
+            '</div>' +
+            slotsRow +
+            (ds.moveError ? '<div class="banner banner-error">' + esc(ds.moveError) + '</div>' : '') +
+            '<div style="display:flex;gap:8px;">' +
+            '<button type="button" class="btn btn-surface btn-sm" style="flex:1;" data-act="toggle-dossier-move" ' + (ds.moveBusy ? 'disabled' : '') + '>Отмена</button>' +
+            '<button type="button" class="btn btn-accent btn-sm" style="flex:1;font-weight:700;" data-act="submit-staff-move" ' + (ds.moveBusy ? 'disabled' : '') + '>' + (ds.moveBusy ? 'Переносим…' : 'Сохранить перенос') + '</button>' +
+            '</div>' +
+            '</div>';
+        }
+        const cancelPanelHTML = ds.cancelConfirmOpen
+          ? '<div class="atile" style="border-color:var(--danger-border);margin-bottom:10px;">' +
+            '<div style="font-size:12.5px;font-weight:600;margin-bottom:8px;">Отменить визит ' + esc(c.name) + ' (' + esc(fmtDateHuman(rec.date)) + ' · ' + esc(rec.time) + ')?</div>' +
+            (ds.moveError ? '<div class="banner banner-error">' + esc(ds.moveError) + '</div>' : '') +
+            '<div style="display:flex;gap:8px;">' +
+            '<button type="button" class="btn btn-surface btn-sm" style="flex:1;" data-act="toggle-dossier-cancel" ' + (ds.cancelBusy ? 'disabled' : '') + '>Оставить</button>' +
+            '<button type="button" class="btn btn-danger btn-sm" style="flex:1;" data-act="submit-staff-cancel" ' + (ds.cancelBusy ? 'disabled' : '') + '>' + (ds.cancelBusy ? 'Отмена…' : 'Удалить из YClients') + '</button>' +
+            '</div></div>'
+          : '';
+
         inner =
-          '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:12px;">' +
+          '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:8px;">' +
           '<div>' +
-          '<div class="eyebrow">Досье гостя · ' + esc(fmtDateHuman(rec.date)) + ' ' + esc(rec.time) + '</div>' +
+          '<div class="eyebrow">Досье гостя · ' + esc(fmtDateHuman(rec.date)) + ' ' + esc(rec.time) + (rec.master_name ? (' · ' + esc(rec.master_name)) : '') + '</div>' +
           '<h3 style="margin:4px 0 0;font-size:18px;font-weight:600;">' + esc(c.name) + '</h3>' +
+          (c.phone ? '<div class="mono" style="font-size:11.5px;color:var(--ink-dim);margin-top:2px;">' + esc(c.phone) + '</div>' : '') +
           '</div>' +
           '<span class="badge ' + (c.status_code === 'regular' ? 'badge-accent' : '') + '">' + esc(c.status_label) + ' (' + esc(c.completed_visits) + ')</span>' +
           '</div>' +
+          ((rec.services && rec.services.length)
+            ? '<div class="mono" style="font-size:11.5px;color:var(--ink-strong);margin-bottom:10px;">' + esc(rec.services.join(', ')) + (rec.total_cost ? (' · ' + esc(fmtRub(rec.total_cost))) : '') + '</div>'
+            : '') +
+          '<div style="display:flex;gap:8px;margin-bottom:12px;">' +
+          '<button type="button" class="btn ' + (ds.moveOpen ? 'btn-primary' : 'btn-surface') + ' btn-sm" style="flex:1;" data-act="toggle-dossier-move">⇄ Перенести запись</button>' +
+          '<button type="button" class="btn btn-outline btn-sm" data-act="toggle-dossier-cancel">✕ Отменить</button>' +
+          '</div>' +
+          movePanelHTML +
+          cancelPanelHTML +
           (c.previous_masters && c.previous_masters.length
             ? '<div class="mono" style="font-size:11px;color:var(--ink-dim);margin-bottom:12px;">Предыдущие мастера: ' + esc(c.previous_masters.join(', ')) + '</div>'
             : '') +
@@ -4449,11 +5014,118 @@
             '</div>'
           : '') +
         '<div style="display:flex;gap:8px;margin-top:10px;">' +
-        '<button type="button" class="btn btn-surface" style="flex:1;" data-act="preview-shift" ' + (ed.busy ? 'disabled' : '') + '>Проверить изменения</button>' +
-        (ed.preview
-          ? '<button type="button" class="btn btn-primary" style="flex:1;" data-act="apply-shift" ' + (ed.busy ? 'disabled' : '') + '>Сохранить в YClients</button>'
-          : '') +
+        '<button type="button" class="btn btn-surface" style="flex:1;" data-act="preview-shift" ' + (ed.busy ? 'disabled' : '') + '>Проверить</button>' +
+        '<button type="button" class="btn btn-accent" style="flex:1.25;font-weight:700;" data-act="apply-shift" ' + (ed.busy ? 'disabled' : '') + '>' + (ed.busy ? 'Сохраняем…' : 'Сохранить в YClients') + '</button>' +
         '</div>' +
+        '</div></div>'
+      );
+    }
+
+    if (state.staffBook.open) {
+      const sb = state.staffBook;
+      const isOwner = Boolean(state.me && state.me.role === 'owner');
+      const totalRub = (sb.services || [])
+        .filter((s) => sb.selectedServiceIds.includes(Number(s.id)))
+        .reduce((acc, s) => acc + Number(s.price_min || 0), 0);
+      const totalMin = (sb.services || [])
+        .filter((s) => sb.selectedServiceIds.includes(Number(s.id)))
+        .reduce((acc, s) => acc + Number(s.duration_min || 60), 0);
+      const masterRow = isOwner
+        ? '<div style="margin-bottom:10px;"><div class="field-label">Мастер</div><div class="chip-row">' +
+          STAFF_CATALOG.map((st) =>
+            '<button type="button" class="service-pill-chip ' + (Number(sb.staffId) === st.id ? 'active' : '') + '" data-act="sbook-master" data-sid="' + st.id + '">' + esc(st.short) + '</button>'
+          ).join('') +
+          '</div></div>'
+        : '';
+      const slotsHTML = sb.slotsLoading
+        ? '<div class="mono" style="font-size:11px;color:var(--ink-dim);margin-bottom:10px;">Загружаем свободные окна мастера…</div>'
+        : (sb.slots && sb.slots.length
+            ? '<div style="margin-bottom:10px;"><div class="field-label">Свободные слоты YClients</div><div class="chip-row">' +
+              sb.slots.map((tm) =>
+                '<button type="button" class="service-pill-chip mono ' + (sb.time === tm ? 'active' : '') + '" data-act="sbook-slot" data-time="' + esc(tm) + '">' + esc(tm) + '</button>'
+              ).join('') +
+              '</div></div>'
+            : '<div class="mono" style="font-size:10.5px;color:var(--ink-dim);margin-bottom:10px;">Свободных онлайн-слотов не найдено — проверьте смену или укажите время вручную.</div>');
+      const svcsHTML = sb.servicesLoading
+        ? '<div class="card-subtle" style="font-size:12px;color:var(--ink-dim);">Загружаем прайс мастера из YClients…</div>'
+        : '<div style="max-height:178px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;margin-bottom:10px;">' +
+          (sb.services || []).map((svc) => {
+            const picked = sb.selectedServiceIds.includes(Number(svc.id));
+            return (
+              '<button type="button" class="btn ' + (picked ? 'btn-primary' : 'btn-surface') + '" style="justify-content:space-between;padding:10px 12px;border-radius:14px;text-align:left;" data-act="sbook-svc" data-svcid="' + esc(svc.id) + '">' +
+              '<span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-right:8px;">' + (picked ? '✓ ' : '') + esc(svc.title) + '</span>' +
+              '<span class="mono" style="font-size:11px;flex-shrink:0;">' + esc(svc.duration_min) + 'м · ' + esc(fmtRub(svc.price_min)) + '</span>' +
+              '</button>'
+            );
+          }).join('') +
+          '</div>';
+
+      return (
+        '<div class="modal-backdrop" data-act="close-sbook-bg">' +
+        '<div class="modal-sheet">' +
+        '<div class="sheet-handle"></div>' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">' +
+        '<div><p class="eyebrow">Журнал YClients · Филиал 503759</p><h3 style="margin:3px 0 0;font-size:18px;font-weight:600;">Новая запись в график</h3></div>' +
+        '<button type="button" class="back-btn" data-act="close-sbook">✕</button>' +
+        '</div>' +
+        masterRow +
+        '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">' +
+        '<div><label class="field-label" for="sbook-date-inp">Дата</label><input id="sbook-date-inp" type="date" class="input mono" value="' + esc(sb.date) + '"></div>' +
+        '<div><label class="field-label" for="sbook-time-inp">Время</label><input id="sbook-time-inp" type="time" class="input mono" value="' + esc(sb.time) + '"></div>' +
+        '</div>' +
+        slotsHTML +
+        '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">' +
+        '<div><label class="field-label" for="sbook-name-inp">Имя клиента</label><input id="sbook-name-inp" type="text" class="input" maxlength="80" placeholder="Имя гостя" value="' + esc(sb.clientName) + '"></div>' +
+        '<div><label class="field-label" for="sbook-phone-inp">Телефон</label><input id="sbook-phone-inp" type="tel" class="input mono" maxlength="20" placeholder="+7 999 000-00-00" value="' + esc(sb.clientPhone) + '"></div>' +
+        '</div>' +
+        '<div style="margin-bottom:10px;"><label class="field-label" for="sbook-comment-inp">Комментарий к записи (необязательно)</label><input id="sbook-comment-inp" type="text" class="input" maxlength="240" placeholder="Пожелания / пометка" value="' + esc(sb.comment) + '"></div>' +
+        '<div class="field-label">Услуги (' + esc(sb.selectedServiceIds.length) + (totalMin ? (' · ' + totalMin + ' мин · ' + fmtRub(totalRub)) : '') + ')</div>' +
+        svcsHTML +
+        (sb.error ? '<div class="banner banner-error">' + esc(sb.error) + '</div>' : '') +
+        '<button type="button" class="hero-cta-pill" data-act="submit-staff-book" ' + (sb.busy ? 'disabled' : '') + '>' +
+        '<span>' + (sb.busy ? 'Создаём запись в YClients…' : ('Записать в YClients' + (totalRub ? (' · ' + fmtRub(totalRub)) : ''))) + '</span>' +
+        '<span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></button>' +
+        '</div></div>'
+      );
+    }
+
+    if (state.staffAccess.open) {
+      const sa = state.staffAccess;
+      return (
+        '<div class="modal-backdrop" data-act="close-staff-access-bg">' +
+        '<div class="modal-sheet">' +
+        '<div class="sheet-handle"></div>' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">' +
+        '<div><p class="eyebrow">Роли сотрудников · Яндекс ID и Telegram</p><h3 style="margin:3px 0 0;font-size:18px;font-weight:600;">Вход мастеров в кабинет</h3></div>' +
+        '<button type="button" class="back-btn" data-act="close-staff-access">✕</button>' +
+        '</div>' +
+        '<p style="font-size:12px;color:var(--ink-dim);margin:0 0 12px;line-height:1.45;">Мастер автоматически получает свой рабочий кабинет при входе через <strong>Яндекс ID</strong> или <strong>Telegram</strong>, если его телефон или почта совпадают с карточкой сотрудника.</p>' +
+        (sa.loading
+          ? '<div class="state-box"><p class="state-title">Загружаем карточки мастеров…</p></div>'
+          : (sa.items || []).map((m) => {
+              const isEd = Number(sa.editingSid) === Number(m.staff_id);
+              return (
+                '<div class="atile">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
+                '<div><div style="font-weight:600;">' + esc(m.name) + '</div>' +
+                '<div class="mono" style="font-size:11px;color:var(--ink-dim);margin-top:2px;">' +
+                esc(m.phone_masked || 'Телефон не задан') + (m.email ? (' · ' + esc(m.email)) : '') +
+                '</div></div>' +
+                '<button type="button" class="back-btn" data-act="edit-staff-access" data-sid="' + esc(m.staff_id) + '">' + (isEd ? 'Скрыть' : 'Изменить') + '</button>' +
+                '</div>' +
+                (isEd
+                  ? '<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line);">' +
+                    '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">' +
+                    '<div><label class="field-label" for="sa-phone-inp">Телефон мастера</label><input id="sa-phone-inp" type="tel" class="input mono" placeholder="+7 9XX XXX-XX-XX" value="' + esc(sa.phoneDraft) + '"></div>' +
+                    '<div><label class="field-label" for="sa-email-inp">Почта Яндекс ID</label><input id="sa-email-inp" type="email" class="input mono" placeholder="login@yandex.ru" value="' + esc(sa.emailDraft) + '"></div>' +
+                    '</div>' +
+                    '<button type="button" class="btn btn-accent btn-sm btn-full" style="font-weight:700;" data-act="save-staff-access" ' + (sa.busy ? 'disabled' : '') + '>' + (sa.busy ? 'Сохраняем…' : 'Сохранить доступ мастера') + '</button>' +
+                    '</div>'
+                  : '') +
+                '</div>'
+              );
+            }).join('')) +
+        (sa.error ? '<div class="banner banner-error">' + esc(sa.error) + '</div>' : '') +
         '</div></div>'
       );
     }
@@ -4541,17 +5213,41 @@
       const cd = state.card.data || {};
       const cat = cd.catalog || { certificates: [{ amount: 2000 }, { amount: 3000 }, { amount: 5000 }] };
       const certs = cd.certificates || [];
+      const cf = state.card.certForm;
+      const pickedAmt = Number(cf.amount || 3000);
+      const ch = cf.channel || 'telegram';
+      const contactLabel =
+        ch === 'email'
+          ? 'E-mail для отправки сертификата'
+          : (ch === 'whatsapp' ? 'Номер WhatsApp получателя' : 'Telegram получателя (@username или +7...)');
+      const contactPlaceholder =
+        ch === 'email'
+          ? 'example@mail.ru'
+          : (ch === 'whatsapp' ? '+7 999 000-00-00' : '@username или +7 999 000-00-00');
+      const contactInputType = ch === 'email' ? 'email' : (ch === 'whatsapp' ? 'tel' : 'text');
+
+      const contactDigits = String(cf.contact || '').replace(/\D/g, '');
+      const contactHasPhone = contactDigits.length === 11 && (contactDigits[0] === '7' || contactDigits[0] === '8');
+      const needsReceiptField = ch === 'telegram' && !contactHasPhone && !(state.me && state.me.phone_linked);
+
       let certsHTML = '';
       if (certs.length) {
-        certsHTML += '<div class="section-head-row" style="margin-top:12px;"><h4 class="section-label">Мои сертификаты</h4><span class="section-rule"></span></div>';
+        certsHTML += '<div class="section-head-row" style="margin-top:14px;"><h4 class="section-label">Мои сертификаты</h4><span class="section-rule"></span></div>';
         for (const c of certs) {
+          const chName = c.delivery_channel === 'email' ? 'Почта' : (c.delivery_channel === 'whatsapp' ? 'WhatsApp' : (c.delivery_channel === 'telegram' ? 'Telegram' : ''));
           certsHTML +=
             '<div class="atile">' +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;">' +
             '<span style="font-weight:600;">Сертификат ' + esc(fmtRub(c.amount)) + '</span>' +
             '<span class="badge ' + (c.status === 'active' ? 'badge-accent' : '') + '">' + esc(c.status_label) + '</span>' +
             '</div>' +
-            '<div class="mono" style="font-size:12px;">Код: ' + esc(c.code) + ' · до ' + esc(fmtDateHuman(c.expires_at)) + '</div>' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
+            '<span class="mono" style="font-size:12px;">Код: ' + esc(c.code) + ' · до ' + esc(fmtDateHuman(c.expires_at)) + '</span>' +
+            '<button type="button" class="back-btn" data-act="copy-cert-code" data-code="' + esc(c.code) + '">Копировать</button>' +
+            '</div>' +
+            (chName && c.delivery_contact
+              ? '<div class="mono" style="font-size:10.5px;color:var(--ink-dim);margin-top:4px;">Доставка: ' + esc(chName) + ' · ' + esc(c.delivery_contact) + '</div>'
+              : '') +
             '</div>';
         }
       }
@@ -4559,19 +5255,48 @@
         '<div class="modal-backdrop" data-act="close-modal-bg">' +
         '<div class="modal-sheet">' +
         '<div class="sheet-handle"></div>' +
-        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">' +
-        '<div><p class="eyebrow">Онлайн-покупка · ЮKassa</p><h3 style="margin:3px 0 0;font-size:19px;font-weight:600;">Подарочные сертификаты</h3></div>' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">' +
+        '<div><p class="eyebrow">Онлайн-покупка · ЮKassa</p><h3 style="margin:3px 0 0;font-size:19px;font-weight:600;">Подарочный сертификат</h3></div>' +
         '<button type="button" class="back-btn" data-act="close-modal">✕</button>' +
         '</div>' +
-        '<p style="font-size:12.5px;color:var(--ink-dim);margin:0 0 12px;line-height:1.48;">Выберите номинал электронного сертификата. Действует 12 месяцев на любые услуги салона и появляется в профиле сразу после оплаты.</p>' +
-        '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;">' +
-        (cat.certificates || []).map((item) =>
-          '<button type="button" class="btn btn-surface" style="flex-direction:column;padding:14px 6px;border-radius:16px;min-height:66px;" data-act="buy-cert" data-amount="' + esc(item.amount) + '" ' + (state.card.purchaseBusy ? 'disabled' : '') + '>' +
-          '<span class="mono" style="font-size:13.5px;font-weight:600;">' + esc(fmtRub(item.amount)) + '</span>' +
-          '<span style="font-size:9px;color:var(--ink-dim);margin-top:4px;">Оформить</span>' +
-          '</button>'
-        ).join('') +
+        '<p style="font-size:12px;color:var(--ink-dim);margin:0 0 10px;line-height:1.45;">Выберите номинал и укажите, куда отправить электронный сертификат. Действует 12 месяцев на любые услуги салона.</p>' +
+        '<div class="field-label">1. Выберите номинал</div>' +
+        '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:12px;">' +
+        (cat.certificates || [{ amount: 2000 }, { amount: 3000 }, { amount: 5000 }]).map((item) => {
+          const isSel = Number(item.amount) === pickedAmt;
+          return (
+            '<button type="button" class="btn ' + (isSel ? 'btn-primary' : 'btn-surface') + '" style="flex-direction:column;padding:12px 6px;border-radius:16px;min-height:58px;' + (isSel ? 'box-shadow:0 6px 18px rgba(0,0,0,0.16);' : '') + '" data-act="cert-nominal" data-amount="' + esc(item.amount) + '" ' + (state.card.purchaseBusy ? 'disabled' : '') + '>' +
+            '<span class="mono" style="font-size:13.5px;font-weight:700;">' + esc(fmtRub(item.amount)) + '</span>' +
+            '<span style="font-size:9px;opacity:0.78;margin-top:3px;">' + (isSel ? 'Выбрано' : 'Выбрать') + '</span>' +
+            '</button>'
+          );
+        }).join('') +
         '</div>' +
+        '<div class="field-label">2. Куда отправить электронный сертификат</div>' +
+        '<div class="seg-tabs" style="margin-bottom:10px;">' +
+        '<button type="button" class="seg-tab ' + (ch === 'telegram' ? 'active' : '') + '" data-act="cert-channel" data-ch="telegram">Telegram</button>' +
+        '<button type="button" class="seg-tab ' + (ch === 'whatsapp' ? 'active' : '') + '" data-act="cert-channel" data-ch="whatsapp">WhatsApp</button>' +
+        '<button type="button" class="seg-tab ' + (ch === 'email' ? 'active' : '') + '" data-act="cert-channel" data-ch="email">Почта</button>' +
+        '</div>' +
+        '<div style="margin-bottom:10px;">' +
+        '<label class="field-label" for="cert-contact-inp">' + esc(contactLabel) + '</label>' +
+        '<input id="cert-contact-inp" type="' + contactInputType + '" class="input mono" maxlength="140" placeholder="' + esc(contactPlaceholder) + '" value="' + esc(cf.contact) + '">' +
+        '</div>' +
+        '<div style="margin-bottom:10px;">' +
+        '<label class="field-label" for="cert-recipient-inp">Имя получателя (необязательно)</label>' +
+        '<input id="cert-recipient-inp" type="text" class="input" maxlength="80" placeholder="Кому оформляем сертификат" value="' + esc(cf.recipientName) + '">' +
+        '</div>' +
+        (needsReceiptField
+          ? '<div style="margin-bottom:10px;">' +
+            '<label class="field-label" for="cert-receipt-inp">Ваш телефон или E-mail для чека ЮKassa (54-ФЗ)</label>' +
+            '<input id="cert-receipt-inp" type="text" class="input mono" maxlength="120" placeholder="+7 999 000-00-00 или mail@ru" value="' + esc(cf.receiptContact) + '">' +
+            '</div>'
+          : '') +
+        (cf.error ? '<div class="banner banner-error">' + esc(cf.error) + '</div>' : '') +
+        '<button type="button" class="hero-cta-pill" data-act="submit-cert-pay" ' + (state.card.purchaseBusy ? 'disabled' : '') + '>' +
+        '<span>' + (state.card.purchaseBusy ? 'Переходим в ЮKassa…' : ('Оплатить ' + fmtRub(pickedAmt) + ' · ЮKassa')) + '</span>' +
+        '<span class="hero-cta-arrow">' + navIconSVG('arrow') + '</span></button>' +
+        '<div class="mono" style="font-size:10px;color:var(--ink-dim);text-align:center;margin-top:8px;">СБП · Банковская карта · T-Pay · SberPay · ЮMoney</div>' +
         certsHTML +
         '</div></div>'
       );
@@ -5070,7 +5795,19 @@
 
   document.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-act]');
-    if (!btn) return;
+    if (!btn) {
+      // Нажатие на пустую ячейку часовой колонки мастера в сетке YClients открывает создание записи на этот час/полчаса
+      const trackEl = e.target.closest && e.target.closest('.yc-col-track[data-track-sid]');
+      if (trackEl && !e.target.closest('.yc-appt') && state.me && (state.me.role === 'master' || state.me.role === 'owner')) {
+        const sid = Number(trackEl.getAttribute('data-track-sid') || 0);
+        const rect = trackEl.getBoundingClientRect();
+        const relY = Math.max(0, (e.clientY || rect.top) - rect.top - 10);
+        const rawMin = 10 * 60 + Math.round((relY / 66) * 60 / 30) * 30;
+        const clampedMin = Math.max(10 * 60, Math.min(20 * 60 + 30, rawMin));
+        openStaffBookModal(sid, minToHHMM(clampedMin));
+      }
+      return;
+    }
     const act = btn.getAttribute('data-act');
     if (act === 'commit-slot' || act === 'start-yandex-login' || act === 'start-tg-oauth') {
       triggerHaptic('medium');
@@ -5308,8 +6045,28 @@
     } else if (act === 'purchase-tab') {
       state.card.purchaseTab = btn.getAttribute('data-ptab') || 'cert';
       render();
-    } else if (act === 'buy-cert') {
-      purchaseCertificate(btn.getAttribute('data-amount'));
+    } else if (act === 'open-cert-checkout') {
+      openShopCertCheckout(btn.getAttribute('data-amount'));
+    } else if (act === 'cert-nominal') {
+      state.card.certForm.amount = Number(btn.getAttribute('data-amount') || 3000);
+      state.card.certForm.error = '';
+      render();
+    } else if (act === 'cert-channel') {
+      const nextCh = btn.getAttribute('data-ch') || 'telegram';
+      state.card.certForm.channel = nextCh;
+      state.card.certForm.error = '';
+      render();
+    } else if (act === 'submit-cert-pay' || act === 'buy-cert') {
+      const amtAttr = btn.getAttribute('data-amount');
+      if (amtAttr) state.card.certForm.amount = Number(amtAttr);
+      purchaseCertificate();
+    } else if (act === 'copy-cert-code') {
+      const cCode = btn.getAttribute('data-code') || '';
+      if (cCode && navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(cCode).then(() => showToast('Код сертификата ' + cCode + ' скопирован.')).catch(() => showToast('Код: ' + cCode));
+      } else if (cCode) {
+        showToast('Код: ' + cCode);
+      }
     } else if (act === 'buy-sub') {
       purchaseSubscription(
         btn.getAttribute('data-plan'),
@@ -5394,6 +6151,75 @@
     } else if (act === 'close-dossier' || (act === 'close-dossier-bg' && e.target === btn)) {
       state.dossier.open = false;
       render();
+    } else if (act === 'toggle-dossier-move') {
+      toggleDossierMove();
+    } else if (act === 'dossier-move-master') {
+      state.dossier.moveStaffId = Number(btn.getAttribute('data-sid') || state.dossier.moveStaffId);
+      state.dossier.moveError = '';
+      loadDossierMoveSlots();
+    } else if (act === 'dossier-move-slot') {
+      state.dossier.moveTime = btn.getAttribute('data-time') || state.dossier.moveTime;
+      state.dossier.moveError = '';
+      render();
+    } else if (act === 'submit-staff-move') {
+      submitDossierMove();
+    } else if (act === 'toggle-dossier-cancel') {
+      state.dossier.cancelConfirmOpen = !state.dossier.cancelConfirmOpen;
+      state.dossier.moveOpen = false;
+      state.dossier.moveError = '';
+      render();
+    } else if (act === 'submit-staff-cancel') {
+      submitDossierCancel();
+    } else if (act === 'open-staff-book') {
+      openStaffBookModal(
+        btn.getAttribute('data-sid') ? Number(btn.getAttribute('data-sid')) : 0,
+        btn.getAttribute('data-time') || '',
+        btn.getAttribute('data-date') || ''
+      );
+    } else if (act === 'close-sbook' || (act === 'close-sbook-bg' && e.target === btn)) {
+      state.staffBook.open = false;
+      render();
+    } else if (act === 'sbook-master') {
+      const nextSid = Number(btn.getAttribute('data-sid') || state.staffBook.staffId);
+      state.staffBook.staffId = nextSid;
+      state.staffBook.error = '';
+      loadStaffBookCatalog(nextSid, state.staffBook.date, state.staffBook.selectedServiceIds);
+    } else if (act === 'sbook-slot') {
+      state.staffBook.time = btn.getAttribute('data-time') || state.staffBook.time;
+      state.staffBook.error = '';
+      render();
+    } else if (act === 'sbook-svc') {
+      const svcid = Number(btn.getAttribute('data-svcid') || 0);
+      if (svcid) {
+        const idx = state.staffBook.selectedServiceIds.indexOf(svcid);
+        if (idx >= 0) state.staffBook.selectedServiceIds.splice(idx, 1);
+        else state.staffBook.selectedServiceIds.push(svcid);
+        state.staffBook.error = '';
+        refreshStaffBookSlots();
+      }
+    } else if (act === 'submit-staff-book') {
+      submitStaffBook();
+    } else if (act === 'grid-edit-shift') {
+      openGridShiftEditorForColumn(Number(btn.getAttribute('data-sid') || 0));
+    } else if (act === 'open-staff-access') {
+      openStaffAccessModal();
+    } else if (act === 'close-staff-access' || (act === 'close-staff-access-bg' && e.target === btn)) {
+      state.staffAccess.open = false;
+      render();
+    } else if (act === 'edit-staff-access') {
+      const sid = Number(btn.getAttribute('data-sid') || 0);
+      if (state.staffAccess.editingSid === sid) {
+        state.staffAccess.editingSid = 0;
+      } else {
+        const item = (state.staffAccess.items || []).find((x) => Number(x.staff_id) === sid) || {};
+        state.staffAccess.editingSid = sid;
+        state.staffAccess.phoneDraft = item.phone || '+7';
+        state.staffAccess.emailDraft = item.email || '';
+        state.staffAccess.error = '';
+      }
+      render();
+    } else if (act === 'save-staff-access') {
+      saveStaffAccessItem();
     } else if (act === 'save-master-note') {
       saveMasterPersonalNote();
     } else if (act === 'salary-cycle') {
@@ -5404,6 +6230,8 @@
       enableMasterPushByClick();
     } else if (act === 'disable-push') {
       disableMasterPush();
+    } else if (act === 'test-push') {
+      sendTestMasterPush();
     } else if (act === 'owner-period') {
       loadOwnerOverview(btn.getAttribute('data-period'));
     } else if (act === 'reload-owner-overview') {
@@ -5462,6 +6290,28 @@
       }
     } else if (t.id === 'master-note-textarea') {
       state.dossier.noteDraft = t.value;
+    } else if (t.id === 'dossier-move-time') {
+      state.dossier.moveTime = t.value;
+    } else if (t.id === 'sbook-time-inp') {
+      state.staffBook.time = t.value;
+    } else if (t.id === 'sbook-name-inp') {
+      state.staffBook.clientName = t.value;
+    } else if (t.id === 'sbook-phone-inp') {
+      state.staffBook.clientPhone = t.value;
+    } else if (t.id === 'sbook-comment-inp') {
+      state.staffBook.comment = t.value;
+    } else if (t.id === 'sa-phone-inp') {
+      state.staffAccess.phoneDraft = t.value;
+    } else if (t.id === 'sa-email-inp') {
+      state.staffAccess.emailDraft = t.value;
+    } else if (t.id === 'cert-contact-inp') {
+      state.card.certForm.contact = t.value;
+      state.card.certForm.error = '';
+    } else if (t.id === 'cert-recipient-inp') {
+      state.card.certForm.recipientName = t.value;
+    } else if (t.id === 'cert-receipt-inp') {
+      state.card.certForm.receiptContact = t.value;
+      state.card.certForm.error = '';
     } else if (t.id === 'shift-start-inp' && state.ownerShifts.editor) {
       state.ownerShifts.editor.workStart = t.value;
       state.ownerShifts.editor.preview = null;
@@ -5476,6 +6326,12 @@
     if (!t) return;
     if (t.id === 'master-date-picker' && t.value) {
       loadMasterSchedule(t.value);
+    } else if (t.id === 'sbook-date-inp' && t.value) {
+      state.staffBook.date = t.value;
+      refreshStaffBookSlots();
+    } else if (t.id === 'dossier-move-date' && t.value) {
+      state.dossier.moveDate = t.value;
+      loadDossierMoveSlots();
     } else if (t.id === 'owner-overview-date' && t.value) {
       loadOwnerOverview(null, t.value);
     } else if (t.id === 'owner-shifts-date' && t.value) {

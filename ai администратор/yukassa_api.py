@@ -66,9 +66,10 @@ async def create_payment(
     description: str,
     return_url: str,
     metadata: dict,
-    customer_phone: str,
+    customer_phone: str | None = None,
     idempotence_key: str | None = None,
     include_receipt: bool = True,
+    customer_email: str | None = None,
 ) -> dict:
     """
     Создаёт платёж в ЮKassa.
@@ -103,8 +104,17 @@ async def create_payment(
         # Подарочный сертификат — это аванс под будущие услуги, поэтому
         # payment_subject = "payment" (аванс), payment_mode = "advance".
         # При фактическом оказании услуги в шопе будет пробит зачётный чек.
+        customer_obj: dict[str, str] = {}
+        raw_digits = "".join(c for c in (customer_phone or "") if c.isdigit())
+        if len(raw_digits) >= 10:
+            customer_obj["phone"] = _normalize_phone(customer_phone or "")
+        clean_email = (customer_email or "").strip()
+        if clean_email and "@" in clean_email:
+            customer_obj["email"] = clean_email
+        if not customer_obj and customer_phone:
+            customer_obj["phone"] = _normalize_phone(customer_phone)
         payload["receipt"] = {
-            "customer": {"phone": _normalize_phone(customer_phone)},
+            "customer": customer_obj,
             "items": [{
                 "description": description[:128],
                 "quantity": "1.00",

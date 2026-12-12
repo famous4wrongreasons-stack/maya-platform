@@ -100,7 +100,7 @@ $write_actions = [
     'note', 'push', 'shift', 'logout',
     'create_record', 'client_book_loyalty', 'client_cancel_record', 'client_reschedule_record',
 ];
-$auth_actions = ['login', 'applogin_start', 'applogin_poll', 'tg_login_verify'];
+$auth_actions = ['login', 'yandex_start', 'yandex_auth', 'applogin_start', 'applogin_poll', 'tg_login_verify'];
 
 $rate_cap = 90;
 if (in_array($rl_action, $high_read_actions, true)) {
@@ -223,6 +223,8 @@ $club_actions = [
     'poll'         => ['/api/club/poll', 15],
     'me'           => ['/api/club/me', 15],
     'logout'       => ['/api/club/logout', 12],
+    'yandex_start' => ['/api/auth/yandex/start', 15],
+    'yandex_auth'  => ['/api/auth/yandex', 20],
     // Запись гостя (филиал 503759)
     'masters'      => ['/api/club/masters', 15],
     'services'     => ['/api/club/services', 20],

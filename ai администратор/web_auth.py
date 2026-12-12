@@ -256,14 +256,37 @@ async def vk_session_from_token(access_token: str, vk_user_id, name: str = "") -
 
 
 # ─── Yandex ID ─────────────────────────────────────────────────────────
+_ALLOWED_STAFF_IDS = {1461615, 1460233, 1461618, 1461621, 3278920}
+_YC_STAFF_CACHE: dict = {"rows": [], "ts": 0.0}
+
+
+def _normalize_yandex_redirect_uri(redirect_uri: str | None) -> str:
+    configured = str(getattr(config, "YANDEX_REDIRECT_URI", "") or "https://malesthetic.pro/app/").strip()
+    raw = str(redirect_uri or "").strip()
+    if not raw:
+        return configured
+    clean = raw.split("?", 1)[0].split("#", 1)[0]
+    if clean in ("https://malesthetic.pro/app", "https://www.malesthetic.pro/app", "http://malesthetic.pro/app"):
+        return "https://malesthetic.pro/app/"
+    if clean == "https://malesthetic.pro/app/":
+        return clean
+    if clean.startswith(("http://localhost:", "http://127.0.0.1:")):
+        return clean if clean.endswith("/") else (clean + "/")
+    return configured
+
+
 def build_yandex_auth_url(state: str, redirect_uri: str | None = None) -> dict:
     """Готовит URL для Yandex ID OAuth. Секреты остаются на сервере."""
     client_id = str(getattr(config, "YANDEX_CLIENT_ID", "") or "").strip()
-    redirect = redirect_uri or getattr(config, "YANDEX_REDIRECT_URI", "") or ""
+    redirect = _normalize_yandex_redirect_uri(redirect_uri)
     if not _enabled_bool("YANDEX_LOGIN_ENABLED") or not client_id:
-        return {"ok": False, "error": "yandex_not_configured"}
+        return {
+            "ok": False,
+            "error": "yandex_not_configured",
+            "message": "Вход через Яндекс ID временно не настроен на сервере.",
+        }
     if not state:
-        return {"ok": False, "error": "bad_state"}
+        return {"ok": False, "error": "bad_state", "message": "Некорректный параметр сессии входа."}
     params = {
         "response_type": "code",
         "client_id": client_id,
@@ -277,11 +300,11 @@ def build_yandex_auth_url(state: str, redirect_uri: str | None = None) -> dict:
 async def exchange_yandex_code(code: str, redirect_uri: str | None = None) -> dict:
     """Меняет code Yandex ID на профиль пользователя."""
     if not code:
-        return {"ok": False, "error": "no_code"}
+        return {"ok": False, "error": "no_code", "message": "Код авторизации Яндекс ID не получен."}
     client_id = str(getattr(config, "YANDEX_CLIENT_ID", "") or "").strip()
     client_secret = str(getattr(config, "YANDEX_CLIENT_SECRET", "") or "").strip()
     if not _enabled_bool("YANDEX_LOGIN_ENABLED") or not client_id or not client_secret:
-        return {"ok": False, "error": "yandex_not_configured"}
+        return {"ok": False, "error": "yandex_not_configured", "message": "Яндекс ID не настроен на сервере."}
 
     try:
         token_payload = {
@@ -289,18 +312,23 @@ async def exchange_yandex_code(code: str, redirect_uri: str | None = None) -> di
             "code": code,
             "client_id": client_id,
             "client_secret": client_secret,
+            "redirect_uri": _normalize_yandex_redirect_uri(redirect_uri),
         }
-        redirect = str(redirect_uri or "").strip()
-        if redirect:
-            token_payload["redirect_uri"] = redirect
         async with httpx.AsyncClient(timeout=15.0) as cli:
             r = await cli.post(_YANDEX_TOKEN_URL, data=token_payload)
             tok = r.json()
             access_token = tok.get("access_token")
             if not access_token:
+                err_code = str(tok.get("error") or "yandex_exchange_failed")
+                err_desc = str(tok.get("error_description") or err_code)
                 logger.error("web_auth: Yandex ID обмен кода не удался: %s", tok)
-                return {"ok": False, "error": tok.get("error_description")
-                        or tok.get("error") or "yandex_exchange_failed"}
+                if err_code in ("bad_verification_code", "invalid_grant"):
+                    ru_msg = "Код подтверждения Яндекс ID истёк или уже был использован. Нажмите «Войти через Яндекс ID» ещё раз."
+                elif err_code == "invalid_scope":
+                    ru_msg = "Яндекс ID отклонил набор разрешений. Попробуйте снова или войдите через Telegram."
+                else:
+                    ru_msg = f"Не удалось завершить вход через Яндекс ID ({err_desc}). Повторите попытку."
+                return {"ok": False, "error": err_code, "message": ru_msg}
             ur = await cli.get(
                 _YANDEX_USERINFO_URL,
                 params={"format": "json"},
@@ -309,7 +337,11 @@ async def exchange_yandex_code(code: str, redirect_uri: str | None = None) -> di
             user = ur.json() or {}
     except Exception as e:
         logger.error("web_auth: Yandex ID обмен ошибка: %s", e)
-        return {"ok": False, "error": "yandex_exchange_failed"}
+        return {
+            "ok": False,
+            "error": "yandex_exchange_failed",
+            "message": "Временный сбой связи с Яндекс ID. Повторите попытку через пару секунд.",
+        }
 
     yandex_user_id = str(user.get("id") or user.get("uid") or "").strip()
     if not yandex_user_id:
@@ -380,75 +412,145 @@ def _synthetic_web_chat_id(
     return -6_000_000_000_000 - (h % 900_000_000_000)
 
 
-def _match_staff_chat_by_phone(norm_phone: str | None) -> int | None:
-    """Если подтверждённый телефон совпадает с мастером/руководителем салона — возвращает его Telegram chat_id."""
-    if not norm_phone:
-        return None
-    d = _digits(norm_phone)
-    pkey = d[-10:] if len(d) >= 10 else ""
-    if not pkey:
-        return None
-
-    # 1. Проверяем привязанных сотрудников среди уже существующих клиентов с положительным chat_id
-    try:
-        ph = pii_crypto.hash_phone(norm_phone)
-        if ph:
-            with database._db() as conn:
-                rows = conn.execute(
-                    "SELECT telegram_chat_id FROM clients WHERE phone_hash = ? AND telegram_chat_id > 0",
-                    (ph,),
-                ).fetchall()
-                for r in rows:
-                    cid = int(r["telegram_chat_id"])
-                    if database.is_admin(cid) or database.get_master_by_chat_id(cid):
-                        return cid
-    except Exception:
-        pass
-
-    # 2. Сверяемся с карточками сотрудников филиала YClients 503759
+def _fetch_yc_staff_cached() -> list[dict]:
+    import time as _t
+    now_ts = _t.time()
+    cached = _YC_STAFF_CACHE.get("rows") or []
+    if cached and (now_ts - float(_YC_STAFF_CACHE.get("ts") or 0.0)) < 120.0:
+        return cached
     cid_branch = getattr(config, "YCLIENTS_COMPANY_ID", 503759) or 503759
     try:
         with httpx.Client(timeout=8.0) as cli:
             resp = cli.get(f"{_YC_BASE}/company/{cid_branch}/staff", headers=_yc_headers())
             data = resp.json() if resp.status_code == 200 else {}
         staff_rows = data.get("data", []) if isinstance(data, dict) else []
-        for st in staff_rows:
-            sid = int(st.get("id") or 0)
-            if not sid:
-                continue
-            cand_raw = (
-                ((st.get("user") or {}).get("phone") if isinstance(st.get("user"), dict) else "")
-                or st.get("phone")
-                or ""
-            )
-            cd = _digits(cand_raw)
-            if len(cd) >= 10 and cd[-10:] == pkey:
-                with database._db() as conn:
-                    mr = conn.execute(
-                        "SELECT telegram_chat_id FROM masters_telegram "
-                        "WHERE yclients_staff_id = ? AND is_active = 1 AND telegram_chat_id IS NOT NULL LIMIT 1",
-                        (sid,),
-                    ).fetchone()
-                    if mr and mr["telegram_chat_id"]:
-                        return int(mr["telegram_chat_id"])
+        if staff_rows:
+            _YC_STAFF_CACHE["rows"] = staff_rows
+            _YC_STAFF_CACHE["ts"] = now_ts
+            return staff_rows
     except Exception as exc:
-        logger.debug("web_auth: staff phone lookup skipped: %s", exc)
-    return None
+        logger.debug("web_auth: staff fetch skipped: %s", exc)
+    return cached
+
+
+def _resolve_staff_by_phone_or_email(norm_phone: str | None, email: str = "") -> tuple[int | None, int | None]:
+    """Определяет (yclients_staff_id, telegram_chat_id) мастера/руководителя по телефону или email."""
+    d = _digits(norm_phone or "")
+    pkey = d[-10:] if len(d) >= 10 else ""
+    em = str(email or "").strip().lower()
+    if not pkey and not em:
+        return None, None
+
+    matched_sid: int | None = None
+    matched_cid: int | None = None
+
+    # 1. Проверяем уже привязанных сотрудников среди клиентов с положительным chat_id
+    if norm_phone:
+        try:
+            ph = pii_crypto.hash_phone(norm_phone)
+            if ph:
+                with database._db() as conn:
+                    rows = conn.execute(
+                        "SELECT telegram_chat_id FROM clients WHERE phone_hash = ? AND telegram_chat_id > 0",
+                        (ph,),
+                    ).fetchall()
+                    for r in rows:
+                        cid = int(r["telegram_chat_id"])
+                        mrow = database.get_master_by_chat_id(cid)
+                        if mrow and mrow.get("yclients_staff_id"):
+                            return int(mrow["yclients_staff_id"]), cid
+                        if database.is_admin(cid):
+                            return 1461615, cid
+        except Exception:
+            pass
+
+    # 2. Локальный справочник контактов мастеров (заполняемый владельцем в приложении)
+    if hasattr(database, "match_staff_id_by_local_contact"):
+        try:
+            matched_sid = database.match_staff_id_by_local_contact(phone=norm_phone or "", email=em)
+        except Exception:
+            matched_sid = None
+
+    # 3. Сверяемся с карточками сотрудников филиала YClients 503759 (телефон ИЛИ email)
+    if not matched_sid:
+        for st in _fetch_yc_staff_cached():
+            sid = int(st.get("id") or 0)
+            if sid not in _ALLOWED_STAFF_IDS:
+                continue
+            u_obj = st.get("user") if isinstance(st.get("user"), dict) else {}
+            cand_phones = [u_obj.get("phone"), st.get("phone")]
+            cand_emails = [u_obj.get("email"), st.get("email")]
+            if pkey:
+                for cp in cand_phones:
+                    cd = _digits(str(cp or ""))
+                    if len(cd) >= 10 and cd[-10:] == pkey:
+                        matched_sid = sid
+                        break
+            if not matched_sid and em:
+                for ce in cand_emails:
+                    if ce and str(ce).strip().lower() == em:
+                        matched_sid = sid
+                        break
+            if matched_sid:
+                break
+
+    if not matched_sid:
+        return None, None
+
+    # Ищем привязанный Telegram chat_id для этого staff_id (или связываем с существующей карточкой клиента)
+    try:
+        with database._db() as conn:
+            mr = conn.execute(
+                "SELECT telegram_chat_id, full_name FROM masters_telegram "
+                "WHERE yclients_staff_id = ? AND is_active = 1 LIMIT 1",
+                (matched_sid,),
+            ).fetchone()
+            if mr and mr["telegram_chat_id"]:
+                matched_cid = int(mr["telegram_chat_id"])
+            elif norm_phone:
+                ph = pii_crypto.hash_phone(norm_phone)
+                if ph:
+                    cr = conn.execute(
+                        "SELECT telegram_chat_id FROM clients WHERE phone_hash = ? AND telegram_chat_id > 0 "
+                        "ORDER BY id DESC LIMIT 1",
+                        (ph,),
+                    ).fetchone()
+                    if cr and cr["telegram_chat_id"]:
+                        matched_cid = int(cr["telegram_chat_id"])
+                        if hasattr(database, "bind_master_telegram_auto"):
+                            database.bind_master_telegram_auto(
+                                matched_sid,
+                                matched_cid,
+                                full_name=(mr["full_name"] if mr else "") or "",
+                            )
+    except Exception as exc:
+        logger.debug("web_auth: staff chat lookup warning: %s", exc)
+
+    return matched_sid, matched_cid
+
+
+def _match_staff_chat_by_phone(norm_phone: str | None) -> int | None:
+    """Если подтверждённый телефон совпадает с мастером/руководителем салона — возвращает его Telegram chat_id."""
+    _, cid = _resolve_staff_by_phone_or_email(norm_phone, "")
+    return cid
 
 
 def _issue_session(*, phone: str | None, vk_user_id: int | None,
                    yandex_user_id: str | None,
                    name: str, email: str = "", avatar_url: str = "") -> dict:
-    """Общая выдача сессии. Если телефон сматчился с сотрудником или Telegram-клиентом —
-    подставляем его chat_id; для новых веб-клиентов без Telegram создаём стабильный профиль в clients."""
+    """Общая выдача сессии. Если телефон или email сматчился с сотрудником или Telegram-клиентом —
+    подставляем его staff_id и chat_id; для новых веб-клиентов без Telegram создаём стабильный профиль в clients."""
     norm_phone = normalize_phone(phone) if phone else None
     phone_hash = pii_crypto.hash_phone(norm_phone) if norm_phone else None
     chat_id: int | None = None
+    matched_staff_id: int | None = None
     display = (name or "").strip()
 
-    # 1. Приоритетно проверяем совпадение с сотрудником/руководителем по подтверждённому номеру
-    if norm_phone:
-        chat_id = _match_staff_chat_by_phone(norm_phone)
+    # 1. Приоритетно проверяем совпадение с сотрудником/руководителем по номеру ИЛИ email
+    if norm_phone or email:
+        matched_staff_id, staff_cid = _resolve_staff_by_phone_or_email(norm_phone, email)
+        if staff_cid:
+            chat_id = staff_cid
 
     # 2. Явная карта сотрудников по VK / Yandex ID / email
     if (not chat_id and vk_user_id
@@ -516,8 +618,8 @@ def _issue_session(*, phone: str | None, vk_user_id: int | None,
     except Exception as exc:
         logger.warning("web_auth: client upsert skipped: %s", exc)
 
-    subject_kind = "client"
-    if chat_id:
+    subject_kind = "staff" if matched_staff_id else "client"
+    if chat_id and not matched_staff_id:
         try:
             founder_ids = {
                 int(x) for x in (
@@ -526,16 +628,33 @@ def _issue_session(*, phone: str | None, vk_user_id: int | None,
                     or []
                 ) if str(x).lstrip("-").isdigit()
             }
-            if int(chat_id) in founder_ids or database.is_admin(int(chat_id)) or database.get_master_by_chat_id(int(chat_id)):
+            mrow = database.get_master_by_chat_id(int(chat_id))
+            if int(chat_id) in founder_ids or database.is_admin(int(chat_id)):
                 subject_kind = "staff"
+                matched_staff_id = (
+                    int(mrow["yclients_staff_id"])
+                    if (mrow and mrow.get("yclients_staff_id"))
+                    else 1461615
+                )
+            elif mrow and mrow.get("yclients_staff_id"):
+                subject_kind = "staff"
+                matched_staff_id = int(mrow["yclients_staff_id"])
         except Exception:
-            subject_kind = "client"
+            pass
+    elif matched_staff_id and chat_id and int(chat_id) > 0:
+        try:
+            if hasattr(database, "bind_master_telegram_auto"):
+                database.bind_master_telegram_auto(matched_staff_id, int(chat_id), full_name=display)
+        except Exception:
+            pass
 
     token = _new_token()
     database.create_web_session(
         token,
         phone_hash=phone_hash,
         chat_id=int(chat_id) if chat_id else None,
+        staff_id=int(matched_staff_id) if matched_staff_id else None,
+        email=email or "",
         vk_user_id=int(vk_user_id) if vk_user_id else None,
         yandex_user_id=str(yandex_user_id) if yandex_user_id else None,
         display_name=display,
@@ -547,11 +666,13 @@ def _issue_session(*, phone: str | None, vk_user_id: int | None,
         "ok": True,
         "token": token,
         "chat_id": int(chat_id) if chat_id else None,
+        "staff_id": int(matched_staff_id) if matched_staff_id else None,
         "identity": {
             "has_phone": bool(norm_phone),
             "known_client": bool(chat_id),
             "subject_kind": subject_kind,
             "is_staff": subject_kind == "staff",
+            "staff_id": int(matched_staff_id) if matched_staff_id else None,
             "name": display,
             "email": email or "",
         },
