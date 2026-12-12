@@ -2398,7 +2398,371 @@ a {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
+}
+
+/* ─── Редакторский коллаж дизайнов стрижек на экране входа (из каталога /designs) ─── */
+
+.auth-cuts-showcase {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  margin: 2px 0 4px;
+  position: relative;
+}
+
+.auth-cuts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 9px;
+}
+
+.auth-cuts-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink-dim);
+  white-space: nowrap;
+}
+
+.auth-cuts-plus {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1;
+  color: var(--ink-strong);
+  font-weight: 400;
+}
+
+.auth-cuts-filters {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.auth-cuts-filters::-webkit-scrollbar {
+  display: none;
+}
+
+.auth-cut-pill {
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(20, 20, 20, 0.13);
+  background: rgba(255, 255, 255, 0.28);
+  color: var(--ink-dim);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 500;
+  letter-spacing: 0.10em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  transition: background 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+}
+
+.auth-cut-pill.active {
+  background: #141414;
+  color: var(--accent);
+  border-color: #141414;
+}
+
+.cuts-collage-stage {
+  position: relative;
+  display: grid;
+  grid-template-columns: 0.96fr 1.04fr;
+  gap: 8px;
+  height: clamp(228px, 30vh, 294px);
+  padding: 7px;
+  border-radius: 24px;
+  background: rgba(198, 198, 198, 0.68);
+  border: 1px solid rgba(20, 20, 20, 0.10);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.42);
+}
+
+.cuts-collage-cross {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  pointer-events: none;
+  z-index: 6;
+  opacity: 0.42;
+}
+
+.cuts-collage-cross::before,
+.cuts-collage-cross::after {
+  content: '';
+  position: absolute;
+  background: #141414;
+}
+
+.cuts-collage-cross::before {
+  left: 4px;
+  top: 0;
+  width: 1px;
+  height: 9px;
+}
+
+.cuts-collage-cross::after {
+  top: 4px;
+  left: 0;
+  width: 9px;
+  height: 1px;
+}
+
+.cuts-collage-cross.tl {
+  top: -4px;
+  left: 14px;
+}
+
+.cuts-collage-cross.br {
+  bottom: -4px;
+  right: 14px;
+}
+
+.cuts-hero-frame {
+  position: relative;
+  height: 100%;
+  border-radius: 18px;
+  overflow: hidden;
+  background: #BDBDBD;
+  border: 1.5px solid rgba(255, 255, 255, 0.56);
+  box-shadow: 0 10px 22px rgba(20, 20, 20, 0.14);
+  padding: 0;
+  text-align: left;
+  display: block;
+}
+
+.cuts-hero-frame img,
+.cuts-tile-frame img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 20%;
+  display: block;
+  transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cuts-hero-frame:active img,
+.cuts-tile-frame:active img {
+  transform: scale(1.04);
+}
+
+.cuts-hero-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(16, 16, 18, 0.22) 0%,
+    rgba(16, 16, 18, 0) 34%,
+    rgba(16, 16, 18, 0.08) 56%,
+    rgba(16, 16, 18, 0.86) 100%
+  );
+  pointer-events: none;
+}
+
+.cuts-hero-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(16, 16, 18, 0.76);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #F4F0EB;
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.cuts-hero-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.cuts-hero-caption {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 9px;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.cuts-hero-title {
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.18;
+  color: #F4F0EB;
+  letter-spacing: -0.01em;
+}
+
+.cuts-hero-sub {
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgba(244, 240, 235, 0.76);
+  margin-top: 2px;
+}
+
+.cuts-mosaic-col {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  height: 100%;
+  min-width: 0;
+}
+
+.cuts-mosaic-row {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  gap: 7px;
+}
+
+.cuts-mosaic-row.row-top {
+  grid-template-columns: 1.16fr 0.84fr;
+}
+
+.cuts-mosaic-row.row-bot {
+  grid-template-columns: 0.84fr 1.16fr;
+}
+
+.cuts-tile-frame {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+  border-radius: 16px;
+  overflow: hidden;
+  background: #BDBDBD;
+  border: 1.5px solid rgba(255, 255, 255, 0.52);
+  box-shadow: 0 6px 15px rgba(20, 20, 20, 0.10);
+  display: block;
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.22s ease;
+}
+
+.cuts-tile-frame.tilt-a {
+  transform: rotate(-1.3deg);
+}
+
+.cuts-tile-frame.tilt-b {
+  transform: translateY(3px) rotate(1.2deg);
+}
+
+.cuts-tile-frame.tilt-c {
+  transform: translateY(-2px) rotate(1.1deg);
+}
+
+.cuts-tile-frame.tilt-d {
+  transform: rotate(-1deg);
+}
+
+.cuts-tile-num {
+  position: absolute;
+  bottom: 5px;
+  right: 5px;
+  z-index: 2;
+  padding: 1.5px 5px;
+  border-radius: 6px;
+  background: rgba(16, 16, 18, 0.66);
+  color: rgba(244, 240, 235, 0.92);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: 0.06em;
+  line-height: 1.25;
+  pointer-events: none;
+}
+
+/* Центральная фирменная печать |M| поверх стыка коллажа */
+.cuts-collage-seal {
+  position: absolute;
+  left: 48%;
+  top: 50%;
+  transform: translate(-50%, -50%) rotate(-5deg);
+  z-index: 5;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: #101012;
+  color: var(--accent);
+  border: 2px solid #D2D2D2;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.30);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cuts-collage-seal:active {
+  transform: translate(-50%, -50%) scale(0.90) rotate(12deg);
+}
+
+.cuts-spec-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 0 3px;
+}
+
+.cuts-spec-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cuts-spec-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #141414;
+  box-shadow: 0 0 0 2px var(--accent);
+  flex-shrink: 0;
+}
+
+.cuts-spec-hint {
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  letter-spacing: 0.10em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+  flex-shrink: 0;
+}
+
+@media (max-height: 730px) {
+  .cuts-collage-stage {
+    height: 196px;
+  }
 }
 
 .gate-monogram-tile {

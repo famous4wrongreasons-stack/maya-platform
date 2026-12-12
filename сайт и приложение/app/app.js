@@ -73,6 +73,26 @@
     { key: 'camo', label: 'Камуфляж' },
   ];
 
+  // Реальные студийные работы из каталога malesthetic.pro/designs (30 форм)
+  const AUTH_LOOKBOOK_CUTS = [
+    { id: 'f2', num: '05', style: 'Фейд', shape: 'Текстурный кроп', transition: 'низкий фейд', src: '/app/cuts/f2.webp', pos: '50% 18%' },
+    { id: 'c1', num: '01', style: 'Классика', shape: 'Помпадур', transition: 'средний фейд', src: '/app/cuts/c1.webp', pos: '50% 20%' },
+    { id: 'f5', num: '14', style: 'Фейд', shape: 'Текстурный кроп', transition: 'скин-фейд', src: '/app/cuts/f5.webp', pos: '48% 18%' },
+    { id: 't3', num: '09', style: 'Текстура', shape: 'Вулф-кат', transition: 'рваные слои', src: '/app/cuts/t3.webp', pos: '50% 20%' },
+    { id: 't7', num: '21', style: 'Текстура', shape: 'Текстурный вулф', transition: 'живая фактура', src: '/app/cuts/t7.webp', pos: '50% 18%' },
+    { id: 'c7', num: '19', style: 'Классика', shape: 'Андеркат', transition: 'высокий фейд', src: '/app/cuts/c7.webp', pos: '50% 18%' },
+    { id: 'c8', num: '22', style: 'Классика', shape: 'Сайд-парт', transition: 'средний фейд', src: '/app/cuts/c8.webp', pos: '50% 18%' },
+    { id: 't2', num: '06', style: 'Текстура', shape: 'Английский кроп', transition: 'высокий фейд', src: '/app/cuts/t2.webp', pos: '50% 16%' },
+    { id: 'f9', num: '26', style: 'Фейд', shape: 'Креативный кроп', transition: 'средний фейд', src: '/app/cuts/f9.webp', pos: '50% 18%' },
+  ];
+
+  const AUTH_LOOKBOOK_FILTERS = [
+    { key: 'all', label: 'Все' },
+    { key: 'Фейд', label: 'Фейд' },
+    { key: 'Классика', label: 'Классика' },
+    { key: 'Текстура', label: 'Текстура' },
+  ];
+
   const SERVICE_CATEGORIES = [
     { key: 'all', label: 'Все' },
     { key: 'haircut', label: 'Стрижка' },
@@ -353,6 +373,8 @@
     installPlatform: detectInstallPlatform(),
     keyboardOpen: false,
     navShrunk: false,
+    authLookbookFilter: 'all',
+    authLookbookHeroId: 'f2',
 
     authStatus: 'checking', // checking | login | polling | expired | authed | error
     authError: '',
@@ -2520,11 +2542,92 @@
     );
   }
 
+  function renderAuthLookbookCollage() {
+    const activeFilter = state.authLookbookFilter || 'all';
+    const matching = activeFilter === 'all'
+      ? AUTH_LOOKBOOK_CUTS.slice()
+      : AUTH_LOOKBOOK_CUTS.filter((c) => c.style === activeFilter);
+    const rest = activeFilter === 'all'
+      ? []
+      : AUTH_LOOKBOOK_CUTS.filter((c) => c.style !== activeFilter);
+    const orderedPool = matching.concat(rest);
+
+    let hero = orderedPool.find((c) => c.id === state.authLookbookHeroId);
+    if (!hero || (activeFilter !== 'all' && hero.style !== activeFilter)) {
+      hero = orderedPool[0];
+      state.authLookbookHeroId = hero.id;
+    }
+
+    const heroIdxInAll = Math.max(0, AUTH_LOOKBOOK_CUTS.findIndex((c) => c.id === hero.id));
+    const rotated = AUTH_LOOKBOOK_CUTS.slice(heroIdxInAll + 1).concat(AUTH_LOOKBOOK_CUTS.slice(0, heroIdxInAll));
+    const prioritizedTiles = (activeFilter === 'all'
+      ? rotated
+      : rotated.filter((c) => c.style === activeFilter).concat(rotated.filter((c) => c.style !== activeFilter))
+    ).slice(0, 4);
+
+    const pillsHTML = AUTH_LOOKBOOK_FILTERS.map((f) => (
+      '<button type="button" class="auth-cut-pill ' + (activeFilter === f.key ? 'active' : '') + '" data-act="filter-auth-cuts" data-cut-filter="' + esc(f.key) + '">' +
+      esc(f.label) +
+      '</button>'
+    )).join('');
+
+    const tilts = ['tilt-a', 'tilt-b', 'tilt-c', 'tilt-d'];
+    const tileBtn = (cut, idx) => {
+      if (!cut) return '';
+      return (
+        '<button type="button" class="cuts-tile-frame ' + tilts[idx] + '" data-act="pick-auth-cut" data-cid="' + esc(cut.id) + '" aria-label="' + esc(cut.shape + ', ' + cut.transition) + '">' +
+        '<img src="' + esc(cut.src) + '" alt="' + esc(cut.shape) + '" style="object-position:' + esc(cut.pos) + ';" decoding="async">' +
+        '<span class="cuts-tile-num">' + esc(cut.num) + '</span>' +
+        '</button>'
+      );
+    };
+
+    return (
+      '<section class="auth-cuts-showcase" aria-label="Дизайны стрижек Мужской Эстетики">' +
+      '<div class="auth-cuts-head">' +
+      '<span class="auth-cuts-kicker"><span class="auth-cuts-plus">+</span>Дизайны</span>' +
+      '<div class="auth-cuts-filters">' + pillsHTML + '</div>' +
+      '</div>' +
+      '<div class="cuts-collage-stage">' +
+      '<span class="cuts-collage-cross tl" aria-hidden="true"></span>' +
+      '<span class="cuts-collage-cross br" aria-hidden="true"></span>' +
+      '<button type="button" class="cuts-hero-frame" data-act="shuffle-auth-cuts" aria-label="Следующий дизайн стрижки">' +
+      '<img src="' + esc(hero.src) + '" alt="' + esc(hero.shape + ', ' + hero.transition) + '" style="object-position:' + esc(hero.pos) + ';" decoding="async">' +
+      '<span class="cuts-hero-scrim" aria-hidden="true"></span>' +
+      '<span class="cuts-hero-badge"><span class="cuts-hero-dot"></span>' + esc(hero.num + ' · ' + hero.style) + '</span>' +
+      '<span class="cuts-hero-caption">' +
+      '<div class="cuts-hero-title">' + esc(hero.shape) + '</div>' +
+      '<div class="cuts-hero-sub">' + esc(hero.transition) + '</div>' +
+      '</span>' +
+      '</button>' +
+      '<div class="cuts-mosaic-col">' +
+      '<div class="cuts-mosaic-row row-top">' +
+      tileBtn(prioritizedTiles[0], 0) +
+      tileBtn(prioritizedTiles[1], 1) +
+      '</div>' +
+      '<div class="cuts-mosaic-row row-bot">' +
+      tileBtn(prioritizedTiles[2], 2) +
+      tileBtn(prioritizedTiles[3], 3) +
+      '</div>' +
+      '</div>' +
+      '<button type="button" class="cuts-collage-seal" data-act="shuffle-auth-cuts" title="Листать дизайны стрижек" aria-label="Листать дизайны">' +
+      monogramSVG('#DFFF00', 17) +
+      '</button>' +
+      '</div>' +
+      '<div class="cuts-spec-strip">' +
+      '<div class="cuts-spec-main"><span class="cuts-spec-dot"></span><span>' + esc(hero.num + '/30 · ' + hero.shape + ' — ' + hero.transition) + '</span></div>' +
+      '<span class="cuts-spec-hint">Нажмите фото</span>' +
+      '</div>' +
+      '</section>'
+    );
+  }
+
   function renderAuthScreen() {
     let content = '';
     const isYa = state.loginProvider === 'yandex';
     const isTgWeb = state.loginProvider === 'tg_oauth';
     const openLink = state.loginDeepLink || state.loginTgLink || APP_URL;
+    const showCollage = state.authStatus !== 'checking' && state.authStatus !== 'polling' && state.authStatus !== 'error';
     if (state.authStatus === 'checking') {
       content =
         '<div class="state-box">' +
@@ -2553,7 +2656,7 @@
         '</div>';
     } else if (state.authStatus === 'expired') {
       content =
-        '<div class="hero-window-card">' +
+        '<div class="hero-window-card" style="margin-bottom:8px;">' +
         '<p class="eyebrow">Время ожидания истекло</p>' +
         '<div class="hero-window-title" style="font-size:26px;">Повторите вход</div>' +
         '<p class="hero-window-sub">Выберите удобный способ входа. Яндекс ID работает без VPN и сразу определяет ваш номер.</p>' +
@@ -2569,7 +2672,7 @@
     } else {
       content =
         (state.authError ? '<div class="banner banner-error">' + esc(state.authError) + '</div>' : '') +
-        '<div class="hero-window-card">' +
+        '<div class="hero-window-card" style="margin-bottom:8px;">' +
         '<p class="eyebrow">Быстрый вход · Без SMS</p>' +
         '<div class="hero-window-title" style="font-size:28px;">Добро пожаловать</div>' +
         '<p class="hero-window-sub">Войдите в 1 касание через <strong>Яндекс ID</strong> (работает без VPN и сразу определяет ваш номер и карту YClients) или через авторизацию Telegram.</p>' +
@@ -2583,6 +2686,7 @@
       '<main class="screen-scroll no-nav">' +
       '<div class="gate-wrap">' +
       '<div>' + content + '</div>' +
+      (showCollage ? renderAuthLookbookCollage() : '') +
       '<div class="mono" style="font-size:10.5px;color:var(--ink-faint);text-align:center;">Ежедневно 10:00–21:00 · Ставрополь, ул. Лермонтова, 343</div>' +
       '</div>' +
       '</main>' +
@@ -4944,6 +5048,30 @@
 
     if (act === 'start-yandex-login') {
       startYandexLogin();
+    } else if (act === 'pick-auth-cut') {
+      const cid = btn.getAttribute('data-cid') || '';
+      if (cid) {
+        state.authLookbookHeroId = cid;
+        try { if (navigator.vibrate) navigator.vibrate(6); } catch (_e) {}
+        render();
+      }
+    } else if (act === 'filter-auth-cuts') {
+      const fk = btn.getAttribute('data-cut-filter') || 'all';
+      state.authLookbookFilter = fk;
+      const pool = fk === 'all' ? AUTH_LOOKBOOK_CUTS : AUTH_LOOKBOOK_CUTS.filter((c) => c.style === fk);
+      if (pool.length) state.authLookbookHeroId = pool[0].id;
+      try { if (navigator.vibrate) navigator.vibrate(6); } catch (_e) {}
+      render();
+    } else if (act === 'shuffle-auth-cuts') {
+      const fk = state.authLookbookFilter || 'all';
+      const pool = fk === 'all' ? AUTH_LOOKBOOK_CUTS : AUTH_LOOKBOOK_CUTS.filter((c) => c.style === fk);
+      if (pool.length) {
+        const curIdx = pool.findIndex((c) => c.id === state.authLookbookHeroId);
+        const next = pool[(curIdx + 1) % pool.length];
+        state.authLookbookHeroId = next.id;
+        try { if (navigator.vibrate) navigator.vibrate(6); } catch (_e) {}
+        render();
+      }
     } else if (act === 'start-tg-oauth' || act === 'start-login') {
       startTelegramOAuthLogin();
     } else if (act === 'poll-now') {
