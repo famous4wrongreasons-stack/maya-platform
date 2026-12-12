@@ -549,12 +549,23 @@ def resolve_club_identity(
     if master_staff_id == business_rules.OWNER_STAFF_ID:
         is_owner = True
 
+    is_salon_admin = False
+    if not is_owner and master_staff_id is None:
+        if chat_id > 0 and database.is_admin(chat_id):
+            is_salon_admin = True
+        elif (phone or sess_email) and hasattr(database, "is_salon_admin_contact"):
+            with contextlib.suppress(Exception):
+                is_salon_admin = bool(database.is_salon_admin_contact(phone=phone, email=sess_email))
+
     if is_owner:
         role = "owner"
         staff_id = business_rules.OWNER_STAFF_ID
     elif master_staff_id is not None:
         role = "master"
         staff_id = master_staff_id
+    elif is_salon_admin:
+        role = "admin"
+        staff_id = None
     else:
         role = "guest"
         staff_id = None
@@ -563,6 +574,8 @@ def resolve_club_identity(
         display_name = (client_row.get("name") or "").strip()
     elif role in ("master", "owner") and staff_id in CLUB_MASTER_BY_ID and not display_name:
         display_name = CLUB_MASTER_BY_ID[staff_id]["name"]
+    elif role == "admin" and (not display_name or display_name in ("Гость", "Клиент")):
+        display_name = "Администратор"
 
     consent_given = bool(client_id and database.has_valid_consent(client_id))
     return {
@@ -1326,6 +1339,9 @@ def register_club_routes(
     if hasattr(database, "ensure_club_masters_seeded"):
         with contextlib.suppress(Exception):
             database.ensure_club_masters_seeded(CLUB_MASTERS_CATALOG)
+    if hasattr(database, "upsert_salon_admin_contact"):
+        with contextlib.suppress(Exception):
+            database.upsert_salon_admin_contact(phone="79280144356", label="Администратор салона")
 
     def _resolve_ident(request: web.Request, body: dict) -> dict | None:
         return resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn, yc=yc)
@@ -3243,12 +3259,17 @@ def register_club_routes(
     def _require_master_or_owner(ident: dict | None, body: dict) -> tuple[int | None, web.Response | None]:
         if not ident:
             return None, _json_response({"ok": False, "error": "unauthorized"}, status=401)
-        if ident["role"] not in ("master", "owner") or not ident["staff_id"]:
+        if ident["role"] not in ("master", "owner", "admin"):
+            return None, _json_response(
+                {"ok": False, "error": "forbidden", "message": "Раздел доступен только сотрудникам салона."},
+                status=403,
+            )
+        if ident["role"] == "master" and not ident["staff_id"]:
             return None, _json_response(
                 {"ok": False, "error": "forbidden", "message": "Раздел доступен только мастерам салона."},
                 status=403,
             )
-        session_sid = int(ident["staff_id"])
+        session_sid = int(ident["staff_id"]) if ident.get("staff_id") else int(CLUB_MASTERS_CATALOG[0]["id"])
         # Если мастер пытается передать чужой staff_id — жёстко блокируем (403)
         req_sid = body.get("staff_id")
         if req_sid is not None and str(req_sid).strip() != "":
@@ -3261,7 +3282,9 @@ def register_club_routes(
                     {"ok": False, "error": "forbidden", "message": "Доступ к данным другого мастера запрещён."},
                     status=403,
                 )
-            if ident["role"] == "owner" and req_sid_int in CLUB_MASTER_BY_ID:
+            if ident["role"] in ("owner", "admin"):
+                if req_sid_int not in CLUB_MASTER_BY_ID:
+                    return None, _json_response({"ok": False, "error": "bad_staff"}, status=400)
                 return req_sid_int, None
         return session_sid, None
 
@@ -3351,7 +3374,7 @@ def register_club_routes(
                 return _json_response(ok_payload, status=200)
 
         if mode in ("staff_move", "staff_cancel"):
-            if not ident or ident["role"] not in ("master", "owner") or not ident["staff_id"]:
+            if not ident or ident["role"] not in ("master", "owner", "admin") or (ident["role"] == "master" and not ident["staff_id"]):
                 return _json_response({"ok": False, "error": "forbidden", "message": "Доступно только сотрудникам салона."}, status=403)
             try:
                 record_id = int(body.get("record_id") or 0)
@@ -3541,10 +3564,12 @@ def register_club_routes(
         })
 
     async def _load_verified_master_record(ident: dict, record_id: int) -> tuple[dict | None, int | None, web.Response | None]:
-        """Проверяет связь мастера с записью филиала 503759 перед открытием досье или заметки."""
-        if ident["role"] not in ("master", "owner") or not ident["staff_id"]:
+        """Проверяет связь сотрудника с записью филиала 503759 перед открытием досье или заметки."""
+        if ident["role"] not in ("master", "owner", "admin"):
             return None, None, _json_response({"ok": False, "error": "forbidden"}, status=403)
-        author_staff_id = int(ident["staff_id"])
+        if ident["role"] in ("master", "owner") and not ident["staff_id"]:
+            return None, None, _json_response({"ok": False, "error": "forbidden"}, status=403)
+        author_staff_id = int(ident["staff_id"]) if ident.get("staff_id") else 0
         rec = await asyncio.to_thread(yc.get_record, record_id)
         if not isinstance(rec, dict) or not rec:
             return None, None, _json_response({"ok": False, "error": "not_found", "message": "Запись не найдена."}, status=404)
@@ -3621,12 +3646,16 @@ def register_club_routes(
             yc_client_id=yc_cid,
             phone_hash=c_phone_hash,
         )
-        # Личная заметка читается СТРОГО для текущего автора author_staff_id (даже owner не видит чужих заметок)
-        personal_note = database.get_master_client_note(
-            author_staff_id,
-            yc_client_id=yc_cid,
-            phone_hash=c_phone_hash,
-            fallback_key=f"rec:{record_id}",
+        # Личная заметка читается СТРОГО для текущего автора author_staff_id (ни owner, ни admin не видят чужих заметок)
+        personal_note = (
+            database.get_master_client_note(
+                author_staff_id,
+                yc_client_id=yc_cid,
+                phone_hash=c_phone_hash,
+                fallback_key=f"rec:{record_id}",
+            )
+            if author_staff_id > 0
+            else {"note": "", "updated_at": None}
         )
 
         rec_dt = _parse_record_msk(rec)
@@ -3667,7 +3696,7 @@ def register_club_routes(
             },
             "client": {
                 "name": c_name,
-                "phone": c_phone if ident["role"] == "owner" else _mask_phone(c_phone),
+                "phone": c_phone if ident["role"] in ("owner", "admin") else _mask_phone(c_phone),
                 "completed_visits": summ["completed_visits"],
                 "status_code": summ["status_code"],
                 "status_label": summ["status_label"],
@@ -3696,6 +3725,8 @@ def register_club_routes(
         ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
+        if ident["role"] not in ("master", "owner") or not ident["staff_id"]:
+            return _json_response({"ok": False, "error": "forbidden", "message": "Личные заметки доступны только мастерам."}, status=403)
         try:
             record_id = int(body.get("record_id") or 0)
         except (TypeError, ValueError):
@@ -4109,12 +4140,21 @@ def register_club_routes(
         if b_err:
             return b_err
         ident = _resolve_ident(request, body)
-        o_err = _require_owner(ident)
-        if o_err:
-            return o_err
+        if not ident:
+            return _json_response({"ok": False, "error": "unauthorized"}, status=401)
 
         cur_msk = now_fn().astimezone(MOSCOW_TZ)
         mode = str(body.get("mode") or "view").strip().lower()
+
+        if mode in ("staff_access_list", "staff_access_save", "admin_access_save", "admin_access_delete"):
+            o_err = _require_owner(ident)
+            if o_err:
+                return o_err
+        elif ident["role"] not in ("owner", "admin"):
+            return _json_response(
+                {"ok": False, "error": "forbidden", "message": "Управление графиком доступно руководителю и администратору."},
+                status=403,
+            )
 
         if mode == "view":
             d_from = str(body.get("date_from") or body.get("date") or cur_msk.date().isoformat()).strip()
@@ -4224,7 +4264,32 @@ def register_club_routes(
                     "yc_has_phone": bool(yc_ph),
                     "telegram_bound": bool(db_m.get("telegram_chat_id") and int(db_m["telegram_chat_id"]) > 0),
                 })
-            return _json_response({"ok": True, "masters": items})
+            admins_list = database.list_salon_admin_contacts() if hasattr(database, "list_salon_admin_contacts") else []
+            return _json_response({"ok": True, "masters": items, "admins": admins_list})
+
+        if mode == "admin_access_save":
+            raw_ph = str(body.get("phone") or "").strip()
+            raw_em = str(body.get("email") or "").strip().lower()
+            label = str(body.get("label") or "Администратор").strip()[:80] or "Администратор"
+            norm_ph = _normalize_phone_digits(raw_ph) if raw_ph else ""
+            if raw_ph and (len(norm_ph) != 11 or not norm_ph.startswith("7")):
+                return _json_response({"ok": False, "error": "bad_phone", "message": "Введите номер телефона администратора в формате +7 9XX XXX-XX-XX."}, status=400)
+            if raw_em and not _EMAIL_RE.fullmatch(raw_em):
+                return _json_response({"ok": False, "error": "bad_email", "message": "Введите корректный e-mail администратора."}, status=400)
+            if not norm_ph and not raw_em:
+                return _json_response({"ok": False, "error": "empty_contact", "message": "Укажите телефон или e-mail администратора."}, status=400)
+            saved = database.upsert_salon_admin_contact(phone=norm_ph, email=raw_em, label=label)
+            return _json_response({"ok": True, "saved": saved})
+
+        if mode == "admin_access_delete":
+            try:
+                cid_del = int(body.get("id") or 0)
+            except (TypeError, ValueError):
+                cid_del = 0
+            if cid_del <= 0:
+                return _json_response({"ok": False, "error": "bad_id"}, status=400)
+            deleted = database.remove_salon_admin_contact(cid_del)
+            return _json_response({"ok": True, "deleted": deleted})
 
         if mode == "staff_access_save":
             try:

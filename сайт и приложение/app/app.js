@@ -39,12 +39,14 @@
 
   const ROLE_ALLOWED_VIEWS = {
     guest: ['book', 'chat', 'records', 'card'],
+    admin: ['book', 'chat', 'records', 'card', 'schedule', 'shifts'],
     master: ['book', 'chat', 'records', 'card', 'schedule', 'salary', 'notifications'],
     owner: ['book', 'chat', 'records', 'card', 'schedule', 'salary', 'overview', 'salaries', 'shifts', 'notifications'],
   };
 
   const ROLE_TITLES = {
     guest: 'Гость',
+    admin: 'Администратор',
     master: 'Мастер',
     owner: 'Руководитель',
   };
@@ -567,9 +569,13 @@
       open: false,
       loading: false,
       items: [],
+      admins: [],
       editingSid: 0,
       phoneDraft: '',
       emailDraft: '',
+      adminPhoneDraft: '+7',
+      adminLabelDraft: 'Администратор',
+      adminBusy: false,
       busy: false,
       error: '',
     },
@@ -1213,7 +1219,7 @@
       }
       if (me.role === 'master' && me.staff_id) {
         state.masterSchedule.staffFilter = Number(me.staff_id);
-      } else if (me.role === 'owner') {
+      } else if (me.role === 'owner' || me.role === 'admin') {
         state.masterSchedule.staffFilter = 'all';
       }
 
@@ -1226,7 +1232,7 @@
       const orderType = params.get('order_type');
       const orderId = params.get('order_id');
 
-      if ((me.role === 'master' || me.role === 'owner') && urlTab === 'schedule') {
+      if ((me.role === 'master' || me.role === 'owner' || me.role === 'admin') && urlTab === 'schedule') {
         state.activeTab = 'schedule';
         if (urlDate && /^\d{4}-\d{2}-\d{2}$/.test(urlDate)) {
           state.masterSchedule.date = urlDate;
@@ -1318,14 +1324,19 @@
       return;
     }
 
-    if (role === 'master' || role === 'owner') {
+    if (role === 'master' || role === 'owner' || role === 'admin') {
       if (tabId === 'schedule') {
         loadMasterSchedule();
-        syncMasterPushStatus();
-      } else if (tabId === 'salary') {
+        if (role !== 'admin') syncMasterPushStatus();
+      } else if (tabId === 'salary' && role !== 'admin') {
         loadMasterSalary();
-      } else if (tabId === 'notifications') {
+      } else if (tabId === 'notifications' && role !== 'admin') {
         syncMasterPushStatus();
+      }
+    }
+    if (role === 'owner' || role === 'admin') {
+      if (tabId === 'shifts') {
+        loadOwnerShifts();
       }
     }
     if (role === 'owner') {
@@ -1333,8 +1344,6 @@
         loadOwnerOverview();
       } else if (tabId === 'salaries') {
         loadOwnerSalaries();
-      } else if (tabId === 'shifts') {
-        loadOwnerShifts();
       }
     }
   }
@@ -2168,7 +2177,7 @@
     if (newFilter !== undefined && newFilter !== null) {
       state.masterSchedule.staffFilter = newFilter === 'all' ? 'all' : Number(newFilter);
     }
-    const isOwner = Boolean(state.me && state.me.role === 'owner');
+    const canManageAll = Boolean(state.me && (state.me.role === 'owner' || state.me.role === 'admin'));
     const dateStr = state.masterSchedule.date;
 
     state.masterSchedule.loading = true;
@@ -2176,8 +2185,8 @@
     render();
 
     try {
-      if (isOwner) {
-        // Руководителю загружаем сразу всех 5 мастеров филиала параллельно для многоколоночной сетки YClients
+      if (canManageAll) {
+        // Руководителю и администратору загружаем сразу всех 5 мастеров филиала параллельно для многоколоночной сетки YClients
         const results = await Promise.all(
           STAFF_CATALOG.map((st) => api('schedule', { date: dateStr, staff_id: st.id }))
         );
@@ -2375,11 +2384,11 @@
   }
 
   function openStaffBookModal(prefillStaffId, prefillTime, prefillDate) {
-    if (!state.me || (state.me.role !== 'master' && state.me.role !== 'owner')) return;
-    const isOwner = state.me.role === 'owner';
+    if (!state.me || (state.me.role !== 'master' && state.me.role !== 'owner' && state.me.role !== 'admin')) return;
+    const canManageAll = state.me.role === 'owner' || state.me.role === 'admin';
     const ownSid = Number(state.me.staff_id || 1461615);
     let sid = ownSid;
-    if (isOwner) {
+    if (canManageAll) {
       if (prefillStaffId && STAFF_CATALOG.some((s) => s.id === Number(prefillStaffId))) {
         sid = Number(prefillStaffId);
       } else if (state.masterSchedule.staffFilter !== 'all' && Number(state.masterSchedule.staffFilter)) {
@@ -2468,7 +2477,7 @@
   }
 
   function openGridShiftEditorForColumn(staffId) {
-    if (!state.me || state.me.role !== 'owner') return;
+    if (!state.me || (state.me.role !== 'owner' && state.me.role !== 'admin')) return;
     const ms = state.masterSchedule;
     const cols = ms.columns || [];
     const targetSid = Number(staffId) || (ms.staffFilter !== 'all' ? Number(ms.staffFilter) : Number(state.me.staff_id || 1461615));
@@ -2493,9 +2502,13 @@
       open: true,
       loading: true,
       items: [],
+      admins: [],
       editingSid: 0,
       phoneDraft: '',
       emailDraft: '',
+      adminPhoneDraft: '+7',
+      adminLabelDraft: 'Администратор',
+      adminBusy: false,
       busy: false,
       error: '',
     };
@@ -2503,8 +2516,9 @@
     try {
       const res = await api('shift', { mode: 'staff_access_list' });
       state.staffAccess.items = Array.isArray(res.masters) ? res.masters : [];
+      state.staffAccess.admins = Array.isArray(res.admins) ? res.admins : [];
     } catch (err) {
-      state.staffAccess.error = err.message || 'Не удалось загрузить доступы мастеров.';
+      state.staffAccess.error = err.message || 'Не удалось загрузить доступы сотрудников.';
     } finally {
       state.staffAccess.loading = false;
       render();
@@ -2527,11 +2541,57 @@
       showToast('Данные для входа мастера ' + (res.master_name || '') + ' сохранены.');
       const listRes = await api('shift', { mode: 'staff_access_list' });
       sa.items = Array.isArray(listRes.masters) ? listRes.masters : [];
+      sa.admins = Array.isArray(listRes.admins) ? listRes.admins : [];
       sa.editingSid = 0;
     } catch (err) {
       sa.error = err.message || 'Не удалось сохранить контакты мастера.';
     } finally {
       sa.busy = false;
+      render();
+    }
+  }
+
+  async function saveAdminAccessItem() {
+    const sa = state.staffAccess;
+    if (!sa.open || sa.adminBusy) return;
+    sa.adminBusy = true;
+    sa.error = '';
+    render();
+    try {
+      await api('shift', {
+        mode: 'admin_access_save',
+        phone: sa.adminPhoneDraft,
+        label: sa.adminLabelDraft || 'Администратор',
+      });
+      showToast('Номер администратора добавлен.');
+      const listRes = await api('shift', { mode: 'staff_access_list' });
+      sa.items = Array.isArray(listRes.masters) ? listRes.masters : [];
+      sa.admins = Array.isArray(listRes.admins) ? listRes.admins : [];
+      sa.adminPhoneDraft = '+7';
+    } catch (err) {
+      sa.error = err.message || 'Не удалось добавить администратора.';
+    } finally {
+      sa.adminBusy = false;
+      render();
+    }
+  }
+
+  async function deleteAdminAccessItem(adminId) {
+    const sa = state.staffAccess;
+    if (!sa.open || !adminId || sa.adminBusy) return;
+    sa.adminBusy = true;
+    sa.error = '';
+    render();
+    try {
+      await api('shift', { mode: 'admin_access_delete', id: Number(adminId) });
+      showToast('Доступ администратора отключён.');
+      const listRes = await api('shift', { mode: 'staff_access_list' });
+      sa.items = Array.isArray(listRes.masters) ? listRes.masters : [];
+      sa.admins = Array.isArray(listRes.admins) ? listRes.admins : [];
+    } catch (err) {
+      sa.error = err.message || 'Не удалось удалить администратора.';
+    } finally {
+      sa.adminBusy = false;
       render();
     }
   }
@@ -2871,7 +2931,9 @@
       const roleBadge =
         me.role === 'owner'
           ? '<span class="role-pill-tag">Руководитель</span>'
-          : (me.role === 'master' ? '<span class="role-pill-tag">Мастер</span>' : '');
+          : (me.role === 'master'
+              ? '<span class="role-pill-tag">Мастер</span>'
+              : (me.role === 'admin' ? '<span class="role-pill-tag">Админ</span>' : ''));
       const avatarInner = staffPhoto
         ? '<img src="' + esc(staffPhoto) + '" alt="" loading="lazy" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'inline\';">' +
           '<span style="display:none;">' + esc(initial) + '</span>'
@@ -3666,7 +3728,7 @@
       '</button>';
 
     // 5. Ряд из 4 контурных быстрых карточек (Кабинет / Магазин / Друзья / Контакты — как на эталонном скрине)
-    const cabinetTargetTab = (role === 'master' || role === 'owner') ? 'schedule' : 'card';
+    const cabinetTargetTab = (role === 'master' || role === 'owner' || role === 'admin') ? 'schedule' : 'card';
     html +=
       '<div class="quick-4-grid">' +
       '<button type="button" class="quick-4-tile" data-act="go-tab" data-tab="' + esc(cabinetTargetTab) + '">' +
@@ -3698,11 +3760,11 @@
     const role = (state.me && state.me.role) || 'guest';
     let html = renderPhoneLinkBanner();
 
-    if (role === 'master' || role === 'owner') {
+    if (role === 'master' || role === 'owner' || role === 'admin') {
       html +=
         '<div class="atile" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">' +
         '<div>' +
-        '<p class="eyebrow">' + (role === 'owner' ? 'Журнал салона · 5 мастеров' : 'Рабочая смена') + '</p>' +
+        '<p class="eyebrow">' + ((role === 'owner' || role === 'admin') ? 'Журнал салона · 5 мастеров' : 'Рабочая смена') + '</p>' +
         '<div style="font-weight:600;font-size:13.5px;margin-top:2px;">Сетка расписания YClients</div>' +
         '</div>' +
         '<button type="button" class="btn btn-primary btn-sm" data-act="go-tab" data-tab="schedule">Открыть график →</button>' +
@@ -3863,6 +3925,18 @@
         '<button type="button" class="btn btn-primary btn-sm" data-act="go-tab" data-tab="schedule">График</button>' +
         '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="salary">Зарплата</button>' +
         '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="notifications">Push</button>' +
+        '</div>' +
+        '</div>';
+    } else if (curRole === 'admin') {
+      html +=
+        '<div class="atile">' +
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">' +
+        '<div><p class="eyebrow">Кабинет администратора</p><div style="font-weight:600;font-size:13.5px;margin-top:2px;">Сетка записей YClients и смены мастеров</div></div>' +
+        '<span class="badge badge-accent">Админ</span>' +
+        '</div>' +
+        '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">' +
+        '<button type="button" class="btn btn-primary btn-sm" data-act="go-tab" data-tab="schedule">Сетка YClients</button>' +
+        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="shifts">Смены мастеров</button>' +
         '</div>' +
         '</div>';
     } else if (curRole === 'owner') {
@@ -4156,8 +4230,8 @@
     const minColPx = nCols === 1 ? 260 : 114;
     const innerMinW = GUTTER_PX + nCols * minColPx;
 
-    // 1. Шапка колонок мастеров (у руководителя нажатие открывает изменение графика смены мастера)
-    const isOwner = Boolean(state.me && state.me.role === 'owner');
+    // 1. Шапка колонок мастеров (у руководителя и администратора нажатие открывает изменение графика смены мастера)
+    const canManageAll = Boolean(state.me && (state.me.role === 'owner' || state.me.role === 'admin'));
     let colHeadersHTML = '<div class="yc-col-headers">';
     for (const col of visibleCols) {
       const shiftHrs =
@@ -4167,17 +4241,17 @@
       const avInner = col.photo
         ? '<img src="' + esc(col.photo) + '" alt="" loading="lazy" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'inline\';"><span style="display:none;">' + esc(col.initials) + '</span>'
         : esc(col.initials);
-      const headTag = isOwner ? 'button type="button"' : 'div';
-      const headClose = isOwner ? 'button' : 'div';
-      const headAct = isOwner
+      const headTag = canManageAll ? 'button type="button"' : 'div';
+      const headClose = canManageAll ? 'button' : 'div';
+      const headAct = canManageAll
         ? ' data-act="grid-edit-shift" data-sid="' + esc(col.staff_id) + '" title="Изменить смену мастера"'
         : '';
       colHeadersHTML +=
-        '<' + headTag + ' class="yc-col-head ' + (nCols === 1 ? 'single ' : '') + (isOwner ? 'is-editable' : '') + '"' + headAct + '>' +
+        '<' + headTag + ' class="yc-col-head ' + (nCols === 1 ? 'single ' : '') + (canManageAll ? 'is-editable' : '') + '"' + headAct + '>' +
         '<span class="yc-col-avatar">' + avInner + '</span>' +
         '<div class="yc-col-meta">' +
         '<div class="yc-col-name">' + esc(nCols === 1 ? col.master_name : col.short_name) + '</div>' +
-        '<div class="yc-col-hours">' + esc(shiftHrs) + (isOwner ? ' ✎' : '') + ' · ' + esc((col.records || []).length) + ' зап.</div>' +
+        '<div class="yc-col-hours">' + esc(shiftHrs) + (canManageAll ? ' ✎' : '') + ' · ' + esc((col.records || []).length) + ' зап.</div>' +
         '</div>' +
         '</' + headClose + '>';
     }
@@ -4322,13 +4396,15 @@
   function renderMasterScheduleTab() {
     const ms = state.masterSchedule;
     const isOwner = Boolean(state.me && state.me.role === 'owner');
+    const canManageAll = Boolean(state.me && (state.me.role === 'owner' || state.me.role === 'admin'));
+    const hasPersonalPush = Boolean(state.me && (state.me.role === 'master' || state.me.role === 'owner'));
     const ownSid = Number((state.me && state.me.staff_id) || 1461615);
     const today = (state.me && state.me.salon && state.me.salon.today) || todayMoscowISO();
     const mp = state.masterPush;
 
     const allCols = ms.columns || [];
     let visibleCols = allCols;
-    if (isOwner) {
+    if (canManageAll) {
       if (ms.staffFilter === 'all') {
         const workingCols = allCols.filter((c) => c.is_working || (c.records && c.records.length > 0));
         visibleCols = workingCols.length ? workingCols : allCols;
@@ -4339,7 +4415,7 @@
 
     const totalRecs = visibleCols.reduce((sum, c) => sum + ((c.records || []).length), 0);
     const workingCount = allCols.filter((c) => c.is_working).length;
-    const subSummary = isOwner && ms.staffFilter === 'all'
+    const subSummary = canManageAll && ms.staffFilter === 'all'
       ? (workingCount + ' в смене · ' + totalRecs + ' ' + recWord(totalRecs))
       : (totalRecs + ' ' + recWord(totalRecs) + ' · YClients');
 
@@ -4372,13 +4448,13 @@
     }
     html += '</div>';
 
-    // Для руководителя: фильтр «Все в смене (многоколоночная сетка YClients)» либо конкретный мастер
-    if (isOwner) {
+    // Для руководителя и администратора: фильтр «Все в смене (многоколоночная сетка YClients)» либо конкретный мастер
+    if (canManageAll) {
       html +=
         '<div class="chip-row" style="margin-bottom:9px;">' +
         '<button type="button" class="service-pill-chip ' + (ms.staffFilter === 'all' ? 'active' : '') + '" data-act="owner-sched-filter" data-filter="all">Все в смене</button>' +
         STAFF_CATALOG.map((st) => {
-          const label = st.id === ownSid ? ('Моё · ' + st.short) : st.short;
+          const label = (isOwner && st.id === ownSid) ? ('Моё · ' + st.short) : st.short;
           const act = Number(ms.staffFilter) === st.id ? 'active' : '';
           return '<button type="button" class="service-pill-chip ' + act + '" data-act="owner-sched-filter" data-filter="' + st.id + '">' + esc(label) + '</button>';
         }).join('') +
@@ -4390,21 +4466,23 @@
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:10px;flex-wrap:wrap;">' +
       '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
       '<button type="button" class="back-btn" style="background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:700;" data-act="open-staff-book">+ Записать</button>' +
-      (isOwner
+      (canManageAll
         ? '<button type="button" class="back-btn" data-act="grid-edit-shift" data-sid="' + esc(ms.staffFilter === 'all' ? (visibleCols[0] ? visibleCols[0].staff_id : ownSid) : ms.staffFilter) + '">✎ Смена</button>'
         : '') +
       '<button type="button" class="back-btn" style="' + (ms.viewMode === 'grid' ? 'background:var(--pill-dark);color:var(--pill-dark-ink);border-color:var(--pill-dark);' : '') + '" data-act="sched-view" data-mode="grid">Сетка</button>' +
       '<button type="button" class="back-btn" style="' + (ms.viewMode === 'list' ? 'background:var(--pill-dark);color:var(--pill-dark-ink);border-color:var(--pill-dark);' : '') + '" data-act="sched-view" data-mode="list">Список</button>' +
       '</div>' +
       '<div style="display:flex;align-items:center;gap:6px;">' +
-      (mp.subscribed
-        ? '<button type="button" class="back-btn" data-act="go-tab" data-tab="notifications">🔔 Вкл</button>'
-        : '<button type="button" class="back-btn" data-act="enable-push" ' + (mp.busy ? 'disabled' : '') + '>🔔 Push</button>') +
+      (hasPersonalPush
+        ? (mp.subscribed
+            ? '<button type="button" class="back-btn" data-act="go-tab" data-tab="notifications">🔔 Вкл</button>'
+            : '<button type="button" class="back-btn" data-act="enable-push" ' + (mp.busy ? 'disabled' : '') + '>🔔 Push</button>')
+        : '') +
       '<input type="date" id="master-date-picker" class="input mono" style="width:auto;padding:5px 8px;font-size:10.5px;border-radius:999px;" value="' + esc(ms.date) + '">' +
       '</div>' +
       '</div>' +
-      (mp.error ? '<div class="banner banner-error">' + esc(mp.error) + '</div>' : '') +
-      (mp.info ? '<div class="banner banner-accent">' + esc(mp.info) + '</div>' : '');
+      (hasPersonalPush && mp.error ? '<div class="banner banner-error">' + esc(mp.error) + '</div>' : '') +
+      (hasPersonalPush && mp.info ? '<div class="banner banner-accent">' + esc(mp.info) + '</div>' : '');
 
     if (ms.loading) {
       return html + '<div class="state-box"><p class="state-title">Загружаем сетку журнала YClients…</p></div>';
@@ -4783,10 +4861,11 @@
 
   function renderOwnerShiftsTab() {
     const sh = state.ownerShifts;
+    const isOwner = Boolean(state.me && state.me.role === 'owner');
     let html =
       '<div style="display:flex;align-items:flex-end;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">' +
       '<div><p class="eyebrow">График работы · YClients</p><h1 class="page-title" style="margin-bottom:0;">Смены мастеров</h1></div>' +
-      '<button type="button" class="back-btn" data-act="open-staff-access">🔑 Вход мастеров</button>' +
+      (isOwner ? '<button type="button" class="back-btn" data-act="open-staff-access">🔑 Доступ сотрудников</button>' : '') +
       '</div>' +
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px;">' +
       '<button type="button" class="back-btn" data-act="shifts-nav" data-delta="-7">← −7 дн</button>' +
@@ -4861,10 +4940,11 @@
         const c = ds.data.client || {};
         const rec = ds.data.record || {};
         const wishes = (ds.data.wishes && ds.data.wishes.wishes) || '';
-        const isOwner = Boolean(state.me && state.me.role === 'owner');
+        const canManageAll = Boolean(state.me && (state.me.role === 'owner' || state.me.role === 'admin'));
+        const canEditMasterNote = Boolean(state.me && (state.me.role === 'master' || state.me.role === 'owner'));
         let movePanelHTML = '';
         if (ds.moveOpen) {
-          const masterChips = isOwner
+          const masterChips = canManageAll
             ? '<div style="margin-bottom:10px;"><div class="field-label">Мастер записи</div><div class="chip-row">' +
               STAFF_CATALOG.map((st) =>
                 '<button type="button" class="service-pill-chip ' + (Number(ds.moveStaffId) === st.id ? 'active' : '') + '" data-act="dossier-move-master" data-sid="' + st.id + '">' + esc(st.short) + '</button>'
@@ -4932,17 +5012,19 @@
           '<div style="font-size:13px;color:' + (wishes ? 'var(--ink-strong)' : 'var(--ink-faint)') + ';">' +
           (wishes ? esc(wishes) : 'Гость пока не оставил пожеланий в карте.') +
           '</div></div>' +
-          '<div class="atile strong">' +
-          '<label class="field-label" for="master-note-textarea">Личная заметка мастера (видна только вам)</label>' +
-          '<textarea id="master-note-textarea" class="textarea" maxlength="2000" placeholder="Насадки, особенности роста волос, формула стрижки…">' +
-          esc(ds.noteDraft) +
-          '</textarea>' +
-          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;">' +
-          '<span class="mono" style="font-size:10px;color:var(--ok-text);">' + esc(ds.noteSavedMsg || 'Доступна только вашему аккаунту') + '</span>' +
-          '<button type="button" class="btn btn-primary btn-sm" data-act="save-master-note" ' + (ds.noteSaving ? 'disabled' : '') + '>' +
-          (ds.noteSaving ? '…' : 'Сохранить заметку') +
-          '</button>' +
-          '</div></div>' +
+          (canEditMasterNote
+            ? '<div class="atile strong">' +
+              '<label class="field-label" for="master-note-textarea">Личная заметка мастера (видна только вам)</label>' +
+              '<textarea id="master-note-textarea" class="textarea" maxlength="2000" placeholder="Насадки, особенности роста волос, формула стрижки…">' +
+              esc(ds.noteDraft) +
+              '</textarea>' +
+              '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;">' +
+              '<span class="mono" style="font-size:10px;color:var(--ok-text);">' + esc(ds.noteSavedMsg || 'Доступна только вашему аккаунту') + '</span>' +
+              '<button type="button" class="btn btn-primary btn-sm" data-act="save-master-note" ' + (ds.noteSaving ? 'disabled' : '') + '>' +
+              (ds.noteSaving ? '…' : 'Сохранить заметку') +
+              '</button>' +
+              '</div></div>'
+            : '') +
           '<div class="field-label" style="margin-top:14px;">История визитов в салоне (' + esc((ds.data.history || []).length) + ')</div>';
 
         if (!ds.data.history || !ds.data.history.length) {
@@ -5023,14 +5105,14 @@
 
     if (state.staffBook.open) {
       const sb = state.staffBook;
-      const isOwner = Boolean(state.me && state.me.role === 'owner');
+      const canManageAll = Boolean(state.me && (state.me.role === 'owner' || state.me.role === 'admin'));
       const totalRub = (sb.services || [])
         .filter((s) => sb.selectedServiceIds.includes(Number(s.id)))
         .reduce((acc, s) => acc + Number(s.price_min || 0), 0);
       const totalMin = (sb.services || [])
         .filter((s) => sb.selectedServiceIds.includes(Number(s.id)))
         .reduce((acc, s) => acc + Number(s.duration_min || 60), 0);
-      const masterRow = isOwner
+      const masterRow = canManageAll
         ? '<div style="margin-bottom:10px;"><div class="field-label">Мастер</div><div class="chip-row">' +
           STAFF_CATALOG.map((st) =>
             '<button type="button" class="service-pill-chip ' + (Number(sb.staffId) === st.id ? 'active' : '') + '" data-act="sbook-master" data-sid="' + st.id + '">' + esc(st.short) + '</button>'
@@ -5091,17 +5173,34 @@
 
     if (state.staffAccess.open) {
       const sa = state.staffAccess;
+      const adminsHTML =
+        '<div class="section-head-row" style="margin-top:14px;"><h4 class="section-label">Администраторы журнала (без финансов)</h4><span class="section-rule"></span></div>' +
+        '<p style="font-size:11.5px;color:var(--ink-dim);margin:0 0 8px;line-height:1.45;">Видят сетку записей всех мастеров, записывают/переносят гостей и меняют смены. Выручка и зарплаты скрыты.</p>' +
+        ((sa.admins || []).map((adm) => (
+          '<div class="atile" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
+          '<div><div style="font-weight:600;font-size:13px;">' + esc(adm.label || 'Администратор') + '</div>' +
+          '<div class="mono" style="font-size:11.5px;color:var(--ink-dim);margin-top:2px;">' + esc(adm.phone || adm.email || '') + '</div></div>' +
+          '<button type="button" class="back-btn" data-act="delete-admin-access" data-aid="' + esc(adm.id) + '" ' + (sa.adminBusy ? 'disabled' : '') + '>Удалить</button>' +
+          '</div>'
+        )).join('')) +
+        '<div class="atile">' +
+        '<div class="field-label">Добавить номер администратора</div>' +
+        '<div style="display:flex;gap:8px;align-items:center;">' +
+        '<input id="sa-admin-phone-inp" type="tel" class="input mono" style="flex:1;" placeholder="+7 928 014-43-56" value="' + esc(sa.adminPhoneDraft) + '">' +
+        '<button type="button" class="btn btn-accent btn-sm" style="font-weight:700;flex-shrink:0;" data-act="save-admin-access" ' + (sa.adminBusy ? 'disabled' : '') + '>' + (sa.adminBusy ? '…' : 'Добавить') + '</button>' +
+        '</div></div>';
+
       return (
         '<div class="modal-backdrop" data-act="close-staff-access-bg">' +
         '<div class="modal-sheet">' +
         '<div class="sheet-handle"></div>' +
         '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">' +
-        '<div><p class="eyebrow">Роли сотрудников · Яндекс ID и Telegram</p><h3 style="margin:3px 0 0;font-size:18px;font-weight:600;">Вход мастеров в кабинет</h3></div>' +
+        '<div><p class="eyebrow">Роли сотрудников · Яндекс ID и Telegram</p><h3 style="margin:3px 0 0;font-size:18px;font-weight:600;">Доступ мастеров и админа</h3></div>' +
         '<button type="button" class="back-btn" data-act="close-staff-access">✕</button>' +
         '</div>' +
-        '<p style="font-size:12px;color:var(--ink-dim);margin:0 0 12px;line-height:1.45;">Мастер автоматически получает свой рабочий кабинет при входе через <strong>Яндекс ID</strong> или <strong>Telegram</strong>, если его телефон или почта совпадают с карточкой сотрудника.</p>' +
+        '<p style="font-size:12px;color:var(--ink-dim);margin:0 0 12px;line-height:1.45;">Сотрудник автоматически получает свой кабинет при входе через <strong>Яндекс ID</strong> или <strong>Telegram</strong> по номеру телефона.</p>' +
         (sa.loading
-          ? '<div class="state-box"><p class="state-title">Загружаем карточки мастеров…</p></div>'
+          ? '<div class="state-box"><p class="state-title">Загружаем карточки сотрудников…</p></div>'
           : (sa.items || []).map((m) => {
               const isEd = Number(sa.editingSid) === Number(m.staff_id);
               return (
@@ -5124,7 +5223,7 @@
                   : '') +
                 '</div>'
               );
-            }).join('')) +
+            }).join('') + adminsHTML) +
         (sa.error ? '<div class="banner banner-error">' + esc(sa.error) + '</div>' : '') +
         '</div></div>'
       );
@@ -5351,6 +5450,7 @@
     if (state.modal.type === 'logout') {
       const me = state.me || {};
       const isStaffOrOwner = me.role === 'master' || me.role === 'owner';
+      const isAdmin = me.role === 'admin';
       return (
         '<div class="modal-backdrop" data-act="close-modal-bg">' +
         '<div class="modal-sheet">' +
@@ -5362,6 +5462,10 @@
         (!me.phone_linked ? '<button type="button" class="btn btn-accent btn-full" data-act="open-link-phone">Подтвердить номер телефона</button>' : '') +
         '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="card">Профиль и сертификаты</button>' +
         '<button type="button" class="btn btn-surface btn-full" data-act="open-friends">Приведи друга · −15%</button>' +
+        (isAdmin
+          ? '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="schedule">Сетка записей YClients</button>' +
+            '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="shifts">Смены мастеров</button>'
+          : '') +
         (isStaffOrOwner
           ? '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="schedule">Рабочий график YClients</button>' +
             '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="notifications">Настройки Web Push уведомлений</button>'
@@ -5392,11 +5496,16 @@
             { id: 'shifts', label: 'Смены' },
             { id: 'notifications', label: 'Push' },
           ]
-        : [
-            { id: 'schedule', label: 'График YClients' },
-            { id: 'salary', label: 'Зарплата' },
-            { id: 'notifications', label: 'Push' },
-          ];
+        : (role === 'admin'
+            ? [
+                { id: 'schedule', label: 'График YClients' },
+                { id: 'shifts', label: 'Смены' },
+              ]
+            : [
+                { id: 'schedule', label: 'График YClients' },
+                { id: 'salary', label: 'Зарплата' },
+                { id: 'notifications', label: 'Push' },
+              ]);
     let out = '<div class="workspace-subbar">';
     for (const it of items) {
       out +=
@@ -5444,10 +5553,10 @@
         navIconSVG('chat-fab') +
         '<span class="chat-fab-dot"></span>' +
         '</button>' +
-        ((role === 'master' || role === 'owner')
+        ((role === 'master' || role === 'owner' || role === 'admin')
           ? '<button type="button" class="work-switch-pill" data-act="go-tab" data-tab="schedule">' +
             navIconSVG('switch') +
-            '<span>' + (role === 'owner' ? 'График · Кабинет' : 'График и ЗП') + '</span>' +
+            '<span>' + (role === 'owner' ? 'График · Кабинет' : (role === 'admin' ? 'График · Журнал' : 'График и ЗП')) + '</span>' +
             '</button>'
           : '')
       : '';
@@ -5798,7 +5907,7 @@
     if (!btn) {
       // Нажатие на пустую ячейку часовой колонки мастера в сетке YClients открывает создание записи на этот час/полчаса
       const trackEl = e.target.closest && e.target.closest('.yc-col-track[data-track-sid]');
-      if (trackEl && !e.target.closest('.yc-appt') && state.me && (state.me.role === 'master' || state.me.role === 'owner')) {
+      if (trackEl && !e.target.closest('.yc-appt') && state.me && (state.me.role === 'master' || state.me.role === 'owner' || state.me.role === 'admin')) {
         const sid = Number(trackEl.getAttribute('data-track-sid') || 0);
         const rect = trackEl.getBoundingClientRect();
         const relY = Math.max(0, (e.clientY || rect.top) - rect.top - 10);
@@ -6220,6 +6329,10 @@
       render();
     } else if (act === 'save-staff-access') {
       saveStaffAccessItem();
+    } else if (act === 'save-admin-access') {
+      saveAdminAccessItem();
+    } else if (act === 'delete-admin-access') {
+      deleteAdminAccessItem(Number(btn.getAttribute('data-aid') || 0));
     } else if (act === 'save-master-note') {
       saveMasterPersonalNote();
     } else if (act === 'salary-cycle') {
@@ -6304,6 +6417,8 @@
       state.staffAccess.phoneDraft = t.value;
     } else if (t.id === 'sa-email-inp') {
       state.staffAccess.emailDraft = t.value;
+    } else if (t.id === 'sa-admin-phone-inp') {
+      state.staffAccess.adminPhoneDraft = t.value;
     } else if (t.id === 'cert-contact-inp') {
       state.card.certForm.contact = t.value;
       state.card.certForm.error = '';

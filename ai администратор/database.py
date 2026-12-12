@@ -2146,6 +2146,100 @@ def _ensure_staff_login_contacts_table(conn):
         " updated_at TEXT NOT NULL"
         ")"
     )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS salon_admin_contacts ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " phone_key TEXT UNIQUE,"
+        " phone_enc TEXT,"
+        " email_lower TEXT,"
+        " label TEXT,"
+        " is_active INTEGER NOT NULL DEFAULT 1,"
+        " updated_at TEXT NOT NULL"
+        ")"
+    )
+
+
+def upsert_salon_admin_contact(*, phone: str = "", email: str = "", label: str = "Администратор") -> dict:
+    digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
+    pkey = digits[-10:] if len(digits) >= 10 else ""
+    norm_phone = ("7" + pkey) if pkey else ""
+    em = str(email or "").strip().lower()
+    if not pkey and not em:
+        return {}
+    key_val = pkey or f"em:{em}"
+    now_s = _now()
+    with _db() as conn:
+        _ensure_staff_login_contacts_table(conn)
+        conn.execute(
+            "INSERT INTO salon_admin_contacts (phone_key, phone_enc, email_lower, label, is_active, updated_at) "
+            "VALUES (?, ?, ?, ?, 1, ?) "
+            "ON CONFLICT(phone_key) DO UPDATE SET "
+            "phone_enc = COALESCE(excluded.phone_enc, salon_admin_contacts.phone_enc), "
+            "email_lower = CASE WHEN excluded.email_lower != '' THEN excluded.email_lower ELSE salon_admin_contacts.email_lower END, "
+            "label = COALESCE(NULLIF(excluded.label, ''), salon_admin_contacts.label), "
+            "is_active = 1, "
+            "updated_at = excluded.updated_at",
+            (
+                key_val,
+                pii_crypto.encrypt(norm_phone) if norm_phone else None,
+                em,
+                (label or "Администратор").strip()[:80],
+                now_s,
+            ),
+        )
+    return {"phone_key": pkey, "phone": norm_phone, "email": em, "label": label}
+
+
+def remove_salon_admin_contact(contact_id: int) -> bool:
+    with _db() as conn:
+        _ensure_staff_login_contacts_table(conn)
+        cur = conn.execute("DELETE FROM salon_admin_contacts WHERE id = ?", (int(contact_id),))
+        return cur.rowcount > 0
+
+
+def list_salon_admin_contacts() -> list[dict]:
+    out: list[dict] = []
+    with _db() as conn:
+        _ensure_staff_login_contacts_table(conn)
+        rows = conn.execute(
+            "SELECT * FROM salon_admin_contacts WHERE is_active = 1 ORDER BY id ASC"
+        ).fetchall()
+        for r in rows:
+            ph = pii_crypto.decrypt(r["phone_enc"]) if r["phone_enc"] else ""
+            out.append({
+                "id": int(r["id"]),
+                "phone_key": str(r["phone_key"] or ""),
+                "phone": ("+" + ph) if (ph and not ph.startswith("+")) else ph,
+                "email": str(r["email_lower"] or ""),
+                "label": str(r["label"] or "Администратор"),
+                "updated_at": str(r["updated_at"] or ""),
+            })
+    return out
+
+
+def is_salon_admin_contact(*, phone: str = "", email: str = "") -> bool:
+    digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
+    pkey = digits[-10:] if len(digits) >= 10 else ""
+    em = str(email or "").strip().lower()
+    if not pkey and not em:
+        return False
+    with _db() as conn:
+        _ensure_staff_login_contacts_table(conn)
+        if pkey:
+            row = conn.execute(
+                "SELECT 1 FROM salon_admin_contacts WHERE phone_key = ? AND is_active = 1 LIMIT 1",
+                (pkey,),
+            ).fetchone()
+            if row:
+                return True
+        if em:
+            row = conn.execute(
+                "SELECT 1 FROM salon_admin_contacts WHERE email_lower = ? AND is_active = 1 LIMIT 1",
+                (em,),
+            ).fetchone()
+            if row:
+                return True
+    return False
 
 
 def ensure_club_masters_seeded(masters_catalog: list[dict]) -> None:

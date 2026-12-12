@@ -459,7 +459,11 @@ def _resolve_staff_by_phone_or_email(norm_phone: str | None, email: str = "") ->
                         mrow = database.get_master_by_chat_id(cid)
                         if mrow and mrow.get("yclients_staff_id"):
                             return int(mrow["yclients_staff_id"]), cid
-                        if database.is_admin(cid):
+                        founder_ids = {
+                            int(x) for x in (getattr(config, "FOUNDER_IDS", None) or [948205934])
+                            if str(x).lstrip("-").isdigit()
+                        }
+                        if cid in founder_ids:
                             return 1461615, cid
         except Exception:
             pass
@@ -618,18 +622,24 @@ def _issue_session(*, phone: str | None, vk_user_id: int | None,
     except Exception as exc:
         logger.warning("web_auth: client upsert skipped: %s", exc)
 
-    subject_kind = "staff" if matched_staff_id else "client"
+    is_admin_contact = False
+    if hasattr(database, "is_salon_admin_contact") and (norm_phone or email):
+        try:
+            is_admin_contact = bool(database.is_salon_admin_contact(phone=norm_phone or "", email=email or ""))
+        except Exception:
+            is_admin_contact = False
+
+    subject_kind = "staff" if (matched_staff_id or is_admin_contact) else "client"
     if chat_id and not matched_staff_id:
         try:
             founder_ids = {
                 int(x) for x in (
-                    getattr(config, "FOUNDER_CHAT_IDS", None)
-                    or getattr(config, "ADMIN_CHAT_IDS", None)
-                    or []
+                    getattr(config, "FOUNDER_IDS", None)
+                    or [948205934]
                 ) if str(x).lstrip("-").isdigit()
             }
             mrow = database.get_master_by_chat_id(int(chat_id))
-            if int(chat_id) in founder_ids or database.is_admin(int(chat_id)):
+            if int(chat_id) in founder_ids:
                 subject_kind = "staff"
                 matched_staff_id = (
                     int(mrow["yclients_staff_id"])
@@ -639,6 +649,8 @@ def _issue_session(*, phone: str | None, vk_user_id: int | None,
             elif mrow and mrow.get("yclients_staff_id"):
                 subject_kind = "staff"
                 matched_staff_id = int(mrow["yclients_staff_id"])
+            elif database.is_admin(int(chat_id)):
+                subject_kind = "staff"
         except Exception:
             pass
     elif matched_staff_id and chat_id and int(chat_id) > 0:

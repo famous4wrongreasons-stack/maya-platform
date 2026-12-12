@@ -1469,6 +1469,102 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(st_em["delivery_channel"], "email")
         self.assertEqual(st_em["delivery_contact"], "friend@example.com")
 
+    # ─── СЦЕНАРИЙ 10: Роль администратора (+79280144356) — сетка записей без финансов ─
+
+    async def test_10_admin_phone_79280144356_grid_access_and_strict_finance_isolation(self):
+        admin_chat_id = -8001617865325
+        cid = self.database.get_or_create_client(admin_chat_id)
+        self.database.update_client(cid, name="Администратор Салона", phone="79280144356")
+        admin_tok = "tok_admin_79280144356"
+        self.database.create_web_session(admin_tok, chat_id=admin_chat_id, display_name="Администратор Салона")
+        adm_hdr = {"X-Session-Token": admin_tok}
+
+        # 1. /api/club/me определяет роль "admin" по номеру +79280144356 без выдачи роли руководителя (owner)
+        me_adm = await (await self.client.post("/api/club/me", headers=adm_hdr, json={})).json()
+        self.assertTrue(me_adm["ok"], me_adm)
+        self.assertEqual(me_adm["role"], "admin")
+        self.assertIsNone(me_adm["staff_id"])
+
+        # 2. Админ видит расписание всех 5 мастеров филиала для сетки YClients
+        for sid in (1461615, 1460233, 1461618, 1461621, 3278920):
+            sch = await self.client.post("/api/club/schedule", headers=adm_hdr, json={"date": "2026-12-15", "staff_id": sid})
+            self.assertEqual(sch.status, 200)
+            sch_j = await sch.json()
+            self.assertEqual(sch_j["staff_id"], sid)
+
+        # 3. Админ может записать клиента к любому мастеру, открыть досье (без личной заметки мастера!), перенести и отменить
+        bk_resp = await self.client.post(
+            "/api/club/schedule",
+            headers=adm_hdr,
+            json={
+                "mode": "staff_book",
+                "staff_id": 1460233,
+                "date": "2026-12-15",
+                "time": "12:00",
+                "service_ids": [101],
+                "client_name": "Клиент Админа",
+                "client_phone": "+7 (928) 555-44-33",
+                "request_id": "adm_book_1",
+            },
+        )
+        self.assertEqual(bk_resp.status, 200)
+        bk_j = await bk_resp.json()
+        rid = int(bk_j["record_id"])
+
+        # Мастер Илья оставляет приватную личную заметку по этому клиенту
+        ilya_tok = await self._login_via_telegram_bot(MASTER_ILYA_TG_ID, "Илья Третьяков")
+        note_save = await self.client.post(
+            "/api/club/note",
+            headers={"X-Session-Token": ilya_tok},
+            json={"record_id": rid, "note": "Секретная формула фейда Ильи"},
+        )
+        self.assertEqual(note_save.status, 200)
+
+        # Админ открывает досье: видит телефон клиента, но НЕ видит личную заметку мастера и не может менять заметки
+        dos_resp = await self.client.post("/api/club/dossier", headers=adm_hdr, json={"record_id": rid})
+        self.assertEqual(dos_resp.status, 200)
+        dos_j = await dos_resp.json()
+        self.assertIn("928", dos_j["client"]["phone"])
+        self.assertEqual(dos_j["personal_note"]["note"], "")
+
+        adm_note_forb = await self.client.post(
+            "/api/club/note", headers=adm_hdr, json={"record_id": rid, "note": "Попытка"}
+        )
+        self.assertEqual(adm_note_forb.status, 403)
+
+        # Админ переносит запись к другому мастеру (неразрушающий PUT) и отменяет её
+        mv_resp = await self.client.post(
+            "/api/club/schedule",
+            headers=adm_hdr,
+            json={
+                "mode": "staff_move",
+                "record_id": rid,
+                "date": "2026-12-15",
+                "time": "15:00",
+                "target_staff_id": 1461618,
+            },
+        )
+        self.assertEqual(mv_resp.status, 200)
+        self.assertEqual((await mv_resp.json())["staff_id"], 1461618)
+
+        cn_resp = await self.client.post(
+            "/api/club/schedule", headers=adm_hdr, json={"mode": "staff_cancel", "record_id": rid}
+        )
+        self.assertEqual(cn_resp.status, 200)
+
+        # 4. Админ может смотреть и менять смены мастеров, но НЕ имеет доступа к выручке, зарплатам и управлению ролями
+        sh_view = await self.client.post("/api/club/shift", headers=adm_hdr, json={"mode": "view", "date_from": "2026-12-15"})
+        self.assertEqual(sh_view.status, 200)
+
+        forb_report = await self.client.post("/api/club/report", headers=adm_hdr, json={"period": "day"})
+        self.assertEqual(forb_report.status, 403)
+        forb_pay_report = await self.client.post("/api/club/report", headers=adm_hdr, json={"period": "pay_cycle"})
+        self.assertEqual(forb_pay_report.status, 403)
+        forb_my_sal = await self.client.post("/api/club/my_salary", headers=adm_hdr, json={})
+        self.assertEqual(forb_my_sal.status, 403)
+        forb_access_list = await self.client.post("/api/club/shift", headers=adm_hdr, json={"mode": "staff_access_list"})
+        self.assertEqual(forb_access_list.status, 403)
+
 
 if __name__ == "__main__":
     unittest.main()
