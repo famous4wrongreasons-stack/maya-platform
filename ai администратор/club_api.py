@@ -550,12 +550,18 @@ def resolve_club_identity(
         is_owner = True
 
     is_salon_admin = False
+    admin_contact: dict | None = None
     if not is_owner and master_staff_id is None:
-        if chat_id > 0 and database.is_admin(chat_id):
-            is_salon_admin = True
-        elif (phone or sess_email) and hasattr(database, "is_salon_admin_contact"):
+        if (phone or sess_email) and hasattr(database, "get_salon_admin_contact"):
             with contextlib.suppress(Exception):
-                is_salon_admin = bool(database.is_salon_admin_contact(phone=phone, email=sess_email))
+                admin_contact = database.get_salon_admin_contact(phone=phone, email=sess_email)
+                if admin_contact:
+                    is_salon_admin = True
+        if not is_salon_admin and chat_id > 0 and database.is_admin(chat_id):
+            is_salon_admin = True
+
+    admin_staff_id: int | None = None
+    admin_shift_rate_rub: int = int(getattr(business_rules, "ADMIN_SHIFT_RATE_RUB", 2500))
 
     if is_owner:
         role = "owner"
@@ -566,6 +572,12 @@ def resolve_club_identity(
     elif is_salon_admin:
         role = "admin"
         staff_id = None
+        admin_staff_id = int(
+            (admin_contact.get("yclients_staff_id") if admin_contact else None)
+            or getattr(business_rules, "ADMIN_STAFF_ID", 6047940)
+        )
+        if admin_contact and admin_contact.get("shift_rate_rub") is not None:
+            admin_shift_rate_rub = int(admin_contact["shift_rate_rub"])
     else:
         role = "guest"
         staff_id = None
@@ -574,14 +586,21 @@ def resolve_club_identity(
         display_name = (client_row.get("name") or "").strip()
     elif role in ("master", "owner") and staff_id in CLUB_MASTER_BY_ID and not display_name:
         display_name = CLUB_MASTER_BY_ID[staff_id]["name"]
-    elif role == "admin" and (not display_name or display_name in ("Гость", "Клиент")):
-        display_name = "Администратор"
+
+    if role == "admin":
+        adm_lbl = str((admin_contact or {}).get("label") or "").strip()
+        if (not display_name or display_name in ("Гость", "Клиент", "Администратор", "Администратор салона")) and adm_lbl:
+            display_name = adm_lbl
+        elif not display_name or display_name in ("Гость", "Клиент"):
+            display_name = "Администратор"
 
     consent_given = bool(client_id and database.has_valid_consent(client_id))
     return {
         "chat_id": chat_id,
         "role": role,
         "staff_id": staff_id,
+        "admin_staff_id": admin_staff_id,
+        "shift_rate_rub": admin_shift_rate_rub if role == "admin" else None,
         "session_token": token,
         "client_id": client_id,
         "display_name": display_name or "Гость",
@@ -916,6 +935,83 @@ def calculate_utilization_for_period(
             "utilization_label": f"{s_disp}%",
         }
     return {"salon": salon_util, "by_master": per_master}
+
+
+def calculate_admin_period_salary(
+    yc: Any,
+    admin_staff_id: int,
+    shift_rate_rub: int,
+    start_date: str,
+    end_date: str,
+    *,
+    name: str = "Виктория",
+    now_dt: datetime | None = None,
+) -> dict:
+    """Единая функция расчёта личной зарплаты администратора за период по рабочим сменам в YClients.
+
+    - Отработанные смены (`shifts_worked`): все рабочие дни (`is_working` и непустые `slots`)
+      в диапазоне `[start_date, min(end_date, today_msk)]`.
+    - Запланированные смены за весь период (`shifts_scheduled`): все рабочие дни в `[start_date, end_date]`.
+    - Выплата за смену (`shift_rate_rub`): фиксированная ставка за выход (по умолчанию 2 500 ₽).
+    """
+    cur = now_dt.astimezone(MOSCOW_TZ) if now_dt else now_moscow()
+    today_iso = cur.date().isoformat()
+    sid = int(admin_staff_id or getattr(business_rules, "ADMIN_STAFF_ID", 6047940))
+    rate = max(0, int(shift_rate_rub or getattr(business_rules, "ADMIN_SHIFT_RATE_RUB", 2500)))
+
+    try:
+        rows = yc.get_staff_schedule(sid, start_date, end_date)
+    except Exception as exc:
+        raise CRMUnavailableError(f"Ошибка загрузки смен администратора из YClients: {exc}") from exc
+
+    if rows and isinstance(rows[0], dict) and rows[0].get("error"):
+        raise CRMUnavailableError(str(rows[0]["error"]))
+
+    shifts_worked = 0
+    shifts_scheduled = 0
+    shifts_breakdown: list[dict] = []
+
+    for row in (rows or []):
+        if not isinstance(row, dict):
+            continue
+        d_str = str(row.get("date") or "")[:10]
+        if not (start_date <= d_str <= end_date):
+            continue
+        raw_slots = [sl for sl in (row.get("slots") or []) if isinstance(sl, dict) and sl.get("from") and sl.get("to")]
+        if not (row.get("is_working") and raw_slots):
+            continue
+        hours_str = f"{raw_slots[0]['from']}–{raw_slots[-1]['to']}"
+        is_worked = d_str <= today_iso
+        shifts_scheduled += 1
+        if is_worked:
+            shifts_worked += 1
+        shifts_breakdown.append({
+            "date": d_str,
+            "hours": hours_str,
+            "worked": is_worked,
+            "amount_rub": rate if is_worked else 0,
+            "planned_rub": rate,
+        })
+
+    salary_rub = shifts_worked * rate
+    projected_rub = shifts_scheduled * rate
+    conf = database.get_salary_payout_confirmation(sid, start_date, end_date)
+
+    return {
+        "staff_id": sid,
+        "name": (name or "Администратор").strip() or "Администратор",
+        "role": "admin",
+        "payment_model": "shift_fixed",
+        "shift_rate_rub": rate,
+        "shifts_worked": shifts_worked,
+        "shifts_scheduled": shifts_scheduled,
+        "salary": salary_rub,
+        "projected_salary": projected_rub,
+        "shifts_breakdown": shifts_breakdown,
+        "payout_confirmed": bool(conf),
+        "payout_confirmed_at": conf["confirmed_at"] if conf else None,
+        "payout_confirmed_amount": conf["amount_rub"] if conf else None,
+    }
 
 
 def calculate_period_finance(
@@ -1341,7 +1437,13 @@ def register_club_routes(
             database.ensure_club_masters_seeded(CLUB_MASTERS_CATALOG)
     if hasattr(database, "upsert_salon_admin_contact"):
         with contextlib.suppress(Exception):
-            database.upsert_salon_admin_contact(phone="79280144356", label="Администратор салона")
+            database.upsert_salon_admin_contact(
+                phone="79280144356",
+                label="Виктория",
+                yclients_staff_id=int(getattr(business_rules, "ADMIN_STAFF_ID", 6047940)),
+                shift_rate_rub=int(getattr(business_rules, "ADMIN_SHIFT_RATE_RUB", 2500)),
+                seed_only=True,
+            )
 
     def _resolve_ident(request: web.Request, body: dict) -> dict | None:
         return resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn, yc=yc)
@@ -3893,8 +3995,9 @@ def register_club_routes(
 
     async def my_salary_handler(request: web.Request) -> web.Response:
         """Действие `my_salary` (раздел 6 ТЗ):
-        Сервер сам устанавливает личность мастера из сессии (чужую зарплату запросить невозможно).
-        Возвращает start, end, payday, gross, percent, salary, cycle (+ new_thursday_cycle по четвергам)."""
+        Сервер сам устанавливает личность сотрудника из сессии (чужую зарплату запросить невозможно).
+        - Для мастера / владельца: выручка по услугам × процент (60% / 50% / 100%).
+        - Для администратора (Виктория, ID 6047940): отработанные смены из графика YClients × фиксированная ставка за выход (2 500 ₽)."""
         body = await _read_payload(request)
         b_err = _verify_branch(yc, body)
         if b_err:
@@ -3902,12 +4005,13 @@ def register_club_routes(
         ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
-        if ident["role"] not in ("master", "owner") or not ident["staff_id"]:
-            return _json_response({"ok": False, "error": "forbidden", "message": "Раздел зарплаты доступен только мастерам."}, status=403)
+        is_admin_role = ident["role"] == "admin"
+        if not is_admin_role and (ident["role"] not in ("master", "owner") or not ident["staff_id"]):
+            return _json_response({"ok": False, "error": "forbidden", "message": "Раздел зарплаты доступен только сотрудникам салона."}, status=403)
 
         # В my_salary НИКТО не может подменить staff_id через параметры запроса: всегда строго своя сессия
         req_sid = body.get("staff_id")
-        session_sid = int(ident["staff_id"])
+        session_sid = int(ident["admin_staff_id"] or getattr(business_rules, "ADMIN_STAFF_ID", 6047940)) if is_admin_role else int(ident["staff_id"])
         if req_sid is not None and str(req_sid).strip() != "":
             try:
                 if int(req_sid) != session_sid:
@@ -3934,6 +4038,105 @@ def register_club_routes(
             selected = cycles["before_previous_cycle"]
         else:
             return _json_response({"ok": False, "error": "bad_cycle", "message": "Неизвестный расчётный период."}, status=400)
+
+        avail_cycles_list = (
+            [
+                {"key": "payout_today", "label": "К выплате сегодня", "start": cycles["previous_cycle"]["start"], "end": cycles["previous_cycle"]["end"]},
+                {"key": "current", "label": "Новый период (с чт)", "start": cycles["open_cycle"]["start"], "end": cycles["open_cycle"]["end"]},
+                {"key": "previous", "label": "Прошлая неделя", "start": cycles["before_previous_cycle"]["start"], "end": cycles["before_previous_cycle"]["end"]},
+            ]
+            if cycles["is_thursday"]
+            else [
+                {"key": "current", "label": "Текущий период", "start": cycles["open_cycle"]["start"], "end": cycles["open_cycle"]["end"]},
+                {"key": "previous", "label": "Предыдущий период", "start": cycles["previous_cycle"]["start"], "end": cycles["previous_cycle"]["end"]},
+            ]
+        )
+
+        if is_admin_role:
+            adm_rate = int(ident.get("shift_rate_rub") or getattr(business_rules, "ADMIN_SHIFT_RATE_RUB", 2500))
+            adm_name = ident.get("display_name") or "Виктория"
+            try:
+                adm_fin = await asyncio.to_thread(
+                    calculate_admin_period_salary,
+                    yc,
+                    session_sid,
+                    adm_rate,
+                    selected["start"],
+                    selected["end"],
+                    name=adm_name,
+                    now_dt=cur_msk,
+                )
+                new_thu_adm = None
+                if cycles["is_thursday"]:
+                    open_c = cycles["open_cycle"]
+                    open_adm = (
+                        adm_fin
+                        if selected["start"] == open_c["start"]
+                        else await asyncio.to_thread(
+                            calculate_admin_period_salary,
+                            yc,
+                            session_sid,
+                            adm_rate,
+                            open_c["start"],
+                            open_c["end"],
+                            name=adm_name,
+                            now_dt=cur_msk,
+                        )
+                    )
+                    new_thu_adm = {
+                        "cycle": "current",
+                        "title": "Начисления нового четверга",
+                        "start": open_c["start"],
+                        "end": open_c["end"],
+                        "payday": open_c["payday"],
+                        "payment_model": "shift_fixed",
+                        "shift_rate_rub": adm_rate,
+                        "shifts_worked": open_adm["shifts_worked"],
+                        "shifts_scheduled": open_adm["shifts_scheduled"],
+                        "salary": open_adm["salary"],
+                        "projected_salary": open_adm["projected_salary"],
+                    }
+            except CRMUnavailableError:
+                return _json_response({
+                    "ok": False,
+                    "error": "crm_unavailable",
+                    "message": "Не удалось получить график смен из YClients. Проверьте связь и повторите загрузку.",
+                }, status=502)
+
+            payout_status_label = (
+                "Выплата подтверждена"
+                if adm_fin["payout_confirmed"]
+                else ("К выплате сегодня" if selected["is_payout_today"] else ("Рассчитано за период" if selected["is_closed"] else "Накоплено за период"))
+            )
+            return _json_response({
+                "ok": True,
+                "staff_id": session_sid,
+                "name": adm_fin["name"],
+                "role": "admin",
+                "is_owner": False,
+                "payment_model": "shift_fixed",
+                "shift_rate_rub": adm_fin["shift_rate_rub"],
+                "shifts_worked": adm_fin["shifts_worked"],
+                "shifts_scheduled": adm_fin["shifts_scheduled"],
+                "projected_salary": adm_fin["projected_salary"],
+                "shifts_breakdown": adm_fin["shifts_breakdown"],
+                "start": selected["start"],
+                "end": selected["end"],
+                "payday": selected["payday"],
+                "gross": 0,
+                "percent": 0,
+                "salary": adm_fin["salary"],
+                "cycle": selected["key"],
+                "cycle_title": selected["title"],
+                "is_closed": selected["is_closed"],
+                "is_payout_today": selected["is_payout_today"],
+                "is_thursday": cycles["is_thursday"],
+                "payout_confirmed": adm_fin["payout_confirmed"],
+                "payout_confirmed_at": adm_fin["payout_confirmed_at"],
+                "payout_status_label": payout_status_label,
+                "new_thursday": new_thu_adm,
+                "available_cycles": avail_cycles_list,
+            })
 
         try:
             fin = await asyncio.to_thread(
@@ -4002,18 +4205,7 @@ def register_club_routes(
             "payout_confirmed_at": my_row["payout_confirmed_at"],
             "payout_status_label": payout_status_label,
             "new_thursday": new_thu_payload,
-            "available_cycles": (
-                [
-                    {"key": "payout_today", "label": "К выплате сегодня", "start": cycles["previous_cycle"]["start"], "end": cycles["previous_cycle"]["end"]},
-                    {"key": "current", "label": "Новый период (с чт)", "start": cycles["open_cycle"]["start"], "end": cycles["open_cycle"]["end"]},
-                    {"key": "previous", "label": "Прошлая неделя", "start": cycles["before_previous_cycle"]["start"], "end": cycles["before_previous_cycle"]["end"]},
-                ]
-                if cycles["is_thursday"]
-                else [
-                    {"key": "current", "label": "Текущий период", "start": cycles["open_cycle"]["start"], "end": cycles["open_cycle"]["end"]},
-                    {"key": "previous", "label": "Предыдущий период", "start": cycles["previous_cycle"]["start"], "end": cycles["previous_cycle"]["end"]},
-                ]
-            ),
+            "available_cycles": avail_cycles_list,
         })
 
     # ─── 6. КАБИНЕТ РУКОВОДИТЕЛЯ (report, shift) — СТРОГО role == 'owner' ────
@@ -4040,6 +4232,13 @@ def register_club_routes(
         assert ident is not None
 
         cur_msk = now_fn().astimezone(MOSCOW_TZ)
+        admin_contacts_all = database.list_salon_admin_contacts() if hasattr(database, "list_salon_admin_contacts") else []
+        admin_by_sid = {
+            int(a["yclients_staff_id"]): a
+            for a in admin_contacts_all
+            if a.get("yclients_staff_id")
+        }
+
         if str(body.get("mode") or "").strip().lower() == "confirm_payout":
             try:
                 target_sid = int(body.get("staff_id") or 0)
@@ -4047,13 +4246,27 @@ def register_club_routes(
                 target_sid = 0
             p_start = str(body.get("start") or "").strip()
             p_end = str(body.get("end") or "").strip()
-            if target_sid not in CLUB_MASTER_BY_ID or not (_DATE_RE.fullmatch(p_start) and _DATE_RE.fullmatch(p_end)):
+            if (target_sid not in CLUB_MASTER_BY_ID and target_sid not in admin_by_sid) or not (_DATE_RE.fullmatch(p_start) and _DATE_RE.fullmatch(p_end)):
                 return _json_response({"ok": False, "error": "bad_params"}, status=400)
             try:
-                fin_chk = await asyncio.to_thread(calculate_period_finance, yc, p_start, p_end, now_dt=cur_msk)
+                if target_sid in CLUB_MASTER_BY_ID:
+                    fin_chk = await asyncio.to_thread(calculate_period_finance, yc, p_start, p_end, now_dt=cur_msk)
+                    calc_salary = fin_chk["by_staff_id"][target_sid]["salary"]
+                else:
+                    adm_c = admin_by_sid[target_sid]
+                    adm_chk = await asyncio.to_thread(
+                        calculate_admin_period_salary,
+                        yc,
+                        target_sid,
+                        int(adm_c.get("shift_rate_rub") or 2500),
+                        p_start,
+                        p_end,
+                        name=str(adm_c.get("label") or "Виктория"),
+                        now_dt=cur_msk,
+                    )
+                    calc_salary = adm_chk["salary"]
             except CRMUnavailableError:
                 return _json_response({"ok": False, "error": "crm_unavailable", "message": "YClients недоступен."}, status=502)
-            calc_salary = fin_chk["by_staff_id"][target_sid]["salary"]
             conf = database.confirm_salary_payout(
                 staff_id=target_sid,
                 period_start=p_start,
@@ -4103,6 +4316,27 @@ def register_club_routes(
         owner_master = next((r for r in masters_report if r["is_owner"]), None)
         cycles = resolve_thursday_pay_cycles(cur_msk)
 
+        admins_payroll = []
+        for adm_c in admin_contacts_all:
+            adm_sid = int(adm_c.get("yclients_staff_id") or getattr(business_rules, "ADMIN_STAFF_ID", 6047940))
+            adm_rate = int(adm_c.get("shift_rate_rub") or getattr(business_rules, "ADMIN_SHIFT_RATE_RUB", 2500))
+            try:
+                adm_row = await asyncio.to_thread(
+                    calculate_admin_period_salary,
+                    yc,
+                    adm_sid,
+                    adm_rate,
+                    bounds["start"],
+                    bounds["end"],
+                    name=str(adm_c.get("label") or "Виктория"),
+                    now_dt=cur_msk,
+                )
+                admins_payroll.append(adm_row)
+            except Exception as exc:
+                logger.warning("admin payroll skip staff=%s: %s", adm_sid, exc)
+
+        admins_salary_total = sum(int(a.get("salary") or 0) for a in admins_payroll)
+
         return _json_response({
             "ok": True,
             "period": bounds["period"],
@@ -4125,6 +4359,8 @@ def register_club_routes(
             "hired_masters": hired_masters,
             "hired_gross_total": fin["hired_gross_total"],
             "hired_salary_total": fin["hired_salary_total"],
+            "admins_payroll": admins_payroll,
+            "admins_salary_total": admins_salary_total,
             "owner_personal": owner_master,
             "pay_cycles": {
                 "is_thursday": cycles["is_thursday"],
@@ -4278,7 +4514,37 @@ def register_club_routes(
                 return _json_response({"ok": False, "error": "bad_email", "message": "Введите корректный e-mail администратора."}, status=400)
             if not norm_ph and not raw_em:
                 return _json_response({"ok": False, "error": "empty_contact", "message": "Укажите телефон или e-mail администратора."}, status=400)
-            saved = database.upsert_salon_admin_contact(phone=norm_ph, email=raw_em, label=label)
+            shift_rate_in: int | None = None
+            if body.get("shift_rate_rub") is not None and str(body.get("shift_rate_rub")).strip() != "":
+                try:
+                    shift_rate_in = max(0, int(body["shift_rate_rub"]))
+                except (TypeError, ValueError):
+                    return _json_response({"ok": False, "error": "bad_rate", "message": "Укажите ставку за смену в рублях."}, status=400)
+            yc_sid_in: int | None = None
+            if body.get("yclients_staff_id") is not None and str(body.get("yclients_staff_id")).strip() != "":
+                with contextlib.suppress(TypeError, ValueError):
+                    yc_sid_in = int(body["yclients_staff_id"])
+            if not yc_sid_in:
+                yc_rows_adm = await asyncio.to_thread(_get_yc_staff_rows_cached_sync, yc)
+                target_pkey = norm_ph[-10:] if len(norm_ph) >= 10 else ""
+                for st_r in (yc_rows_adm or []):
+                    if not isinstance(st_r, dict) or not st_r.get("id") or int(st_r.get("fired") or 0) == 1:
+                        continue
+                    u_r = st_r.get("user") if isinstance(st_r.get("user"), dict) else {}
+                    st_ph = _normalize_phone_digits(str(u_r.get("phone") or st_r.get("phone") or ""))
+                    st_em = str(u_r.get("email") or st_r.get("email") or "").strip().lower()
+                    if (target_pkey and st_ph.endswith(target_pkey)) or (raw_em and st_em == raw_em):
+                        yc_sid_in = int(st_r["id"])
+                        if label in ("Администратор", "Администратор салона") and st_r.get("name"):
+                            label = str(st_r["name"]).strip()[:80]
+                        break
+            saved = database.upsert_salon_admin_contact(
+                phone=norm_ph,
+                email=raw_em,
+                label=label,
+                yclients_staff_id=yc_sid_in,
+                shift_rate_rub=shift_rate_in,
+            )
             return _json_response({"ok": True, "saved": saved})
 
         if mode == "admin_access_delete":

@@ -16,6 +16,10 @@ MASTER_SALARY_PCT = {1460233: 0.60}    # Илья Третьяков — 60%
 MASTER_SALARY_DEFAULT = 0.50           # остальные мастера — 50%
 OWNER_STAFF_ID = 1461615               # Стас — владелец (staff_id в YClients)
 
+# Администратор салона (Виктория, staff_id в YClients = 6047940): фиксированная ставка за рабочую смену
+ADMIN_STAFF_ID = 6047940
+ADMIN_SHIFT_RATE_RUB = 2500
+
 
 def salary_percent(staff_id: int) -> float:
     """Доля мастера от его валовой выручки по услугам, 0..1.

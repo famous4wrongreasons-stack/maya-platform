@@ -1552,7 +1552,48 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(cn_resp.status, 200)
 
-        # 4. Админ может смотреть и менять смены мастеров, но НЕ имеет доступа к выручке, зарплатам и управлению ролями
+        # 4. Админ видит ТОЛЬКО свою личную зарплату за выходы (2 500 ₽ × отработанные смены YClients ID 6047940)
+        #    Текущий период Чт–Ср для 2027-01-04: 2026-12-31 .. 2027-01-06
+        self.yc.schedules[(6047940, "2027-01-02")] = [{"from": "10:00", "to": "21:00"}]
+        self.yc.schedules[(6047940, "2027-01-03")] = [{"from": "10:00", "to": "21:00"}]
+        self.yc.schedules[(6047940, "2027-01-06")] = [{"from": "10:00", "to": "21:00"}]
+
+        my_sal_resp = await self.client.post("/api/club/my_salary", headers=adm_hdr, json={})
+        self.assertEqual(my_sal_resp.status, 200)
+        my_sal = await my_sal_resp.json()
+        self.assertEqual(my_sal["payment_model"], "shift_fixed")
+        self.assertEqual(my_sal["shift_rate_rub"], 2500)
+        self.assertEqual(my_sal["shifts_worked"], 2)
+        self.assertEqual(my_sal["shifts_scheduled"], 3)
+        self.assertEqual(my_sal["salary"], 5000)
+        self.assertEqual(my_sal["projected_salary"], 7500)
+
+        # Админ НЕ может запросить зарплату другого сотрудника (мастера)
+        forb_other_sal = await self.client.post("/api/club/my_salary", headers=adm_hdr, json={"staff_id": 1460233})
+        self.assertEqual(forb_other_sal.status, 403)
+
+        # У руководителя в ведомости Чт–Ср по Виктории отображается та же сумма (5 000 ₽) и доступно подтверждение выплаты
+        owner_tok = await self._login_via_telegram_bot(OWNER_TG_ID, "Стас Мосин")
+        owner_hdr = {"X-Session-Token": owner_tok}
+        own_rep = await (await self.client.post("/api/club/report", headers=owner_hdr, json={"period": "open_pay_cycle"})).json()
+        self.assertTrue(own_rep["ok"])
+        self.assertEqual(len(own_rep["admins_payroll"]), 1)
+        self.assertEqual(own_rep["admins_payroll"][0]["salary"], 5000)
+        self.assertEqual(own_rep["admins_payroll"][0]["projected_salary"], 7500)
+
+        conf_adm = await self.client.post(
+            "/api/club/report",
+            headers=owner_hdr,
+            json={
+                "mode": "confirm_payout",
+                "staff_id": 6047940,
+                "start": my_sal["start"],
+                "end": my_sal["end"],
+            },
+        )
+        self.assertEqual(conf_adm.status, 200)
+
+        # 5. Админ может смотреть и менять смены мастеров, но НЕ имеет доступа к кассе, ЗП мастеров и управлению ролями
         sh_view = await self.client.post("/api/club/shift", headers=adm_hdr, json={"mode": "view", "date_from": "2026-12-15"})
         self.assertEqual(sh_view.status, 200)
 
@@ -1560,8 +1601,6 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(forb_report.status, 403)
         forb_pay_report = await self.client.post("/api/club/report", headers=adm_hdr, json={"period": "pay_cycle"})
         self.assertEqual(forb_pay_report.status, 403)
-        forb_my_sal = await self.client.post("/api/club/my_salary", headers=adm_hdr, json={})
-        self.assertEqual(forb_my_sal.status, 403)
         forb_access_list = await self.client.post("/api/club/shift", headers=adm_hdr, json={"mode": "staff_access_list"})
         self.assertEqual(forb_access_list.status, 403)
 

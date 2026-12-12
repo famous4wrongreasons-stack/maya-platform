@@ -39,7 +39,7 @@
 
   const ROLE_ALLOWED_VIEWS = {
     guest: ['book', 'chat', 'records', 'card'],
-    admin: ['book', 'chat', 'records', 'card', 'schedule', 'shifts'],
+    admin: ['book', 'chat', 'records', 'card', 'schedule', 'salary', 'shifts'],
     master: ['book', 'chat', 'records', 'card', 'schedule', 'salary', 'notifications'],
     owner: ['book', 'chat', 'records', 'card', 'schedule', 'salary', 'overview', 'salaries', 'shifts', 'notifications'],
   };
@@ -574,7 +574,8 @@
       phoneDraft: '',
       emailDraft: '',
       adminPhoneDraft: '+7',
-      adminLabelDraft: 'Администратор',
+      adminLabelDraft: 'Виктория',
+      adminRateDraft: '2500',
       adminBusy: false,
       busy: false,
       error: '',
@@ -1328,7 +1329,7 @@
       if (tabId === 'schedule') {
         loadMasterSchedule();
         if (role !== 'admin') syncMasterPushStatus();
-      } else if (tabId === 'salary' && role !== 'admin') {
+      } else if (tabId === 'salary') {
         loadMasterSalary();
       } else if (tabId === 'notifications' && role !== 'admin') {
         syncMasterPushStatus();
@@ -2507,7 +2508,8 @@
       phoneDraft: '',
       emailDraft: '',
       adminPhoneDraft: '+7',
-      adminLabelDraft: 'Администратор',
+      adminLabelDraft: 'Виктория',
+      adminRateDraft: '2500',
       adminBusy: false,
       busy: false,
       error: '',
@@ -2517,6 +2519,10 @@
       const res = await api('shift', { mode: 'staff_access_list' });
       state.staffAccess.items = Array.isArray(res.masters) ? res.masters : [];
       state.staffAccess.admins = Array.isArray(res.admins) ? res.admins : [];
+      if (state.staffAccess.admins.length) {
+        const firstAdm = state.staffAccess.admins[0];
+        if (firstAdm.shift_rate_rub) state.staffAccess.adminRateDraft = String(firstAdm.shift_rate_rub);
+      }
     } catch (err) {
       state.staffAccess.error = err.message || 'Не удалось загрузить доступы сотрудников.';
     } finally {
@@ -2562,14 +2568,15 @@
         mode: 'admin_access_save',
         phone: sa.adminPhoneDraft,
         label: sa.adminLabelDraft || 'Администратор',
+        shift_rate_rub: Number(sa.adminRateDraft || 2500),
       });
-      showToast('Номер администратора добавлен.');
+      showToast('Доступ и ставка администратора сохранены.');
       const listRes = await api('shift', { mode: 'staff_access_list' });
       sa.items = Array.isArray(listRes.masters) ? listRes.masters : [];
       sa.admins = Array.isArray(listRes.admins) ? listRes.admins : [];
       sa.adminPhoneDraft = '+7';
     } catch (err) {
-      sa.error = err.message || 'Не удалось добавить администратора.';
+      sa.error = err.message || 'Не удалось сохранить администратора.';
     } finally {
       sa.adminBusy = false;
       render();
@@ -3931,12 +3938,13 @@
       html +=
         '<div class="atile">' +
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">' +
-        '<div><p class="eyebrow">Кабинет администратора</p><div style="font-weight:600;font-size:13.5px;margin-top:2px;">Сетка записей YClients и смены мастеров</div></div>' +
+        '<div><p class="eyebrow">Кабинет администратора</p><div style="font-weight:600;font-size:13.5px;margin-top:2px;">Сетка YClients, личная ЗП и смены</div></div>' +
         '<span class="badge badge-accent">Админ</span>' +
         '</div>' +
-        '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">' +
-        '<button type="button" class="btn btn-primary btn-sm" data-act="go-tab" data-tab="schedule">Сетка YClients</button>' +
-        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="shifts">Смены мастеров</button>' +
+        '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;">' +
+        '<button type="button" class="btn btn-primary btn-sm" data-act="go-tab" data-tab="schedule">График</button>' +
+        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="salary">Зарплата</button>' +
+        '<button type="button" class="btn btn-surface btn-sm" data-act="go-tab" data-tab="shifts">Смены</button>' +
         '</div>' +
         '</div>';
     } else if (curRole === 'owner') {
@@ -4544,7 +4552,7 @@
       '<h1 class="page-title">Личная зарплата</h1>';
 
     if (ms.loading && !ms.data) {
-      return html + '<div class="state-box"><p class="state-title">Рассчитываем зарплату по оплатам YClients…</p></div>';
+      return html + '<div class="state-box"><p class="state-title">Рассчитываем зарплату по данным YClients…</p></div>';
     }
     if (ms.error) {
       return (
@@ -4559,6 +4567,7 @@
 
     const d = ms.data;
     if (!d) return html;
+    const isShiftFixed = d.payment_model === 'shift_fixed';
     const cycles = d.available_cycles || [];
     html += '<div class="seg-tabs">';
     for (const c of cycles) {
@@ -4580,12 +4589,32 @@
       '<div class="hero-figure">' + esc(fmtRub(d.salary)) + '</div>' +
       '<div class="data-row"><span style="color:var(--ink-dim);">Период (Чт–Ср, МСК)</span><span class="mono">' + esc(fmtDateHuman(d.start)) + ' — ' + esc(fmtDateHuman(d.end)) + '</span></div>' +
       '<div class="data-row"><span style="color:var(--ink-dim);">Дата выплаты</span><span class="mono">' + esc(fmtDateHuman(d.payday)) + '</span></div>' +
-      '<div class="data-row"><span style="color:var(--ink-dim);">Оплаченные услуги (после скидок)</span><span class="mono">' + esc(fmtRub(d.gross)) + '</span></div>' +
-      '<div class="data-row"><span style="color:var(--ink-dim);">Личный процент</span><span class="mono">' + esc(d.percent) + '%</span></div>' +
+      (isShiftFixed
+        ? '<div class="data-row"><span style="color:var(--ink-dim);">Ставка за выход</span><span class="mono">' + esc(fmtRub(d.shift_rate_rub || 2500)) + ' / смена</span></div>' +
+          '<div class="data-row"><span style="color:var(--ink-dim);">Отработано смен (YClients)</span><span class="mono">' + esc(d.shifts_worked || 0) + (d.shifts_scheduled > d.shifts_worked ? (' из ' + esc(d.shifts_scheduled)) : '') + '</span></div>' +
+          (!d.is_closed && Number(d.projected_salary || 0) > Number(d.salary || 0)
+            ? '<div class="data-row"><span style="color:var(--ink-dim);">По полному графику недели</span><span class="mono">' + esc(fmtRub(d.projected_salary)) + ' (' + esc(d.shifts_scheduled) + ' см.)</span></div>'
+            : '')
+        : '<div class="data-row"><span style="color:var(--ink-dim);">Оплаченные услуги (после скидок)</span><span class="mono">' + esc(fmtRub(d.gross)) + '</span></div>' +
+          '<div class="data-row"><span style="color:var(--ink-dim);">Личный процент</span><span class="mono">' + esc(d.percent) + '%</span></div>') +
       (d.payout_confirmed && d.payout_confirmed_at
         ? '<div class="data-row"><span style="color:var(--ink-dim);">Подтверждение перевода</span><span class="mono" style="color:var(--ok-text);">' + esc(String(d.payout_confirmed_at).slice(0, 16).replace('T', ' ')) + '</span></div>'
         : '') +
       '</div>';
+
+    if (isShiftFixed && Array.isArray(d.shifts_breakdown) && d.shifts_breakdown.length) {
+      html += '<div class="section-head-row"><h3 class="section-label">Смены периода в YClients</h3><span class="section-rule"></span></div>';
+      for (const shItem of d.shifts_breakdown) {
+        html +=
+          '<div class="atile" style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:11px 14px;">' +
+          '<div><div style="font-weight:600;font-size:13.5px;">' + esc(fmtDateHuman(shItem.date)) + '</div>' +
+          '<div class="mono" style="font-size:11px;color:var(--ink-dim);margin-top:2px;">Смена ' + esc(shItem.hours) + '</div></div>' +
+          '<div style="text-align:right;">' +
+          '<div class="mono" style="font-weight:600;font-size:14px;">' + esc(shItem.worked ? fmtRub(shItem.amount_rub) : fmtRub(shItem.planned_rub)) + '</div>' +
+          '<div class="mono" style="font-size:10px;color:' + (shItem.worked ? 'var(--ok-text)' : 'var(--ink-dim)') + ';">' + (shItem.worked ? 'учтена' : 'по графику') + '</div>' +
+          '</div></div>';
+      }
+    }
 
     if (d.is_thursday && d.new_thursday && d.cycle !== 'current') {
       const nt = d.new_thursday;
@@ -4596,14 +4625,18 @@
         '<span class="mono" style="font-size:10.5px;color:var(--ink-dim);">След. выплата ' + esc(fmtDateHuman(nt.payday)) + '</span>' +
         '</div>' +
         '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;">' +
-        '<span style="font-size:13px;color:var(--ink-dim);">Выручка сегодня: <strong class="mono" style="color:var(--ink-strong);">' + esc(fmtRub(nt.gross)) + '</strong> (' + esc(nt.percent) + '%)</span>' +
+        (isShiftFixed
+          ? '<span style="font-size:13px;color:var(--ink-dim);">Смена сегодня: <strong class="mono" style="color:var(--ink-strong);">' + esc(nt.shifts_worked || 0) + ' вых.</strong></span>'
+          : '<span style="font-size:13px;color:var(--ink-dim);">Выручка сегодня: <strong class="mono" style="color:var(--ink-strong);">' + esc(fmtRub(nt.gross)) + '</strong> (' + esc(nt.percent) + '%)</span>') +
         '<span class="mono" style="font-size:18px;font-weight:600;">' + esc(fmtRub(nt.salary)) + '</span>' +
         '</div>' +
         '<div class="mono" style="font-size:11px;color:var(--ink-faint);margin-top:6px;">Новый период: ' + esc(fmtDateHuman(nt.start)) + ' — ' + esc(fmtDateHuman(nt.end)) + '</div>' +
         '</div>';
     }
 
-    if (d.gross === 0) {
+    if (isShiftFixed && Number(d.shifts_scheduled || 0) === 0) {
+      html += '<div class="mono" style="font-size:11px;color:var(--ink-faint);text-align:center;margin-top:8px;">Подтверждено по YClients: за выбранный период рабочих смен в графике нет.</div>';
+    } else if (!isShiftFixed && d.gross === 0) {
       html += '<div class="mono" style="font-size:11px;color:var(--ink-faint);text-align:center;margin-top:8px;">Подтверждено по YClients: за выбранный период проведённых оплат услуг нет.</div>';
     }
     return html;
@@ -4835,6 +4868,31 @@
           : '') +
         '</div>' +
         '</div>';
+    }
+
+    if (Array.isArray(d.admins_payroll) && d.admins_payroll.length) {
+      html += '<div class="section-head-row"><h3 class="section-label">Администратор</h3><span class="section-rule"></span></div>';
+      for (const adm of d.admins_payroll) {
+        const canConfirmAdm = (os.period === 'pay_cycle' || os.period === 'prev_pay_cycle') && !adm.payout_confirmed && adm.salary > 0;
+        html +=
+          '<div class="atile">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;">' +
+          '<div style="display:flex;align-items:center;gap:10px;min-width:0;">' +
+          renderMasterAvatar('', firstNameOf(adm.name, 'АД').slice(0, 2).toUpperCase(), adm.name) +
+          '<span style="font-weight:600;">' + esc(adm.name) + '</span>' +
+          '</div>' +
+          '<span class="mono" style="font-size:16px;font-weight:600;">' + esc(fmtRub(adm.salary)) + '</span>' +
+          '</div>' +
+          '<div class="data-row"><span style="color:var(--ink-dim);">Ставка за выход</span><span class="mono">' + esc(fmtRub(adm.shift_rate_rub || 2500)) + ' / смена</span></div>' +
+          '<div class="data-row"><span style="color:var(--ink-dim);">Отработано смен (YClients)</span><span class="mono">' + esc(adm.shifts_worked || 0) + (adm.shifts_scheduled > adm.shifts_worked ? (' из ' + esc(adm.shifts_scheduled) + ' (план ' + esc(fmtRub(adm.projected_salary)) + ')') : '') + '</span></div>' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;">' +
+          '<span class="badge ' + (adm.payout_confirmed ? 'badge-ok' : 'badge-accent') + '">' + (adm.payout_confirmed ? 'Выплата подтверждена' : 'Рассчитано') + '</span>' +
+          (canConfirmAdm
+            ? '<button type="button" class="btn btn-primary btn-sm" data-act="confirm-payout" data-sid="' + esc(adm.staff_id) + '" data-start="' + esc(d.start) + '" data-end="' + esc(d.end) + '" ' + (os.confirmBusySid === adm.staff_id ? 'disabled' : '') + '>Подтвердить перевод</button>'
+            : '') +
+          '</div>' +
+          '</div>';
+      }
     }
 
     if (d.owner_personal) {
@@ -5174,21 +5232,23 @@
     if (state.staffAccess.open) {
       const sa = state.staffAccess;
       const adminsHTML =
-        '<div class="section-head-row" style="margin-top:14px;"><h4 class="section-label">Администраторы журнала (без финансов)</h4><span class="section-rule"></span></div>' +
-        '<p style="font-size:11.5px;color:var(--ink-dim);margin:0 0 8px;line-height:1.45;">Видят сетку записей всех мастеров, записывают/переносят гостей и меняют смены. Выручка и зарплаты скрыты.</p>' +
+        '<div class="section-head-row" style="margin-top:14px;"><h4 class="section-label">Администраторы журнала</h4><span class="section-rule"></span></div>' +
+        '<p style="font-size:11.5px;color:var(--ink-dim);margin:0 0 8px;line-height:1.45;">Видят сетку записей всех мастеров, меняют смены и видят только свою личную ЗП за выходы по графику YClients. Касса и ЗП мастеров скрыты.</p>' +
         ((sa.admins || []).map((adm) => (
           '<div class="atile" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
           '<div><div style="font-weight:600;font-size:13px;">' + esc(adm.label || 'Администратор') + '</div>' +
-          '<div class="mono" style="font-size:11.5px;color:var(--ink-dim);margin-top:2px;">' + esc(adm.phone || adm.email || '') + '</div></div>' +
+          '<div class="mono" style="font-size:11.5px;color:var(--ink-dim);margin-top:2px;">' + esc(adm.phone || adm.email || '') + ' · ' + esc(fmtRub(adm.shift_rate_rub || 2500)) + '/смена</div></div>' +
           '<button type="button" class="back-btn" data-act="delete-admin-access" data-aid="' + esc(adm.id) + '" ' + (sa.adminBusy ? 'disabled' : '') + '>Удалить</button>' +
           '</div>'
         )).join('')) +
         '<div class="atile">' +
-        '<div class="field-label">Добавить номер администратора</div>' +
-        '<div style="display:flex;gap:8px;align-items:center;">' +
-        '<input id="sa-admin-phone-inp" type="tel" class="input mono" style="flex:1;" placeholder="+7 928 014-43-56" value="' + esc(sa.adminPhoneDraft) + '">' +
-        '<button type="button" class="btn btn-accent btn-sm" style="font-weight:700;flex-shrink:0;" data-act="save-admin-access" ' + (sa.adminBusy ? 'disabled' : '') + '>' + (sa.adminBusy ? '…' : 'Добавить') + '</button>' +
-        '</div></div>';
+        '<div class="field-label">Добавить / обновить администратора и ставку за выход</div>' +
+        '<div style="display:grid;grid-template-columns:1.35fr 0.85fr;gap:8px;margin-bottom:8px;">' +
+        '<input id="sa-admin-phone-inp" type="tel" class="input mono" placeholder="+7 928 014-43-56" value="' + esc(sa.adminPhoneDraft) + '">' +
+        '<input id="sa-admin-rate-inp" type="number" class="input mono" min="0" step="100" placeholder="2500 ₽" value="' + esc(sa.adminRateDraft) + '">' +
+        '</div>' +
+        '<button type="button" class="btn btn-accent btn-sm btn-full" style="font-weight:700;" data-act="save-admin-access" ' + (sa.adminBusy ? 'disabled' : '') + '>' + (sa.adminBusy ? 'Сохраняем…' : 'Сохранить администратора') + '</button>' +
+        '</div>';
 
       return (
         '<div class="modal-backdrop" data-act="close-staff-access-bg">' +
@@ -5464,6 +5524,7 @@
         '<button type="button" class="btn btn-surface btn-full" data-act="open-friends">Приведи друга · −15%</button>' +
         (isAdmin
           ? '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="schedule">Сетка записей YClients</button>' +
+            '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="salary">Личная зарплата</button>' +
             '<button type="button" class="btn btn-surface btn-full" data-act="modal-go-tab" data-tab="shifts">Смены мастеров</button>'
           : '') +
         (isStaffOrOwner
@@ -5499,6 +5560,7 @@
         : (role === 'admin'
             ? [
                 { id: 'schedule', label: 'График YClients' },
+                { id: 'salary', label: 'Зарплата' },
                 { id: 'shifts', label: 'Смены' },
               ]
             : [
@@ -5556,7 +5618,7 @@
         ((role === 'master' || role === 'owner' || role === 'admin')
           ? '<button type="button" class="work-switch-pill" data-act="go-tab" data-tab="schedule">' +
             navIconSVG('switch') +
-            '<span>' + (role === 'owner' ? 'График · Кабинет' : (role === 'admin' ? 'График · Журнал' : 'График и ЗП')) + '</span>' +
+            '<span>' + (role === 'owner' ? 'График · Кабинет' : 'График и ЗП') + '</span>' +
             '</button>'
           : '')
       : '';
@@ -6419,6 +6481,8 @@
       state.staffAccess.emailDraft = t.value;
     } else if (t.id === 'sa-admin-phone-inp') {
       state.staffAccess.adminPhoneDraft = t.value;
+    } else if (t.id === 'sa-admin-rate-inp') {
+      state.staffAccess.adminRateDraft = t.value;
     } else if (t.id === 'cert-contact-inp') {
       state.card.certForm.contact = t.value;
       state.card.certForm.error = '';

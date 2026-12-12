@@ -2153,13 +2153,31 @@ def _ensure_staff_login_contacts_table(conn):
         " phone_enc TEXT,"
         " email_lower TEXT,"
         " label TEXT,"
+        " yclients_staff_id INTEGER,"
+        " shift_rate_rub INTEGER NOT NULL DEFAULT 2500,"
         " is_active INTEGER NOT NULL DEFAULT 1,"
         " updated_at TEXT NOT NULL"
         ")"
     )
+    for col_sql in (
+        "ALTER TABLE salon_admin_contacts ADD COLUMN yclients_staff_id INTEGER",
+        "ALTER TABLE salon_admin_contacts ADD COLUMN shift_rate_rub INTEGER NOT NULL DEFAULT 2500",
+    ):
+        try:
+            conn.execute(col_sql)
+        except sqlite3.OperationalError:
+            pass
 
 
-def upsert_salon_admin_contact(*, phone: str = "", email: str = "", label: str = "Администратор") -> dict:
+def upsert_salon_admin_contact(
+    *,
+    phone: str = "",
+    email: str = "",
+    label: str = "Администратор",
+    yclients_staff_id: int | None = None,
+    shift_rate_rub: int | None = None,
+    seed_only: bool = False,
+) -> dict:
     digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
     pkey = digits[-10:] if len(digits) >= 10 else ""
     norm_phone = ("7" + pkey) if pkey else ""
@@ -2167,27 +2185,66 @@ def upsert_salon_admin_contact(*, phone: str = "", email: str = "", label: str =
     if not pkey and not em:
         return {}
     key_val = pkey or f"em:{em}"
+    sid_val = int(yclients_staff_id) if yclients_staff_id else None
+    rate_val = max(0, int(shift_rate_rub)) if shift_rate_rub is not None else None
+    clean_label = (label or "Администратор").strip()[:80]
     now_s = _now()
     with _db() as conn:
         _ensure_staff_login_contacts_table(conn)
+        existing = conn.execute(
+            "SELECT id, label, yclients_staff_id, shift_rate_rub FROM salon_admin_contacts WHERE phone_key = ? LIMIT 1",
+            (key_val,),
+        ).fetchone()
+        if existing and seed_only:
+            # Дозаполняем только отсутствующие поля (не перетираем ставку/имя, изменённые руководителем)
+            cur_sid = existing["yclients_staff_id"] or sid_val
+            cur_rate = existing["shift_rate_rub"] if existing["shift_rate_rub"] else (rate_val if rate_val is not None else 2500)
+            cur_lbl = existing["label"]
+            if (not cur_lbl or cur_lbl in ("Администратор", "Администратор салона")) and clean_label:
+                cur_lbl = clean_label
+            conn.execute(
+                "UPDATE salon_admin_contacts SET yclients_staff_id = ?, shift_rate_rub = ?, label = ? WHERE id = ?",
+                (cur_sid, int(cur_rate), cur_lbl, int(existing["id"])),
+            )
+            return {
+                "phone_key": pkey,
+                "phone": norm_phone,
+                "email": em,
+                "label": cur_lbl,
+                "yclients_staff_id": cur_sid,
+                "shift_rate_rub": int(cur_rate),
+            }
+        eff_rate = rate_val if rate_val is not None else (int(existing["shift_rate_rub"]) if (existing and existing["shift_rate_rub"]) else 2500)
+        eff_sid = sid_val if sid_val is not None else (int(existing["yclients_staff_id"]) if (existing and existing["yclients_staff_id"]) else None)
         conn.execute(
-            "INSERT INTO salon_admin_contacts (phone_key, phone_enc, email_lower, label, is_active, updated_at) "
-            "VALUES (?, ?, ?, ?, 1, ?) "
+            "INSERT INTO salon_admin_contacts (phone_key, phone_enc, email_lower, label, yclients_staff_id, shift_rate_rub, is_active, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 1, ?) "
             "ON CONFLICT(phone_key) DO UPDATE SET "
             "phone_enc = COALESCE(excluded.phone_enc, salon_admin_contacts.phone_enc), "
             "email_lower = CASE WHEN excluded.email_lower != '' THEN excluded.email_lower ELSE salon_admin_contacts.email_lower END, "
             "label = COALESCE(NULLIF(excluded.label, ''), salon_admin_contacts.label), "
+            "yclients_staff_id = COALESCE(excluded.yclients_staff_id, salon_admin_contacts.yclients_staff_id), "
+            "shift_rate_rub = excluded.shift_rate_rub, "
             "is_active = 1, "
             "updated_at = excluded.updated_at",
             (
                 key_val,
                 pii_crypto.encrypt(norm_phone) if norm_phone else None,
                 em,
-                (label or "Администратор").strip()[:80],
+                clean_label,
+                eff_sid,
+                int(eff_rate),
                 now_s,
             ),
         )
-    return {"phone_key": pkey, "phone": norm_phone, "email": em, "label": label}
+    return {
+        "phone_key": pkey,
+        "phone": norm_phone,
+        "email": em,
+        "label": clean_label,
+        "yclients_staff_id": eff_sid,
+        "shift_rate_rub": int(eff_rate),
+    }
 
 
 def remove_salon_admin_contact(contact_id: int) -> bool:
@@ -2206,40 +2263,58 @@ def list_salon_admin_contacts() -> list[dict]:
         ).fetchall()
         for r in rows:
             ph = pii_crypto.decrypt(r["phone_enc"]) if r["phone_enc"] else ""
+            rk = r.keys()
+            sid = int(r["yclients_staff_id"]) if ("yclients_staff_id" in rk and r["yclients_staff_id"]) else None
+            rate = int(r["shift_rate_rub"]) if ("shift_rate_rub" in rk and r["shift_rate_rub"] is not None) else 2500
             out.append({
                 "id": int(r["id"]),
                 "phone_key": str(r["phone_key"] or ""),
                 "phone": ("+" + ph) if (ph and not ph.startswith("+")) else ph,
                 "email": str(r["email_lower"] or ""),
                 "label": str(r["label"] or "Администратор"),
+                "yclients_staff_id": sid,
+                "shift_rate_rub": rate,
                 "updated_at": str(r["updated_at"] or ""),
             })
     return out
 
 
-def is_salon_admin_contact(*, phone: str = "", email: str = "") -> bool:
+def get_salon_admin_contact(*, phone: str = "", email: str = "") -> dict | None:
     digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
     pkey = digits[-10:] if len(digits) >= 10 else ""
     em = str(email or "").strip().lower()
     if not pkey and not em:
-        return False
+        return None
     with _db() as conn:
         _ensure_staff_login_contacts_table(conn)
+        row = None
         if pkey:
             row = conn.execute(
-                "SELECT 1 FROM salon_admin_contacts WHERE phone_key = ? AND is_active = 1 LIMIT 1",
+                "SELECT * FROM salon_admin_contacts WHERE phone_key = ? AND is_active = 1 LIMIT 1",
                 (pkey,),
             ).fetchone()
-            if row:
-                return True
-        if em:
+        if not row and em:
             row = conn.execute(
-                "SELECT 1 FROM salon_admin_contacts WHERE email_lower = ? AND is_active = 1 LIMIT 1",
+                "SELECT * FROM salon_admin_contacts WHERE email_lower = ? AND is_active = 1 LIMIT 1",
                 (em,),
             ).fetchone()
-            if row:
-                return True
-    return False
+        if not row:
+            return None
+        ph = pii_crypto.decrypt(row["phone_enc"]) if row["phone_enc"] else ""
+        rk = row.keys()
+        return {
+            "id": int(row["id"]),
+            "phone_key": str(row["phone_key"] or ""),
+            "phone": ("+" + ph) if (ph and not ph.startswith("+")) else ph,
+            "email": str(row["email_lower"] or ""),
+            "label": str(row["label"] or "Администратор"),
+            "yclients_staff_id": int(row["yclients_staff_id"]) if ("yclients_staff_id" in rk and row["yclients_staff_id"]) else None,
+            "shift_rate_rub": int(row["shift_rate_rub"]) if ("shift_rate_rub" in rk and row["shift_rate_rub"] is not None) else 2500,
+        }
+
+
+def is_salon_admin_contact(*, phone: str = "", email: str = "") -> bool:
+    return get_salon_admin_contact(phone=phone, email=email) is not None
 
 
 def ensure_club_masters_seeded(masters_catalog: list[dict]) -> None:
