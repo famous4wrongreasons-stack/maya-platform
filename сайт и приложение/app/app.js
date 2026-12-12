@@ -352,6 +352,7 @@
     standalone: isStandaloneMode(),
     installPlatform: detectInstallPlatform(),
     keyboardOpen: false,
+    navShrunk: false,
 
     authStatus: 'checking', // checking | login | polling | expired | authed | error
     authError: '',
@@ -1929,7 +1930,10 @@
   function scrollChatToBottom() {
     requestAnimationFrame(() => {
       const box = document.getElementById('club-chat-messages');
-      if (box) box.scrollTop = box.scrollHeight;
+      if (box) {
+        box.__programmaticScrollUntil = Date.now() + 240;
+        box.scrollTop = box.scrollHeight;
+      }
     });
   }
 
@@ -4579,8 +4583,14 @@
           : '')
       : '';
 
+    const shellClasses = [
+      'app-shell',
+      state.keyboardOpen ? 'kbd-open' : '',
+      state.navShrunk ? 'nav-shrunk' : '',
+    ].filter(Boolean).join(' ');
+
     return (
-      '<div class="app-shell ' + (state.keyboardOpen ? 'kbd-open' : '') + '">' +
+      '<div class="' + shellClasses + '">' +
       renderTopbar(me) +
       (isChat
         ? mainInner
@@ -4764,6 +4774,7 @@
     }
 
     slotEl.replaceWith(navLiquid.dockEl);
+    navLiquid.dockEl.classList.toggle('is-shrunk', Boolean(state.navShrunk));
 
     for (let i = 0; i < navLiquid.tabEls.length; i++) {
       navLiquid.tabEls[i].classList.toggle('active', i === targetIdx);
@@ -4837,10 +4848,14 @@
     if (!root) return;
 
     const viewKey = currentViewKey();
+    const viewChanged = viewKey !== lastViewKey;
+    if (viewChanged) {
+      state.navShrunk = false;
+    }
     const prevScroller = root.querySelector('.screen-scroll');
-    const savedScrollTop = prevScroller && viewKey === lastViewKey ? prevScroller.scrollTop : 0;
+    const savedScrollTop = prevScroller && !viewChanged ? prevScroller.scrollTop : 0;
     const prevYcScroll = root.querySelector('.yc-grid-scroll');
-    const savedYcLeft = prevYcScroll && viewKey === lastViewKey ? prevYcScroll.scrollLeft : 0;
+    const savedYcLeft = prevYcScroll && !viewChanged ? prevYcScroll.scrollLeft : 0;
     lastViewKey = viewKey;
 
     const activeEl = document.activeElement;
@@ -4885,7 +4900,9 @@
 
     const nextScroller = root.querySelector('.screen-scroll');
     if (nextScroller && savedScrollTop > 0) {
+      nextScroller.__programmaticScrollUntil = Date.now() + 120;
       nextScroller.scrollTop = savedScrollTop;
+      navScrollMemory.lastY.set(nextScroller, savedScrollTop);
     }
     const nextYcScroll = root.querySelector('.yc-grid-scroll');
     if (nextYcScroll && savedYcLeft > 0) {
@@ -4960,11 +4977,20 @@
       switchTab(tab);
     } else if (act === 'go-tab') {
       const targetTab = btn.getAttribute('data-tab');
-      if (btn.classList.contains('nav-tab')) {
+      const isBottomTab = btn.classList.contains('nav-tab');
+      if (isBottomTab) {
         const idx = MAIN_BOTTOM_TABS.findIndex((t) => t.id === targetTab);
         if (idx >= 0) {
           triggerLiquidNavPop(idx);
           try { if (navigator.vibrate) navigator.vibrate(8); } catch (_e) {}
+        }
+      }
+      const alreadyOnSameTab = isBottomTab && state.activeTab === targetTab && !state.booking.wizardOpen;
+      setBottomNavShrunk(false);
+      if (alreadyOnSameTab) {
+        const sc = document.querySelector('.screen-scroll');
+        if (sc && sc.scrollTop > 0) {
+          try { sc.scrollTo({ top: 0, behavior: 'smooth' }); } catch (_e) { sc.scrollTop = 0; }
         }
       }
       switchTab(targetTab);
@@ -5295,6 +5321,136 @@
       sendChatMessage();
     }
   });
+
+  // ─── Плавное уменьшение нижнего меню при скролле вниз и возврат при скролле вверх ───
+
+  const navScrollMemory = {
+    lastY: new WeakMap(),
+    accDy: new WeakMap(),
+    touch: null,
+  };
+
+  function setBottomNavShrunk(next) {
+    const flag = Boolean(next);
+    if (state.navShrunk === flag) return;
+    state.navShrunk = flag;
+    if (navLiquid.dockEl) {
+      navLiquid.dockEl.classList.toggle('is-shrunk', flag);
+    }
+    const shell = document.querySelector('.app-shell');
+    if (shell) {
+      shell.classList.toggle('nav-shrunk', flag);
+    }
+  }
+
+  document.addEventListener(
+    'scroll',
+    (ev) => {
+      const el = ev.target;
+      if (!el || !el.classList) return;
+      const isMainScroll = el.classList.contains('screen-scroll');
+      const isChatScroll = !isMainScroll && el.classList.contains('chat-messages');
+      if (!isMainScroll && !isChatScroll) return;
+      if (el.classList.contains('no-nav') || state.modal) return;
+
+      const maxScroll = Math.max(0, (el.scrollHeight || 0) - (el.clientHeight || 0));
+      const rawY = typeof el.scrollTop === 'number' ? el.scrollTop : 0;
+      const clampedY = Math.max(0, Math.min(rawY, maxScroll));
+
+      if (el.__programmaticScrollUntil && Date.now() < el.__programmaticScrollUntil) {
+        navScrollMemory.lastY.set(el, clampedY);
+        navScrollMemory.accDy.set(el, 0);
+        return;
+      }
+
+      const prevY = navScrollMemory.lastY.has(el) ? navScrollMemory.lastY.get(el) : clampedY;
+      const dy = clampedY - prevY;
+      navScrollMemory.lastY.set(el, clampedY);
+
+      if (isMainScroll && clampedY <= 16) {
+        navScrollMemory.accDy.set(el, 0);
+        setBottomNavShrunk(false);
+        return;
+      }
+
+      if (Math.abs(dy) < 0.5) return;
+
+      const prevAcc = navScrollMemory.accDy.get(el) || 0;
+      const nextAcc = (prevAcc * dy < 0 ? 0 : prevAcc) + dy;
+      navScrollMemory.accDy.set(el, nextAcc);
+
+      if (nextAcc > 10 && (isChatScroll || clampedY > 18)) {
+        navScrollMemory.accDy.set(el, 0);
+        setBottomNavShrunk(true);
+      } else if (nextAcc < -10) {
+        navScrollMemory.accDy.set(el, 0);
+        setBottomNavShrunk(false);
+      }
+    },
+    { capture: true, passive: true }
+  );
+
+  // На высоких экранах (iPhone Pro Max), где контент короткой вкладки умещается без переполнения,
+  // поддерживаем вертикальный свайп пальцем вверх/вниз для уменьшения и раскрытия меню
+  document.addEventListener(
+    'touchstart',
+    (ev) => {
+      if (!ev.touches || ev.touches.length !== 1 || state.modal) {
+        navScrollMemory.touch = null;
+        return;
+      }
+      const target = ev.target;
+      if (!target || !target.closest) return;
+      if (
+        target.closest('#me-bottom-dock') ||
+        target.closest('.modal-backdrop') ||
+        target.closest('.chip-row') ||
+        target.closest('.yc-grid-scroll') ||
+        target.closest('.date-strip') ||
+        target.closest('.workspace-subbar') ||
+        target.closest('.seg-tabs')
+      ) {
+        navScrollMemory.touch = null;
+        return;
+      }
+      const scroller = target.closest('.screen-scroll');
+      if (!scroller || scroller.classList.contains('no-nav')) {
+        navScrollMemory.touch = null;
+        return;
+      }
+      const maxScroll = Math.max(0, (scroller.scrollHeight || 0) - (scroller.clientHeight || 0));
+      if (maxScroll >= 28) {
+        navScrollMemory.touch = null;
+        return;
+      }
+      const t = ev.touches[0];
+      navScrollMemory.touch = { x: t.clientX, y: t.clientY, done: false };
+    },
+    { passive: true }
+  );
+
+  document.addEventListener(
+    'touchmove',
+    (ev) => {
+      const st = navScrollMemory.touch;
+      if (!st || st.done || !ev.touches || ev.touches.length !== 1) return;
+      const t = ev.touches[0];
+      const dx = t.clientX - st.x;
+      const dy = st.y - t.clientY; // > 0 когда палец идёт вверх (скролл вниз)
+      if (Math.abs(dx) > 22 && Math.abs(dx) > Math.abs(dy)) {
+        st.done = true;
+        return;
+      }
+      if (Math.abs(dy) < 26 || Math.abs(dy) < Math.abs(dx) * 1.35) return;
+      st.done = true;
+      if (dy > 0) {
+        setBottomNavShrunk(true);
+      } else {
+        setBottomNavShrunk(false);
+      }
+    },
+    { passive: true }
+  );
 
   // ─── Адаптация высоты под экранную клавиатуру телефона (visualViewport) ───
 

@@ -632,11 +632,30 @@ a {
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: transform 0.15s ease;
+  transform: translate3d(0, 0, 0) scale(1);
+  -webkit-transform: translate3d(0, 0, 0) scale(1);
+  transform-origin: 100% 100%;
+  -webkit-transform-origin: 100% 100%;
+  transition:
+    transform 0.38s cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 0.38s cubic-bezier(0.32, 0.72, 0, 1);
+  will-change: transform, opacity;
 }
 
 .chat-fab-btn:active {
-  transform: scale(0.94);
+  transform: translate3d(0, 0, 0) scale(0.94);
+  -webkit-transform: translate3d(0, 0, 0) scale(0.94);
+}
+
+.app-shell.nav-shrunk .chat-fab-btn {
+  transform: translate3d(0, 16px, 0) scale(0.84);
+  -webkit-transform: translate3d(0, 16px, 0) scale(0.84);
+  opacity: 0.90;
+}
+
+.app-shell.nav-shrunk .chat-fab-btn:active {
+  transform: translate3d(0, 16px, 0) scale(0.79);
+  -webkit-transform: translate3d(0, 16px, 0) scale(0.79);
 }
 
 .chat-fab-btn svg {
@@ -683,11 +702,30 @@ a {
   font-weight: 500;
   letter-spacing: 0.12em;
   text-transform: uppercase;
-  transition: transform 0.15s ease;
+  transform: translate3d(0, 0, 0) scale(1);
+  -webkit-transform: translate3d(0, 0, 0) scale(1);
+  transform-origin: 0% 100%;
+  -webkit-transform-origin: 0% 100%;
+  transition:
+    transform 0.38s cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 0.38s cubic-bezier(0.32, 0.72, 0, 1);
+  will-change: transform, opacity;
 }
 
 .work-switch-pill:active {
-  transform: scale(0.95);
+  transform: translate3d(0, 0, 0) scale(0.95);
+  -webkit-transform: translate3d(0, 0, 0) scale(0.95);
+}
+
+.app-shell.nav-shrunk .work-switch-pill {
+  transform: translate3d(0, 16px, 0) scale(0.86);
+  -webkit-transform: translate3d(0, 16px, 0) scale(0.86);
+  opacity: 0.90;
+}
+
+.app-shell.nav-shrunk .work-switch-pill:active {
+  transform: translate3d(0, 16px, 0) scale(0.82);
+  -webkit-transform: translate3d(0, 16px, 0) scale(0.82);
 }
 
 .work-switch-pill svg {
@@ -2115,6 +2153,11 @@ a {
 .chat-composer {
   flex-shrink: 0;
   padding: 8px 14px calc(74px + env(safe-area-inset-bottom, 0px));
+  transition: padding-bottom 0.38s cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.app-shell.nav-shrunk:not(.kbd-open) .chat-composer {
+  padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px));
 }
 
 .app-shell.kbd-open .chat-composer {
@@ -2164,11 +2207,11 @@ a {
 
 .bottom-bar-wrap {
   position: absolute;
-  left: 50%;
-  right: auto;
+  left: 0;
+  right: 0;
+  margin-left: auto;
+  margin-right: auto;
   bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)));
-  transform: translate3d(-50%, 0, 0);
-  -webkit-transform: translate3d(-50%, 0, 0);
   width: min(348px, calc(100% - 28px));
   height: 60px;
   padding: 6px;
@@ -2179,6 +2222,24 @@ a {
   border-radius: 999px;
   box-shadow: 0 16px 38px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   overflow: hidden;
+  transform: translate3d(0, 0, 0) scale(1);
+  -webkit-transform: translate3d(0, 0, 0) scale(1);
+  transform-origin: 50% 100%;
+  -webkit-transform-origin: 50% 100%;
+  opacity: 1;
+  transition:
+    transform 0.38s cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 0.38s cubic-bezier(0.32, 0.72, 0, 1),
+    box-shadow 0.38s cubic-bezier(0.32, 0.72, 0, 1);
+  will-change: transform, opacity;
+}
+
+.bottom-bar-wrap.is-shrunk,
+.app-shell.nav-shrunk .bottom-bar-wrap {
+  transform: translate3d(0, 6px, 0) scale(0.76);
+  -webkit-transform: translate3d(0, 6px, 0) scale(0.76);
+  opacity: 0.90;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 .app-shell.kbd-open .bottom-bar-wrap {
