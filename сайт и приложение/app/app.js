@@ -70,7 +70,7 @@
       .replace(/старш(ий|его)[- ]?(барбер|мастер)/gi, 'Мужской мастер');
   }
 
-  // Нативная тактильная отдача (Taptic Engine в iOS Xcode-сборке + Web Vibration fallback)
+  // Нативная тактильная отдача (iOS Taptic Engine + нативный Android APK мост + Web Vibration fallback)
   function triggerHaptic(style) {
     const kind = style || 'light';
     try {
@@ -81,6 +81,13 @@
         typeof window.webkit.messageHandlers.haptic.postMessage === 'function'
       ) {
         window.webkit.messageHandlers.haptic.postMessage(kind);
+        return;
+      }
+      if (
+        window.MalestheticAndroid &&
+        typeof window.MalestheticAndroid.haptic === 'function'
+      ) {
+        window.MalestheticAndroid.haptic(kind);
         return;
       }
     } catch (_e) {}
@@ -387,11 +394,21 @@
 
   function isStandaloneMode() {
     try {
+      const ua = String((window.navigator && window.navigator.userAgent) || '');
       const nativeBridge = Boolean(
-        window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.haptic
+        (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.haptic) ||
+        window.MalestheticAndroid ||
+        window.__MALESTHETIC_NATIVE_ANDROID ||
+        window.__MALESTHETIC_NATIVE_IOS ||
+        /MalestheticAndroid|MalestheticIOS/i.test(ua)
       );
+      let nativeQuery = false;
+      try {
+        nativeQuery = new URLSearchParams(window.location.search).get('native_app') === '1';
+      } catch (_e2) {}
       const standaloneNow = Boolean(
         nativeBridge ||
+        nativeQuery ||
         (window.navigator && window.navigator.standalone === true) ||
         (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
         (document.referrer && document.referrer.indexOf('android-app://') === 0)

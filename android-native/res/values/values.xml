@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Мужская Эстетика</string>
+    <color name="brand_paper">#FFD2D2D2</color>
+    <color name="brand_lime">#FFDFFF00</color>
+    <color name="brand_ink">#FF07070A</color>
+</resources>
