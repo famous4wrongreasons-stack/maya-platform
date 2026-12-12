@@ -1580,6 +1580,15 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(own_rep["admins_payroll"]), 1)
         self.assertEqual(own_rep["admins_payroll"][0]["salary"], 5000)
         self.assertEqual(own_rep["admins_payroll"][0]["projected_salary"], 7500)
+        self.assertIsNotNone(own_rep.get("today_summary"))
+        self.assertEqual(own_rep["today_summary"]["date"], "2027-01-04")
+        self.assertIn("team_salary_total", own_rep["today_summary"])
+
+        own_day_rep = await (
+            await self.client.post("/api/club/report", headers=owner_hdr, json={"period": "day", "date": "2027-01-03"})
+        ).json()
+        self.assertTrue(own_day_rep["ok"])
+        self.assertEqual(own_day_rep["admins_salary_total"], 2500)
 
         conf_adm = await self.client.post(
             "/api/club/report",

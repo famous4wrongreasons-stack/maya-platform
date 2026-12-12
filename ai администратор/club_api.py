@@ -4360,6 +4360,66 @@ def register_club_routes(
 
         admins_salary_total = sum(int(a.get("salary") or 0) for a in admins_payroll)
 
+        # Сводка «Заработано за сегодня» (Europe/Moscow) для экрана «Зарплаты команды»
+        today_iso = cur_msk.date().isoformat()
+        today_summary = None
+        try:
+            if bounds["start"] == today_iso and bounds["end"] == today_iso:
+                day_fin = fin
+                day_admins = admins_payroll
+            else:
+                day_fin = await asyncio.to_thread(
+                    calculate_period_finance, yc, today_iso, today_iso, now_dt=cur_msk
+                )
+                day_admins = []
+                for adm_c in admin_contacts_all:
+                    adm_sid = int(adm_c.get("yclients_staff_id") or getattr(business_rules, "ADMIN_STAFF_ID", 6047940))
+                    adm_rate = int(adm_c.get("shift_rate_rub") or getattr(business_rules, "ADMIN_SHIFT_RATE_RUB", 2500))
+                    with contextlib.suppress(Exception):
+                        day_adm_row = await asyncio.to_thread(
+                            calculate_admin_period_salary,
+                            yc,
+                            adm_sid,
+                            adm_rate,
+                            today_iso,
+                            today_iso,
+                            name=str(adm_c.get("label") or "Виктория"),
+                            now_dt=cur_msk,
+                        )
+                        day_admins.append(day_adm_row)
+
+            day_admins_sal = sum(int(a.get("salary") or 0) for a in day_admins)
+            day_owner = next((r for r in day_fin["masters"] if r["is_owner"]), None)
+            today_summary = {
+                "date": today_iso,
+                "total_revenue": day_fin["total_revenue"],
+                "service_revenue": day_fin["service_revenue"],
+                "hired_gross_total": day_fin["hired_gross_total"],
+                "hired_salary_total": day_fin["hired_salary_total"],
+                "admins_salary_total": day_admins_sal,
+                "team_salary_total": day_fin["hired_salary_total"] + day_admins_sal,
+                "owner_personal_gross": int(day_owner["gross"]) if day_owner else 0,
+                "unassigned_service_gross": day_fin["unassigned_service_gross"],
+                "by_staff_id": {
+                    str(m["staff_id"]): {
+                        "gross": m["gross"],
+                        "salary": m["salary"],
+                        "is_owner": m["is_owner"],
+                    }
+                    for m in day_fin["masters"]
+                },
+                "admins_by_staff_id": {
+                    str(a["staff_id"]): {
+                        "salary": a["salary"],
+                        "shifts_worked": a["shifts_worked"],
+                        "shift_rate_rub": a["shift_rate_rub"],
+                    }
+                    for a in day_admins
+                },
+            }
+        except Exception as exc:
+            logger.warning("today_summary skip: %s", exc)
+
         return _json_response({
             "ok": True,
             "period": bounds["period"],
@@ -4385,6 +4445,7 @@ def register_club_routes(
             "admins_payroll": admins_payroll,
             "admins_salary_total": admins_salary_total,
             "owner_personal": owner_master,
+            "today_summary": today_summary,
             "pay_cycles": {
                 "is_thursday": cycles["is_thursday"],
                 "default_pay_cycle": cycles["previous_cycle"] if cycles["is_thursday"] else cycles["open_cycle"],

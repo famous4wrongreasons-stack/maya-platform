@@ -624,6 +624,7 @@
     },
     ownerSalaries: {
       period: 'pay_cycle',
+      date: todayMoscowISO(),
       loading: false,
       error: '',
       data: null,
@@ -2814,13 +2815,18 @@
     }
   }
 
-  async function loadOwnerSalaries(period) {
+  async function loadOwnerSalaries(period, dateStr) {
     if (period) state.ownerSalaries.period = period;
+    if (dateStr) state.ownerSalaries.date = dateStr;
     state.ownerSalaries.loading = true;
     state.ownerSalaries.error = '';
     render();
     try {
-      const res = await api('report', { period: state.ownerSalaries.period });
+      const payload = { period: state.ownerSalaries.period };
+      if (state.ownerSalaries.period === 'day' && state.ownerSalaries.date) {
+        payload.date = state.ownerSalaries.date;
+      }
+      const res = await api('report', payload);
       state.ownerSalaries.data = res;
     } catch (err) {
       state.ownerSalaries.data = null;
@@ -4902,15 +4908,30 @@
 
   function renderOwnerSalariesTab() {
     const os = state.ownerSalaries;
+    const todayIso = (state.me && state.me.salon && state.me.salon.today) || todayMoscowISO();
+    const isDayMode = os.period === 'day';
     let html =
       '<p class="eyebrow">Ведомость и сверка выплат</p>' +
       '<h1 class="page-title">Зарплаты команды</h1>' +
       '<div class="seg-tabs">' +
+      '<button type="button" class="seg-tab ' + (os.period === 'day' ? 'active' : '') + '" data-act="owner-sal-period" data-period="day">День</button>' +
       '<button type="button" class="seg-tab ' + (os.period === 'pay_cycle' ? 'active' : '') + '" data-act="owner-sal-period" data-period="pay_cycle">Чт–Ср (к выплате)</button>' +
       '<button type="button" class="seg-tab ' + (os.period === 'open_pay_cycle' ? 'active' : '') + '" data-act="owner-sal-period" data-period="open_pay_cycle">Текущий Чт–Ср</button>' +
       '<button type="button" class="seg-tab ' + (os.period === 'prev_pay_cycle' ? 'active' : '') + '" data-act="owner-sal-period" data-period="prev_pay_cycle">Прошлый Чт–Ср</button>' +
       '<button type="button" class="seg-tab ' + (os.period === 'month' ? 'active' : '') + '" data-act="owner-sal-period" data-period="month">Месяц</button>' +
       '</div>';
+
+    if (isDayMode) {
+      html +=
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:12px;flex-wrap:wrap;">' +
+        '<button type="button" class="back-btn" data-act="owner-sal-date-nav" data-delta="-1">← −1 дн</button>' +
+        '<input type="date" id="owner-salaries-date" class="input mono" style="width:auto;padding:5px 9px;font-size:11px;" value="' + esc(os.date || todayIso) + '">' +
+        '<button type="button" class="back-btn" data-act="owner-sal-date-nav" data-delta="1">+1 дн →</button>' +
+        (os.date && os.date !== todayIso
+          ? '<button type="button" class="back-btn" data-act="owner-sal-today" data-date="' + esc(todayIso) + '">Сегодня</button>'
+          : '') +
+        '</div>';
+    }
 
     if (os.loading && !os.data) {
       return html + '<div class="state-box"><p class="state-title">Сверяем ведомость зарплат…</p></div>';
@@ -4929,23 +4950,59 @@
     const d = os.data;
     if (!d) return html;
 
+    const ts = d.today_summary || null;
+    const tsShort = ts && ts.date ? fmtDateShort(ts.date).day : '';
     const teamPayrollTotal = Number(d.hired_salary_total || 0) + Number(d.admins_salary_total || 0);
+
+    if (isDayMode) {
+      html +=
+        '<div class="hero-window-card" style="padding:17px 18px 15px;margin-bottom:12px;">' +
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
+        '<span class="eyebrow">Заработано салоном за день</span>' +
+        '<span class="mono" style="font-size:10.5px;color:var(--ink-dim);">' + esc(fmtDateHuman(d.start)) + '</span>' +
+        '</div>' +
+        '<div class="hero-figure" style="margin:6px 0 4px;">' + esc(fmtRub(d.total_revenue || 0)) + '</div>' +
+        '<div class="mono" style="font-size:11px;color:var(--ink-dim);">' +
+        'Оплачено услуг: ' + esc(fmtRub(d.service_revenue || 0)) +
+        ' · Начислено команде: ' + esc(fmtRub(teamPayrollTotal)) +
+        '</div>' +
+        '</div>';
+    } else if (ts) {
+      html +=
+        '<div class="atile strong" style="margin-bottom:12px;">' +
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">' +
+        '<span class="eyebrow">Заработано за сегодня · ' + esc(tsShort || fmtDateHuman(ts.date)) + '</span>' +
+        '<button type="button" class="back-btn" style="padding:3px 9px;font-size:10px;" data-act="owner-sal-period" data-period="day">По дням →</button>' +
+        '</div>' +
+        '<div style="display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:8px;">' +
+        '<span style="font-size:12.5px;color:var(--ink-dim);">Общая касса салона сегодня</span>' +
+        '<span class="mono" style="font-size:20px;font-weight:600;color:var(--ink-strong);">' + esc(fmtRub(ts.total_revenue || 0)) + '</span>' +
+        '</div>' +
+        '<div class="data-row" style="padding:6px 0;"><span style="color:var(--ink-dim);">Начислено команде за день (мастера + админ)</span><span class="mono" style="font-weight:600;">' + esc(fmtRub(ts.team_salary_total || 0)) + '</span></div>' +
+        '<div class="data-row" style="padding:6px 0;"><span style="color:var(--ink-dim);">Мастера сегодня (услуги ' + esc(fmtRub(ts.hired_gross_total || 0)) + ')</span><span class="mono">' + esc(fmtRub(ts.hired_salary_total || 0)) + ' ЗП</span></div>' +
+        '<div class="data-row" style="padding:6px 0;"><span style="color:var(--ink-dim);">Администратор сегодня</span><span class="mono">' + esc(fmtRub(ts.admins_salary_total || 0)) + (Number(ts.admins_salary_total || 0) > 0 ? ' (в смене)' : ' (выходной)') + '</span></div>' +
+        '<div class="data-row" style="padding:6px 0;"><span style="color:var(--ink-dim);">Лично владелец сегодня (100%)</span><span class="mono">' + esc(fmtRub(ts.owner_personal_gross || 0)) + '</span></div>' +
+        '</div>';
+    }
+
     html +=
       '<div class="mono" style="font-size:11px;color:var(--ink-dim);margin-bottom:10px;">' +
-      'Период: ' + esc(fmtDateHuman(d.start)) + ' — ' + esc(fmtDateHuman(d.end)) +
-      (d.payday ? ' · Выплата: ' + esc(fmtDateHuman(d.payday)) : '') +
+      (isDayMode
+        ? ('Дата: ' + esc(fmtDateHuman(d.start)))
+        : ('Период: ' + esc(fmtDateHuman(d.start)) + ' — ' + esc(fmtDateHuman(d.end)) + (d.payday ? ' · Выплата: ' + esc(fmtDateHuman(d.payday)) : ''))) +
       '</div>' +
       '<div class="kpi-grid">' +
-      '<div class="kpi-box"><div class="kpi-val">' + esc(fmtRub(teamPayrollTotal)) + '</div><div class="kpi-label">Итого к выплате команде</div></div>' +
-      '<div class="kpi-box"><div class="kpi-val">' + esc(fmtRub(d.hired_salary_total)) + '</div><div class="kpi-label">Фонд выплат мастерам</div></div>' +
-      '<div class="kpi-box"><div class="kpi-val">' + esc(fmtRub(d.admins_salary_total || 0)) + '</div><div class="kpi-label">ЗП администратора</div></div>' +
-      '<div class="kpi-box"><div class="kpi-val">' + esc(fmtRub(d.hired_gross_total)) + '</div><div class="kpi-label">Выручка мастеров</div></div>' +
+      '<div class="kpi-box"><div class="kpi-val">' + esc(fmtRub(teamPayrollTotal)) + '</div><div class="kpi-label">' + (isDayMode ? 'ЗП команде за день' : 'Итого к выплате команде') + '</div></div>' +
+      '<div class="kpi-box"><div class="kpi-val">' + esc(fmtRub(d.hired_salary_total)) + '</div><div class="kpi-label">' + (isDayMode ? 'ЗП мастеров за день' : 'Фонд выплат мастерам') + '</div></div>' +
+      '<div class="kpi-box"><div class="kpi-val">' + esc(fmtRub(d.admins_salary_total || 0)) + '</div><div class="kpi-label">' + (isDayMode ? 'ЗП админа за день' : 'ЗП администратора') + '</div></div>' +
+      '<div class="kpi-box"><div class="kpi-val">' + esc(fmtRub(d.hired_gross_total)) + '</div><div class="kpi-label">' + (isDayMode ? 'Выручка мастеров за день' : 'Выручка мастеров') + '</div></div>' +
       '</div>';
 
     html += '<div class="section-head-row"><h3 class="section-label">Наёмные мастера</h3><span class="section-rule"></span></div>';
     for (const m of (d.hired_masters || [])) {
       const canConfirm = (os.period === 'pay_cycle' || os.period === 'prev_pay_cycle') && !m.payout_confirmed && m.salary > 0;
       const mPhoto = MASTER_PHOTOS_BY_ID[Number(m.staff_id)] || '';
+      const mToday = (!isDayMode && ts && ts.by_staff_id) ? ts.by_staff_id[String(m.staff_id)] : null;
       html +=
         '<div class="atile">' +
         '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;">' +
@@ -4957,8 +5014,11 @@
         '</div>' +
         '<div class="data-row"><span style="color:var(--ink-dim);">Услуги после скидок</span><span class="mono">' + esc(fmtRub(m.gross)) + '</span></div>' +
         '<div class="data-row"><span style="color:var(--ink-dim);">Ставка</span><span class="mono">' + esc(m.percent) + '%</span></div>' +
+        (mToday
+          ? '<div class="data-row"><span style="color:var(--ink-dim);">За сегодня (' + esc(tsShort) + ')</span><span class="mono" style="font-weight:600;">' + esc(fmtRub(mToday.salary || 0)) + ' ЗП · услуги ' + esc(fmtRub(mToday.gross || 0)) + '</span></div>'
+          : '') +
         '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;">' +
-        '<span class="badge ' + (m.payout_confirmed ? 'badge-ok' : 'badge-accent') + '">' + (m.payout_confirmed ? 'Выплата подтверждена' : 'Рассчитано') + '</span>' +
+        '<span class="badge ' + (m.payout_confirmed ? 'badge-ok' : 'badge-accent') + '">' + (m.payout_confirmed ? 'Выплата подтверждена' : (isDayMode ? 'За день' : 'Рассчитано')) + '</span>' +
         (canConfirm
           ? '<button type="button" class="btn btn-primary btn-sm" data-act="confirm-payout" data-sid="' + esc(m.staff_id) + '" data-start="' + esc(d.start) + '" data-end="' + esc(d.end) + '" ' + (os.confirmBusySid === m.staff_id ? 'disabled' : '') + '>Подтвердить перевод</button>'
           : '') +
@@ -5024,6 +5084,9 @@
         '<span class="mono" style="font-size:16px;font-weight:600;">' + esc(fmtRub(op.salary)) + '</span>' +
         '</div>' +
         '<div class="mono" style="font-size:11px;color:var(--ink-dim);">100% личной выручки по оплаченным услугам (' + esc(fmtRub(op.gross)) + ')</div>' +
+        (!isDayMode && ts
+          ? '<div class="mono" style="font-size:11px;color:var(--ink-strong);margin-top:5px;">За сегодня (' + esc(tsShort) + '): <strong>' + esc(fmtRub(ts.owner_personal_gross || 0)) + '</strong></div>'
+          : '') +
         '</div>';
     }
 
@@ -6575,6 +6638,12 @@
       loadOwnerOverview();
     } else if (act === 'owner-sal-period') {
       loadOwnerSalaries(btn.getAttribute('data-period'));
+    } else if (act === 'owner-sal-date-nav') {
+      const delta = Number(btn.getAttribute('data-delta') || 0);
+      const base = state.ownerSalaries.date || todayMoscowISO();
+      loadOwnerSalaries('day', addDaysISO(base, delta));
+    } else if (act === 'owner-sal-today') {
+      loadOwnerSalaries('day', btn.getAttribute('data-date') || todayMoscowISO());
     } else if (act === 'reload-owner-salaries') {
       loadOwnerSalaries();
     } else if (act === 'confirm-payout') {
@@ -6678,6 +6747,8 @@
       loadDossierMoveSlots();
     } else if (t.id === 'owner-overview-date' && t.value) {
       loadOwnerOverview(null, t.value);
+    } else if (t.id === 'owner-salaries-date' && t.value) {
+      loadOwnerSalaries('day', t.value);
     } else if (t.id === 'owner-shifts-date' && t.value) {
       loadOwnerShifts(t.value);
     }
