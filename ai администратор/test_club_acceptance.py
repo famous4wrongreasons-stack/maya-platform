@@ -1593,7 +1593,58 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(conf_adm.status, 200)
 
-        # 5. Админ может смотреть и менять смены мастеров, но НЕ имеет доступа к кассе, ЗП мастеров и управлению ролями
+        # 5. Руководитель видит расписание админа в «Сменах» и «Графике YClients» и может менять смены админа (ID 6047940),
+        #    а сам админ не может менять свои зарплатные смены (403)
+        own_sh_view = await (
+            await self.client.post("/api/club/shift", headers=owner_hdr, json={"mode": "view", "date_from": "2027-01-01"})
+        ).json()
+        self.assertTrue(own_sh_view["ok"])
+        self.assertEqual(len(own_sh_view["admins"]), 1)
+        self.assertEqual(own_sh_view["admins"][0]["staff_id"], 6047940)
+        self.assertEqual(own_sh_view["admins"][0]["shift_rate_rub"], 2500)
+        self.assertEqual(own_sh_view["admins"][0]["shifts_count"], 3)
+
+        own_sched_adm = await (
+            await self.client.post(
+                "/api/club/schedule",
+                headers=owner_hdr,
+                json={"date": "2027-01-02", "staff_id": 1461615, "include_admin": True},
+            )
+        ).json()
+        self.assertTrue(own_sched_adm["ok"])
+        self.assertEqual(len(own_sched_adm["admins_day"]), 1)
+        self.assertTrue(own_sched_adm["admins_day"][0]["is_working"])
+
+        adm_self_shift_forb = await self.client.post(
+            "/api/club/shift",
+            headers=adm_hdr,
+            json={
+                "mode": "apply",
+                "staff_id": 6047940,
+                "date": "2027-01-04",
+                "shift_action": "set_hours",
+                "work_start": "10:00",
+                "work_end": "21:00",
+            },
+        )
+        self.assertEqual(adm_self_shift_forb.status, 403)
+
+        own_adm_shift_apply = await self.client.post(
+            "/api/club/shift",
+            headers=owner_hdr,
+            json={
+                "mode": "apply",
+                "staff_id": 6047940,
+                "date": "2027-01-04",
+                "shift_action": "set_hours",
+                "work_start": "10:00",
+                "work_end": "21:00",
+            },
+        )
+        self.assertEqual(own_adm_shift_apply.status, 200)
+        self.assertTrue((await own_adm_shift_apply.json())["is_working"])
+
+        # 6. Админ может смотреть и менять смены мастеров, но НЕ имеет доступа к кассе, ЗП мастеров и управлению ролями
         sh_view = await self.client.post("/api/club/shift", headers=adm_hdr, json={"mode": "view", "date_from": "2026-12-15"})
         self.assertEqual(sh_view.status, 200)
 

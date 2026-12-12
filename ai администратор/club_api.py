@@ -3654,6 +3654,28 @@ def register_club_routes(
             })
 
         master_meta = CLUB_MASTER_BY_ID[staff_id]
+        admins_day_out: list[dict] = []
+        if ident and ident["role"] in ("owner", "admin") and body.get("include_admin"):
+            adm_contacts = database.list_salon_admin_contacts() if hasattr(database, "list_salon_admin_contacts") else []
+            for adm_c in adm_contacts:
+                adm_sid = int(adm_c.get("yclients_staff_id") or getattr(business_rules, "ADMIN_STAFF_ID", 6047940))
+                try:
+                    adm_rows = await asyncio.to_thread(yc.get_staff_schedule, adm_sid, date_str, date_str)
+                    adm_row = next(
+                        (r for r in (adm_rows or []) if isinstance(r, dict) and str(r.get("date") or "")[:10] == date_str),
+                        {},
+                    )
+                    adm_slots = adm_row.get("slots") or []
+                    admins_day_out.append({
+                        "staff_id": adm_sid,
+                        "name": str(adm_c.get("label") or "Виктория"),
+                        "shift_rate_rub": int(adm_c.get("shift_rate_rub") or getattr(business_rules, "ADMIN_SHIFT_RATE_RUB", 2500)),
+                        "is_working": bool(adm_row.get("is_working") and adm_slots),
+                        "shift_slots": adm_slots,
+                    })
+                except Exception as exc:
+                    logger.warning("admin schedule day load skipped staff=%s: %s", adm_sid, exc)
+
         return _json_response({
             "ok": True,
             "date": date_str,
@@ -3663,6 +3685,7 @@ def register_club_routes(
             "is_working": is_working,
             "shift_slots": shift_slots,
             "records": items_out,
+            **({"admins_day": admins_day_out} if admins_day_out else {}),
         })
 
     async def _load_verified_master_record(ident: dict, record_id: int) -> tuple[dict | None, int | None, web.Response | None]:
@@ -4462,12 +4485,55 @@ def register_club_routes(
                     "days": days_list,
                 })
 
+            admins_shifts = []
+            adm_contacts = database.list_salon_admin_contacts() if hasattr(database, "list_salon_admin_contacts") else []
+            for adm_c in adm_contacts:
+                adm_sid = int(adm_c.get("yclients_staff_id") or getattr(business_rules, "ADMIN_STAFF_ID", 6047940))
+                adm_rate = int(adm_c.get("shift_rate_rub") or getattr(business_rules, "ADMIN_SHIFT_RATE_RUB", 2500))
+                adm_rows = await asyncio.to_thread(yc.get_staff_schedule, adm_sid, d_from, d_to)
+                if adm_rows and isinstance(adm_rows[0], dict) and adm_rows[0].get("error"):
+                    adm_rows = []
+                adm_by_day = {
+                    str(r.get("date") or "")[:10]: r
+                    for r in (adm_rows or [])
+                    if isinstance(r, dict) and r.get("date")
+                }
+                adm_days = []
+                cursor = date.fromisoformat(d_from)
+                end_dt_d = date.fromisoformat(d_to)
+                worked_in_window = 0
+                while cursor <= end_dt_d:
+                    ds = cursor.isoformat()
+                    r_day = adm_by_day.get(ds) or {}
+                    slots = r_day.get("slots") or []
+                    is_w = bool(r_day.get("is_working") and slots)
+                    if is_w:
+                        worked_in_window += 1
+                    adm_days.append({
+                        "date": ds,
+                        "is_working": is_w,
+                        "slots": slots,
+                        "bookings_count": 0,
+                        "bookings": [],
+                    })
+                    cursor += timedelta(days=1)
+                admins_shifts.append({
+                    "staff_id": adm_sid,
+                    "name": str(adm_c.get("label") or "Виктория"),
+                    "rank": "Администратор",
+                    "role": "admin",
+                    "shift_rate_rub": adm_rate,
+                    "shifts_count": worked_in_window,
+                    "days": adm_days,
+                })
+
             return _json_response({
                 "ok": True,
                 "date_from": d_from,
                 "date_to": d_to,
                 "salon_hours": {"open": SALON_OPEN_TIME, "close": SALON_CLOSE_TIME},
                 "masters": masters_shifts,
+                "admins": admins_shifts,
             })
 
         if mode == "staff_access_list":
@@ -4591,8 +4657,24 @@ def register_club_routes(
             staff_id = int(body.get("staff_id") or 0)
         except (TypeError, ValueError):
             staff_id = 0
-        if staff_id not in CLUB_MASTER_BY_ID:
-            return _json_response({"ok": False, "error": "bad_staff", "message": "Выберите мастера филиала."}, status=400)
+        adm_contacts_map = {
+            int(a.get("yclients_staff_id") or getattr(business_rules, "ADMIN_STAFF_ID", 6047940)): a
+            for a in (database.list_salon_admin_contacts() if hasattr(database, "list_salon_admin_contacts") else [])
+        }
+        is_master_sid = staff_id in CLUB_MASTER_BY_ID
+        is_admin_sid = staff_id in adm_contacts_map
+        if not is_master_sid and not is_admin_sid:
+            return _json_response({"ok": False, "error": "bad_staff", "message": "Выберите сотрудника филиала."}, status=400)
+        if is_admin_sid and ident["role"] != "owner":
+            return _json_response(
+                {"ok": False, "error": "forbidden", "message": "Изменение смен администратора доступно только руководителю."},
+                status=403,
+            )
+        staff_display_name = (
+            CLUB_MASTER_BY_ID[staff_id]["name"]
+            if is_master_sid
+            else str(adm_contacts_map[staff_id].get("label") or "Администратор")
+        )
         date_str = str(body.get("date") or "").strip()
         shift_action = str(body.get("shift_action") or ("close_day" if body.get("day_off") else "set_hours")).strip().lower()
         work_start = str(body.get("work_start") or body.get("from") or "").strip() or None
@@ -4621,7 +4703,7 @@ def register_club_routes(
                 return _json_response({
                     "ok": False,
                     **res,
-                    "master_name": CLUB_MASTER_BY_ID[staff_id]["name"],
+                    "master_name": staff_display_name,
                     "message": (
                         f"Изменение смены затрагивает существующие записи: {conflicts_desc}. "
                         f"Клиентские визиты сохранены без изменений."
@@ -4630,9 +4712,9 @@ def register_club_routes(
             st_http = 502 if err_code in ("schedule_unavailable", "record_check_failed", "schedule_update_failed") else 400
             return _json_response({"ok": False, **res}, status=st_http)
 
-        # После успешного изменения смены перечитываем актуальные гостевые слоты
+        # После успешного изменения смены мастера перечитываем актуальные гостевые слоты
         guest_slots: list[str] = []
-        if mode == "apply" and res.get("is_working"):
+        if is_master_sid and mode == "apply" and res.get("is_working"):
             try:
                 raw_sl = await asyncio.to_thread(yc.get_available_slots, staff_id, date_str, None)
                 guest_slots = _filter_future_slots_sync(raw_sl, date_str, cur_msk)
@@ -4641,7 +4723,7 @@ def register_club_routes(
 
         return _json_response({
             "ok": True,
-            "master_name": CLUB_MASTER_BY_ID[staff_id]["name"],
+            "master_name": staff_display_name,
             "available_guest_slots": guest_slots,
             **res,
         })

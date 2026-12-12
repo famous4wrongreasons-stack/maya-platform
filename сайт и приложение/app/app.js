@@ -544,6 +544,7 @@
       error: '',
       data: null,
       columns: [], // [{ staff_id, master_name, short_name, photo, initials, is_working, shift_slots, records }]
+      adminsDay: [], // [{ staff_id, name, shift_rate_rub, is_working, shift_slots }]
     },
     dossier: {
       open: false,
@@ -2204,12 +2205,13 @@
 
     try {
       if (canManageAll) {
-        // Руководителю и администратору загружаем сразу всех 5 мастеров филиала параллельно для многоколоночной сетки YClients
+        // Руководителю и администратору загружаем сразу всех 5 мастеров филиала параллельно для многоколоночной сетки YClients + смену админа
         const results = await Promise.all(
-          STAFF_CATALOG.map((st) => api('schedule', { date: dateStr, staff_id: st.id }))
+          STAFF_CATALOG.map((st, idx) => api('schedule', { date: dateStr, staff_id: st.id, include_admin: idx === 0 }))
         );
         const cols = results.map((res, idx) => normalizeScheduleColumn(res, STAFF_CATALOG[idx]));
         state.masterSchedule.columns = cols;
+        state.masterSchedule.adminsDay = (results[0] && Array.isArray(results[0].admins_day)) ? results[0].admins_day : [];
         const ownSid = Number((state.me && state.me.staff_id) || 1461615);
         const chosenSid = state.masterSchedule.staffFilter === 'all' ? ownSid : Number(state.masterSchedule.staffFilter);
         state.masterSchedule.data = results.find((r) => Number(r.staff_id) === chosenSid) || results[0] || null;
@@ -2217,6 +2219,7 @@
         const res = await api('schedule', { date: dateStr });
         const col = normalizeScheduleColumn(res, null);
         state.masterSchedule.columns = [col];
+        state.masterSchedule.adminsDay = [];
         state.masterSchedule.data = res;
       }
     } catch (err) {
@@ -2499,6 +2502,17 @@
     const ms = state.masterSchedule;
     const cols = ms.columns || [];
     const targetSid = Number(staffId) || (ms.staffFilter !== 'all' ? Number(ms.staffFilter) : Number(state.me.staff_id || 1461615));
+    const admItem = (ms.adminsDay || []).find((a) => Number(a.staff_id) === targetSid);
+    if (admItem) {
+      if (state.me.role !== 'owner') return;
+      openShiftEditor(targetSid, admItem.name || 'Администратор', {
+        date: ms.date,
+        is_working: Boolean(admItem.is_working),
+        slots: admItem.shift_slots || [],
+        bookings: [],
+      });
+      return;
+    }
     const col = cols.find((c) => Number(c.staff_id) === targetSid);
     const cat = STAFF_CATALOG.find((x) => x.id === targetSid) || { name: 'Мастер' };
     openShiftEditor(targetSid, (col && col.master_name) || cat.name, {
@@ -2921,11 +2935,14 @@
         work_start: ed.dayOff ? '' : ed.workStart,
         work_end: ed.dayOff ? '' : ed.workEnd,
       });
+      const isMasterStaff = STAFF_CATALOG.some((s) => s.id === Number(ed.staff_id));
       const slotsCount = Array.isArray(res.available_guest_slots) ? res.available_guest_slots.length : 0;
       state.ownerShifts.editor = null;
       showToast(
         res.is_working
-          ? 'Смена сохранена в YClients (свободных слотов: ' + slotsCount + ').'
+          ? (isMasterStaff
+              ? 'Смена сохранена в YClients (свободных слотов: ' + slotsCount + ').'
+              : 'Смена администратора сохранена в YClients.')
           : 'Назначен выходной — график обновлён в YClients.'
       );
       if (state.activeTab === 'schedule') {
@@ -2933,6 +2950,12 @@
       }
       if (state.activeTab === 'shifts' || state.ownerShifts.data) {
         await loadOwnerShifts();
+      }
+      if (state.ownerSalaries.data) {
+        loadOwnerSalaries();
+      }
+      if (state.ownerOverview.data) {
+        loadOwnerOverview();
       }
     } catch (err) {
       ed.busy = false;
@@ -4484,6 +4507,29 @@
           return '<button type="button" class="service-pill-chip ' + act + '" data-act="owner-sched-filter" data-filter="' + st.id + '">' + esc(label) + '</button>';
         }).join('') +
         '</div>';
+
+      if (Array.isArray(ms.adminsDay) && ms.adminsDay.length) {
+        for (const admD of ms.adminsDay) {
+          const admSlots = admD.shift_slots || [];
+          const admHrs = admD.is_working && admSlots.length
+            ? (admSlots[0].from + '–' + admSlots[admSlots.length - 1].to)
+            : 'Выходной';
+          html +=
+            '<div class="card-subtle" style="padding:8px 11px;margin-bottom:9px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
+            '<div style="display:flex;align-items:center;gap:7px;min-width:0;">' +
+            '<span style="width:7px;height:7px;border-radius:50%;flex-shrink:0;background:' + (admD.is_working ? 'var(--accent)' : 'var(--ink-faint)') + ';border:1px solid ' + (admD.is_working ? 'var(--ink-strong)' : 'var(--line-strong)') + ';"></span>' +
+            '<span style="font-size:12px;font-weight:600;color:var(--ink-strong);">Админ: ' + esc(admD.name || 'Виктория') + '</span>' +
+            '<span class="mono" style="font-size:11px;color:' + (admD.is_working ? 'var(--ink-strong)' : 'var(--ink-dim)') + ';">' + esc(admHrs) + '</span>' +
+            '</div>' +
+            (isOwner
+              ? '<div style="display:flex;align-items:center;gap:5px;">' +
+                '<button type="button" class="back-btn" style="padding:3px 8px;font-size:10.5px;" data-act="grid-edit-shift" data-sid="' + esc(admD.staff_id) + '">✎ Смена админа</button>' +
+                '<button type="button" class="back-btn" style="padding:3px 8px;font-size:10.5px;" data-act="go-tab" data-tab="salaries">ЗП →</button>' +
+                '</div>'
+              : '') +
+            '</div>';
+        }
+      }
     }
 
     // Компактная панель: + Записать, График смены, Сетка / Список, календарь и Web Push
@@ -4821,6 +4867,36 @@
       '</span>' +
       '</div></div>';
 
+    if (Array.isArray(d.admins_payroll) && d.admins_payroll.length) {
+      html +=
+        '<div class="section-head-row" style="margin-top:14px;">' +
+        '<h3 class="section-label">Администратор за период</h3>' +
+        '<span class="section-rule"></span>' +
+        '<button type="button" class="section-action" style="background:none;border:none;padding:0;cursor:pointer;font:inherit;color:var(--ink-dim);" data-act="go-tab" data-tab="shifts">График →</button>' +
+        '</div>';
+      for (const adm of d.admins_payroll) {
+        const workedCnt = Number(adm.shifts_worked || 0);
+        const schedCnt = Number(adm.shifts_scheduled || 0);
+        const shiftsInfo = schedCnt > workedCnt
+          ? (workedCnt + ' из ' + schedCnt + ' смен · план ' + fmtRub(adm.projected_salary || 0))
+          : ('Смен: ' + workedCnt + ' · ' + fmtRub(adm.shift_rate_rub || 2500) + '/выход');
+        html +=
+          '<div class="atile">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">' +
+          '<div style="display:flex;align-items:center;gap:11px;min-width:0;">' +
+          renderMasterAvatar('', firstNameOf(adm.name, 'АД').slice(0, 2).toUpperCase(), adm.name) +
+          '<div style="min-width:0;">' +
+          '<div style="font-weight:600;">' + esc(adm.name) + ' · Администратор</div>' +
+          '<div class="mono" style="font-size:10.5px;color:var(--ink-dim);">' + esc(shiftsInfo) + '</div>' +
+          '</div></div>' +
+          '<div style="text-align:right;flex-shrink:0;">' +
+          '<div class="mono" style="font-size:14px;font-weight:600;">' + esc(fmtRub(adm.salary || 0)) + '</div>' +
+          '<div class="mono" style="font-size:10px;color:var(--ink-faint);">начислено</div>' +
+          '</div></div>' +
+          '</div>';
+      }
+    }
+
     return html;
   }
 
@@ -4853,13 +4929,16 @@
     const d = os.data;
     if (!d) return html;
 
+    const teamPayrollTotal = Number(d.hired_salary_total || 0) + Number(d.admins_salary_total || 0);
     html +=
       '<div class="mono" style="font-size:11px;color:var(--ink-dim);margin-bottom:10px;">' +
       'Период: ' + esc(fmtDateHuman(d.start)) + ' — ' + esc(fmtDateHuman(d.end)) +
       (d.payday ? ' · Выплата: ' + esc(fmtDateHuman(d.payday)) : '') +
       '</div>' +
       '<div class="kpi-grid">' +
+      '<div class="kpi-box"><div class="kpi-val">' + esc(fmtRub(teamPayrollTotal)) + '</div><div class="kpi-label">Итого к выплате команде</div></div>' +
       '<div class="kpi-box"><div class="kpi-val">' + esc(fmtRub(d.hired_salary_total)) + '</div><div class="kpi-label">Фонд выплат мастерам</div></div>' +
+      '<div class="kpi-box"><div class="kpi-val">' + esc(fmtRub(d.admins_salary_total || 0)) + '</div><div class="kpi-label">ЗП администратора</div></div>' +
       '<div class="kpi-box"><div class="kpi-val">' + esc(fmtRub(d.hired_gross_total)) + '</div><div class="kpi-label">Выручка мастеров</div></div>' +
       '</div>';
 
@@ -4888,21 +4967,44 @@
     }
 
     if (Array.isArray(d.admins_payroll) && d.admins_payroll.length) {
-      html += '<div class="section-head-row"><h3 class="section-label">Администратор</h3><span class="section-rule"></span></div>';
+      html +=
+        '<div class="section-head-row">' +
+        '<h3 class="section-label">Администратор</h3>' +
+        '<span class="section-rule"></span>' +
+        '<button type="button" class="section-action" style="background:none;border:none;padding:0;cursor:pointer;font:inherit;color:var(--ink-dim);" data-act="go-tab" data-tab="shifts">График смен →</button>' +
+        '</div>';
       for (const adm of d.admins_payroll) {
         const canConfirmAdm = (os.period === 'pay_cycle' || os.period === 'prev_pay_cycle') && !adm.payout_confirmed && adm.salary > 0;
+        const shiftPills = Array.isArray(adm.shifts_breakdown) && adm.shifts_breakdown.length
+          ? '<div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:8px;">' +
+            adm.shifts_breakdown.map((shRow) => {
+              const p = fmtDateShort(shRow.date);
+              const isWorked = Boolean(shRow.worked || shRow.counted);
+              const doneMark = isWorked ? ' ✓' : ' · план';
+              return (
+                '<span class="mono" style="font-size:10px;padding:3px 7px;border-radius:999px;border:1px solid ' +
+                (isWorked ? 'var(--line-strong)' : 'var(--line)') +
+                ';background:' + (isWorked ? 'rgba(223,255,0,0.22)' : 'transparent') +
+                ';color:var(--ink-strong);">' +
+                esc(p.dow + ' ' + p.day + ' · ' + (shRow.hours || '10:00–21:00') + doneMark) +
+                '</span>'
+              );
+            }).join('') +
+            '</div>'
+          : '<div class="mono" style="font-size:10.5px;color:var(--ink-faint);margin-top:6px;">В выбранном периоде рабочих смен в YClients нет.</div>';
         html +=
           '<div class="atile">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;">' +
           '<div style="display:flex;align-items:center;gap:10px;min-width:0;">' +
           renderMasterAvatar('', firstNameOf(adm.name, 'АД').slice(0, 2).toUpperCase(), adm.name) +
-          '<span style="font-weight:600;">' + esc(adm.name) + '</span>' +
+          '<div><div style="font-weight:600;">' + esc(adm.name) + '</div><div class="mono" style="font-size:10px;color:var(--ink-dim);text-transform:uppercase;">Администратор</div></div>' +
           '</div>' +
           '<span class="mono" style="font-size:16px;font-weight:600;">' + esc(fmtRub(adm.salary)) + '</span>' +
           '</div>' +
           '<div class="data-row"><span style="color:var(--ink-dim);">Ставка за выход</span><span class="mono">' + esc(fmtRub(adm.shift_rate_rub || 2500)) + ' / смена</span></div>' +
           '<div class="data-row"><span style="color:var(--ink-dim);">Отработано смен (YClients)</span><span class="mono">' + esc(adm.shifts_worked || 0) + (adm.shifts_scheduled > adm.shifts_worked ? (' из ' + esc(adm.shifts_scheduled) + ' (план ' + esc(fmtRub(adm.projected_salary)) + ')') : '') + '</span></div>' +
-          '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;">' +
+          shiftPills +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap;">' +
           '<span class="badge ' + (adm.payout_confirmed ? 'badge-ok' : 'badge-accent') + '">' + (adm.payout_confirmed ? 'Выплата подтверждена' : 'Рассчитано') + '</span>' +
           (canConfirmAdm
             ? '<button type="button" class="btn btn-primary btn-sm" data-act="confirm-payout" data-sid="' + esc(adm.staff_id) + '" data-start="' + esc(d.start) + '" data-end="' + esc(d.end) + '" ' + (os.confirmBusySid === adm.staff_id ? 'disabled' : '') + '>Подтвердить перевод</button>'
@@ -4939,7 +5041,7 @@
     const isOwner = Boolean(state.me && state.me.role === 'owner');
     let html =
       '<div style="display:flex;align-items:flex-end;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">' +
-      '<div><p class="eyebrow">График работы · YClients</p><h1 class="page-title" style="margin-bottom:0;">Смены мастеров</h1></div>' +
+      '<div><p class="eyebrow">График работы · YClients</p><h1 class="page-title" style="margin-bottom:0;">Смены команды</h1></div>' +
       (isOwner ? '<button type="button" class="back-btn" data-act="open-staff-access">🔑 Доступ сотрудников</button>' : '') +
       '</div>' +
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px;">' +
@@ -4949,7 +5051,7 @@
       '</div>';
 
     if (sh.loading && !sh.data) {
-      return html + '<div class="state-box"><p class="state-title">Читаем график мастеров из YClients…</p></div>';
+      return html + '<div class="state-box"><p class="state-title">Читаем график команды из YClients…</p></div>';
     }
     if (sh.error) {
       return (
@@ -4964,6 +5066,49 @@
 
     const d = sh.data;
     if (!d) return html;
+
+    if (Array.isArray(d.admins) && d.admins.length) {
+      html += '<div class="section-head-row"><h3 class="section-label">Администратор</h3><span class="section-rule"></span></div>';
+      for (const adm of d.admins) {
+        const rateTxt = isOwner ? (' · ' + fmtRub(adm.shift_rate_rub || 2500) + ' / СМЕНА') : '';
+        const cntTxt = ' · СМЕН ЗА НЕДЕЛЮ: ' + Number(adm.shifts_count || 0);
+        html +=
+          '<div class="atile">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;">' +
+          '<div style="display:flex;align-items:center;gap:11px;min-width:0;">' +
+          renderMasterAvatar('', firstNameOf(adm.name, 'АД').slice(0, 2).toUpperCase(), adm.name) +
+          '<div style="min-width:0;">' +
+          '<div style="font-weight:600;">' + esc(adm.name) + '</div>' +
+          '<div class="mono" style="font-size:10px;color:var(--ink-dim);text-transform:uppercase;">' + esc((adm.rank || 'Администратор') + rateTxt + cntTxt) + '</div>' +
+          '</div></div>' +
+          (isOwner
+            ? '<button type="button" class="back-btn" style="padding:4px 9px;font-size:10.5px;flex-shrink:0;" data-act="go-tab" data-tab="salaries">ЗП →</button>'
+            : '') +
+          '</div>' +
+          '<div class="date-strip" style="margin-bottom:0;">';
+        for (const day of (adm.days || [])) {
+          const p = fmtDateShort(day.date);
+          const hrs = day.is_working && day.slots && day.slots.length
+            ? day.slots[0].from + '–' + day.slots[day.slots.length - 1].to
+            : 'Вых';
+          if (isOwner) {
+            html +=
+              '<button type="button" class="date-chip" style="min-width:78px;border-color:' + (day.is_working ? 'var(--line-strong)' : 'var(--line)') + ';" data-act="edit-shift" data-sid="' + esc(adm.staff_id) + '" data-date="' + esc(day.date) + '">' +
+              '<span class="date-chip-dow">' + esc(p.dow) + ' ' + esc(p.day) + '</span>' +
+              '<span class="mono" style="font-size:11px;color:' + (day.is_working ? 'var(--ink-strong)' : 'var(--ink-faint)') + ';margin-top:2px;">' + esc(hrs) + '</span>' +
+              '</button>';
+          } else {
+            html +=
+              '<div class="date-chip" style="min-width:78px;cursor:default;border-color:' + (day.is_working ? 'var(--line-strong)' : 'var(--line)') + ';">' +
+              '<span class="date-chip-dow">' + esc(p.dow) + ' ' + esc(p.day) + '</span>' +
+              '<span class="mono" style="font-size:11px;color:' + (day.is_working ? 'var(--ink-strong)' : 'var(--ink-faint)') + ';margin-top:2px;">' + esc(hrs) + '</span>' +
+              '</div>';
+          }
+        }
+        html += '</div></div>';
+      }
+      html += '<div class="section-head-row"><h3 class="section-label">Мастера</h3><span class="section-rule"></span></div>';
+    }
 
     for (const m of (d.masters || [])) {
       const mPhoto = MASTER_PHOTOS_BY_ID[Number(m.staff_id)] || '';
@@ -6447,9 +6592,12 @@
       const sid = Number(btn.getAttribute('data-sid'));
       const dt = btn.getAttribute('data-date');
       const masters = (state.ownerShifts.data && state.ownerShifts.data.masters) || [];
-      const m = masters.find((x) => Number(x.staff_id) === sid);
-      const day = m && (m.days || []).find((x) => x.date === dt);
-      if (m && day) openShiftEditor(sid, m.name, day);
+      const admins = (state.ownerShifts.data && state.ownerShifts.data.admins) || [];
+      const person = masters.find((x) => Number(x.staff_id) === sid) || admins.find((x) => Number(x.staff_id) === sid);
+      const isAdm = admins.some((x) => Number(x.staff_id) === sid);
+      if (isAdm && (!state.me || state.me.role !== 'owner')) return;
+      const day = person && (person.days || []).find((x) => x.date === dt);
+      if (person && day) openShiftEditor(sid, person.name, day);
     } else if (act === 'close-shift' || (act === 'close-shift-bg' && e.target === btn)) {
       state.ownerShifts.editor = null;
       render();
