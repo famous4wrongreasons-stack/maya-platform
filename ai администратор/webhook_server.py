@@ -8707,7 +8707,7 @@ def _client_chat_shortcut(message: str) -> tuple[str, dict | None] | None:
 
     if _MASTERS_INTENT_RE.search(low) and not _business_master_analytics_intent(low):
         return (
-            "Команда: топ-мастера — Стас Мосин и Илья Третьяков; старшие мастера — "
+            "Команда мужских мастеров: Стас Мосин, Илья Третьяков, "
             "Алексей Дарма, Максим Чурсинов и Александр Киянский. "
             "Под задачу и удобное время могу подобрать мастера и сразу проверить свободные окна.",
             {"type": "open_team", "label": "Посмотреть мастеров", "screen": "team"},

@@ -49,12 +49,48 @@
   };
 
   const STAFF_CATALOG = [
-    { id: 1461615, name: 'Стас Мосин', short: 'Стас', rank: 'Топ-мастер', initials: 'СМ' },
-    { id: 1460233, name: 'Илья Третьяков', short: 'Илья', rank: 'Топ-мастер', initials: 'ИТ' },
-    { id: 1461618, name: 'Алексей Дарма', short: 'Алексей', rank: 'Старший мастер', initials: 'АД' },
-    { id: 1461621, name: 'Максим Чурсинов', short: 'Максим', rank: 'Старший мастер', initials: 'МЧ' },
-    { id: 3278920, name: 'Александр Киянский', short: 'Александр', rank: 'Старший мастер', initials: 'АК' },
+    { id: 1461615, name: 'Стас Мосин', short: 'Стас', rank: 'Мужской мастер', initials: 'СМ' },
+    { id: 1460233, name: 'Илья Третьяков', short: 'Илья', rank: 'Мужской мастер', initials: 'ИТ' },
+    { id: 1461618, name: 'Алексей Дарма', short: 'Алексей', rank: 'Мужской мастер', initials: 'АД' },
+    { id: 1461621, name: 'Максим Чурсинов', short: 'Максим', rank: 'Мужской мастер', initials: 'МЧ' },
+    { id: 3278920, name: 'Александр Киянский', short: 'Александр', rank: 'Мужской мастер', initials: 'АК' },
   ];
+
+  function normalizeMasterRank(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return 'Мужской мастер';
+    if (/топ[- ]?(барбер|мастер)|старш(ий|его)[- ]?(барбер|мастер)|^барбер$/i.test(s)) {
+      return 'Мужской мастер';
+    }
+    return s
+      .replace(/топ[- ]?(барбер|мастер)/gi, 'Мужской мастер')
+      .replace(/старш(ий|его)[- ]?(барбер|мастер)/gi, 'Мужской мастер');
+  }
+
+  // Нативная тактильная отдача (Taptic Engine в iOS Xcode-сборке + Web Vibration fallback)
+  function triggerHaptic(style) {
+    const kind = style || 'light';
+    try {
+      if (
+        window.webkit &&
+        window.webkit.messageHandlers &&
+        window.webkit.messageHandlers.haptic &&
+        typeof window.webkit.messageHandlers.haptic.postMessage === 'function'
+      ) {
+        window.webkit.messageHandlers.haptic.postMessage(kind);
+        return;
+      }
+    } catch (_e) {}
+    try {
+      if (navigator.vibrate) {
+        if (kind === 'error') navigator.vibrate([16, 40, 16]);
+        else if (kind === 'success') navigator.vibrate([10, 30, 14]);
+        else if (kind === 'heavy' || kind === 'medium') navigator.vibrate(12);
+        else navigator.vibrate(6);
+      }
+    } catch (_e2) {}
+  }
+  window.meHaptic = triggerHaptic;
 
   const MASTER_PHOTOS_BY_ID = {
     1461615: '/app/stas-photo.jpg',
@@ -75,15 +111,15 @@
 
   // Реальные студийные работы из каталога malesthetic.pro/designs (30 форм)
   const AUTH_LOOKBOOK_CUTS = [
-    { id: 'f2', num: '05', style: 'Фейд', shape: 'Текстурный кроп', transition: 'низкий фейд', src: '/app/cuts/f2.webp', pos: '50% 18%' },
-    { id: 'c1', num: '01', style: 'Классика', shape: 'Помпадур', transition: 'средний фейд', src: '/app/cuts/c1.webp', pos: '50% 20%' },
-    { id: 'f5', num: '14', style: 'Фейд', shape: 'Текстурный кроп', transition: 'скин-фейд', src: '/app/cuts/f5.webp', pos: '48% 18%' },
-    { id: 't3', num: '09', style: 'Текстура', shape: 'Вулф-кат', transition: 'рваные слои', src: '/app/cuts/t3.webp', pos: '50% 20%' },
-    { id: 't7', num: '21', style: 'Текстура', shape: 'Текстурный вулф', transition: 'живая фактура', src: '/app/cuts/t7.webp', pos: '50% 18%' },
-    { id: 'c7', num: '19', style: 'Классика', shape: 'Андеркат', transition: 'высокий фейд', src: '/app/cuts/c7.webp', pos: '50% 18%' },
-    { id: 'c8', num: '22', style: 'Классика', shape: 'Сайд-парт', transition: 'средний фейд', src: '/app/cuts/c8.webp', pos: '50% 18%' },
-    { id: 't2', num: '06', style: 'Текстура', shape: 'Английский кроп', transition: 'высокий фейд', src: '/app/cuts/t2.webp', pos: '50% 16%' },
-    { id: 'f9', num: '26', style: 'Фейд', shape: 'Креативный кроп', transition: 'средний фейд', src: '/app/cuts/f9.webp', pos: '50% 18%' },
+    { id: 'f2', num: '05', style: 'Фейд', shape: 'Текстурный кроп', transition: 'низкий фейд', src: '/app/cuts/f2.webp?v=17', pos: '50% 18%' },
+    { id: 'c1', num: '01', style: 'Классика', shape: 'Помпадур', transition: 'средний фейд', src: '/app/cuts/c1.webp?v=17', pos: '50% 20%' },
+    { id: 'f5', num: '14', style: 'Фейд', shape: 'Текстурный кроп', transition: 'скин-фейд', src: '/app/cuts/f5.webp?v=17', pos: '48% 18%' },
+    { id: 't3', num: '09', style: 'Текстура', shape: 'Вулф-кат', transition: 'рваные слои', src: '/app/cuts/t3.webp?v=17', pos: '50% 20%' },
+    { id: 't7', num: '21', style: 'Текстура', shape: 'Текстурный вулф', transition: 'живая фактура', src: '/app/cuts/t7.webp?v=17', pos: '50% 18%' },
+    { id: 'c7', num: '19', style: 'Классика', shape: 'Андеркат', transition: 'высокий фейд', src: '/app/cuts/c7.webp?v=17', pos: '50% 18%' },
+    { id: 'c8', num: '22', style: 'Классика', shape: 'Сайд-парт', transition: 'средний фейд', src: '/app/cuts/c8.webp?v=17', pos: '50% 18%' },
+    { id: 't2', num: '06', style: 'Текстура', shape: 'Английский кроп', transition: 'высокий фейд', src: '/app/cuts/t2.webp?v=17', pos: '50% 16%' },
+    { id: 'f9', num: '26', style: 'Фейд', shape: 'Креативный кроп', transition: 'средний фейд', src: '/app/cuts/f9.webp?v=17', pos: '50% 18%' },
   ];
 
   const AUTH_LOOKBOOK_FILTERS = [
@@ -521,6 +557,7 @@
   let lastViewKey = '';
 
   function showToast(msg, isError) {
+    triggerHaptic(isError ? 'error' : 'success');
     state.toast = { text: msg, error: Boolean(isError) };
     if (toastTimer) clearTimeout(toastTimer);
     render();
@@ -1239,7 +1276,10 @@
     render();
     try {
       const res = await api('masters', {});
-      state.booking.masters = res.masters || [];
+      state.booking.masters = (res.masters || []).map((m) => Object.assign({}, m, {
+        rank: normalizeMasterRank(m.rank || m.specialization),
+        specialization: normalizeMasterRank(m.specialization || m.rank),
+      }));
       refreshNearestWindowHint();
     } catch (err) {
       state.booking.mastersError = err.message || 'Не удалось загрузить мастеров.';
@@ -1529,7 +1569,7 @@
       state.booking.masters.find((m) => Number(m.id) === Number(visitItem.staff_id)) || {
         id: visitItem.staff_id,
         name: visitItem.master_name,
-        rank: visitItem.master_rank || '',
+        rank: normalizeMasterRank(visitItem.master_rank || ''),
         photo: visitItem.master_photo || '',
         initials: visitItem.master_initials || 'МЭ',
       };
@@ -5032,6 +5072,13 @@
     const btn = e.target.closest('[data-act]');
     if (!btn) return;
     const act = btn.getAttribute('data-act');
+    if (act === 'commit-slot' || act === 'start-yandex-login' || act === 'start-tg-oauth') {
+      triggerHaptic('medium');
+    } else if (act === 'go-tab' || act === 'pick-auth-cut' || act === 'filter-auth-cuts' || act === 'shuffle-auth-cuts' || act === 'pick-date') {
+      triggerHaptic('selection');
+    } else {
+      triggerHaptic('light');
+    }
 
     if (act === 'android-install') {
       const promptEvent = window.__clubDeferredPrompt;
