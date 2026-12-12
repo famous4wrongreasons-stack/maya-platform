@@ -44,9 +44,26 @@
   --font-sans: 'Montserrat', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --pad-x: clamp(16px, 4.6vw, 22px);
+  --me-sat: env(safe-area-inset-top, 0px);
+  --me-sab: env(safe-area-inset-bottom, 0px);
   --me-full-h: 100vh;
   --club-vvh: 100dvh;
   --club-vvt: 0px;
+}
+
+/* Жёсткая фиксация портретной ориентации на iOS PWA (контр-поворот при повороте телефона набок) */
+html.ios-portrait-lock {
+  --pad-x: clamp(16px, 4.6vh, 22px);
+}
+
+html.ios-portrait-lock.ios-rot-90 {
+  --me-sat: max(48px, env(safe-area-inset-left, 0px));
+  --me-sab: max(18px, env(safe-area-inset-right, 0px));
+}
+
+html.ios-portrait-lock.ios-rot-270 {
+  --me-sat: max(48px, env(safe-area-inset-right, 0px));
+  --me-sab: max(18px, env(safe-area-inset-left, 0px));
 }
 
 *,
@@ -81,11 +98,11 @@ body {
 /* Непрерывная подложка от верхнего до нижнего края физического дисплея (перекрывает safe-area с запасом) */
 #me-bg {
   position: fixed;
-  top: -80px;
-  left: 0;
-  right: 0;
+  top: -120px;
+  left: -120px;
+  right: -120px;
   bottom: -120px;
-  min-height: calc(100vh + 200px);
+  min-height: calc(100vh + 240px);
   background: var(--bg);
   z-index: 0;
   pointer-events: none;
@@ -156,6 +173,21 @@ a {
   background: var(--bg);
 }
 
+html.ios-portrait-lock #app {
+  position: fixed !important;
+  top: 50% !important;
+  left: 50% !important;
+  right: auto !important;
+  bottom: auto !important;
+  width: var(--lock-pw, 100vh) !important;
+  height: var(--lock-ph, 100vw) !important;
+  min-height: 0 !important;
+  transform: translate(-50%, -50%) rotate(var(--lock-rot, -90deg)) !important;
+  -webkit-transform: translate(-50%, -50%) rotate(var(--lock-rot, -90deg)) !important;
+  transform-origin: 50% 50% !important;
+  -webkit-transform-origin: 50% 50% !important;
+}
+
 #app.kbd-active {
   top: var(--club-vvt, 0px);
   height: var(--club-vvh, 100dvh);
@@ -174,7 +206,7 @@ a {
 }
 
 @media (min-width: 768px) {
-  .app-shell {
+  html:not(.ios-portrait-lock) .app-shell {
     max-width: 480px;
     border-left: 1px solid var(--line);
     border-right: 1px solid var(--line);
@@ -190,7 +222,7 @@ a {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: calc(max(14px, env(safe-area-inset-top, 0px)) + 6px) var(--pad-x) 12px;
+  padding: calc(max(14px, var(--me-sat)) + 6px) var(--pad-x) 12px;
   background: var(--bg);
   z-index: 20;
 }
@@ -301,7 +333,7 @@ a {
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
   scrollbar-width: none;
-  padding: 4px var(--pad-x) calc(96px + env(safe-area-inset-bottom, 0px));
+  padding: 4px var(--pad-x) calc(96px + var(--me-sab));
   animation: meScreenIn 0.2s ease;
 }
 
@@ -310,7 +342,7 @@ a {
 }
 
 .screen-scroll.no-nav {
-  padding-bottom: calc(28px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(28px + var(--me-sab));
 }
 
 .screen-scroll.tight-pad {
@@ -621,7 +653,7 @@ a {
 .chat-fab-btn {
   position: absolute;
   right: 16px;
-  bottom: calc(74px + env(safe-area-inset-bottom, 0px));
+  bottom: calc(74px + var(--me-sab));
   z-index: 28;
   width: 48px;
   height: 48px;
@@ -686,7 +718,7 @@ a {
 .work-switch-pill {
   position: absolute;
   left: 16px;
-  bottom: calc(79px + env(safe-area-inset-bottom, 0px));
+  bottom: calc(79px + var(--me-sab));
   z-index: 28;
   display: inline-flex;
   align-items: center;
@@ -2152,12 +2184,12 @@ a {
 
 .chat-composer {
   flex-shrink: 0;
-  padding: 8px 14px calc(74px + env(safe-area-inset-bottom, 0px));
+  padding: 8px 14px calc(74px + var(--me-sab));
   transition: padding-bottom 0.38s cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 .app-shell.nav-shrunk:not(.kbd-open) .chat-composer {
-  padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(56px + var(--me-sab));
 }
 
 .app-shell.kbd-open .chat-composer {
@@ -2211,7 +2243,7 @@ a {
   right: 0;
   margin-left: auto;
   margin-right: auto;
-  bottom: calc(max(10px, env(safe-area-inset-bottom, 0px)));
+  bottom: calc(max(10px, var(--me-sab)));
   width: min(348px, calc(100% - 28px));
   height: 60px;
   padding: 6px;
@@ -2759,8 +2791,12 @@ a {
   flex-shrink: 0;
 }
 
+html.ios-portrait-lock .cuts-collage-stage {
+  height: clamp(228px, calc(var(--lock-ph, 844px) * 0.30), 294px);
+}
+
 @media (max-height: 730px) {
-  .cuts-collage-stage {
+  html:not(.ios-portrait-lock) .cuts-collage-stage {
     height: 196px;
   }
 }
@@ -2925,7 +2961,7 @@ a {
   background: #DADADA;
   border-top: 1px solid var(--line-strong);
   border-radius: 26px 26px 0 0;
-  padding: 14px var(--pad-x) calc(22px + env(safe-area-inset-bottom, 0px));
+  padding: 14px var(--pad-x) calc(22px + var(--me-sab));
   box-shadow: 0 -16px 46px rgba(20, 20, 20, 0.22);
 }
 
@@ -2939,7 +2975,7 @@ a {
 
 .toast {
   position: absolute;
-  top: calc(max(12px, env(safe-area-inset-top, 0px)) + 52px);
+  top: calc(max(12px, var(--me-sat)) + 52px);
   left: 16px;
   right: 16px;
   z-index: 60;

@@ -5580,6 +5580,156 @@
     { passive: true }
   );
 
+  // ─── Инерционный тач-скролл в режиме контр-поворота экрана (iOS Portrait Lock) ───
+
+  const rotatedTouchScroll = {
+    active: null,
+    rafId: 0,
+  };
+
+  function cancelRotatedMomentum() {
+    if (rotatedTouchScroll.rafId) {
+      cancelAnimationFrame(rotatedTouchScroll.rafId);
+      rotatedTouchScroll.rafId = 0;
+    }
+  }
+
+  function viewportDeltaToPortraitDelta(dx, dy) {
+    const rot = Number(window.__mePortraitLockRot || 0);
+    if (rot === -90) {
+      return { appDx: -dy, appDy: dx };
+    }
+    if (rot === 90) {
+      return { appDx: dy, appDy: -dx };
+    }
+    return { appDx: dx, appDy: dy };
+  }
+
+  document.addEventListener(
+    'touchstart',
+    (ev) => {
+      if (!document.documentElement.classList.contains('ios-portrait-lock')) {
+        rotatedTouchScroll.active = null;
+        return;
+      }
+      cancelRotatedMomentum();
+      if (!ev.touches || ev.touches.length !== 1) {
+        rotatedTouchScroll.active = null;
+        return;
+      }
+      const target = ev.target;
+      if (!target || !target.closest) return;
+      const hScroller = target.closest(
+        '.yc-grid-scroll, .chip-row, .date-strip, .workspace-subbar, .seg-tabs, .auth-cuts-filters'
+      );
+      const vScroller = target.closest('.modal-sheet, .chat-messages, .screen-scroll');
+      if (!hScroller && !vScroller) {
+        rotatedTouchScroll.active = null;
+        return;
+      }
+      const t = ev.touches[0];
+      rotatedTouchScroll.active = {
+        startX: t.clientX,
+        startY: t.clientY,
+        lastX: t.clientX,
+        lastY: t.clientY,
+        lastT: performance.now(),
+        vx: 0,
+        vy: 0,
+        axis: '',
+        hScroller,
+        vScroller,
+      };
+    },
+    { passive: true }
+  );
+
+  document.addEventListener(
+    'touchmove',
+    (ev) => {
+      const st = rotatedTouchScroll.active;
+      if (!st || !document.documentElement.classList.contains('ios-portrait-lock')) return;
+      if (!ev.touches || ev.touches.length !== 1) return;
+      const t = ev.touches[0];
+      const now = performance.now();
+      const dt = Math.max(4, now - st.lastT);
+
+      const rawDx = t.clientX - st.lastX;
+      const rawDy = t.clientY - st.lastY;
+      const { appDx, appDy } = viewportDeltaToPortraitDelta(rawDx, rawDy);
+
+      const totRawDx = t.clientX - st.startX;
+      const totRawDy = t.clientY - st.startY;
+      const tot = viewportDeltaToPortraitDelta(totRawDx, totRawDy);
+
+      if (!st.axis) {
+        if (Math.abs(tot.appDx) < 7 && Math.abs(tot.appDy) < 7) return;
+        if (st.hScroller && Math.abs(tot.appDx) > Math.abs(tot.appDy) * 1.15) {
+          st.axis = 'h';
+        } else if (st.vScroller) {
+          st.axis = 'v';
+        } else if (st.hScroller) {
+          st.axis = 'h';
+        }
+      }
+
+      st.lastX = t.clientX;
+      st.lastY = t.clientY;
+      st.lastT = now;
+
+      if (st.axis === 'h' && st.hScroller) {
+        if (ev.cancelable) ev.preventDefault();
+        st.hScroller.scrollLeft -= appDx;
+        st.vx = st.vx * 0.35 + (appDx / dt) * 0.65;
+      } else if (st.axis === 'v' && st.vScroller) {
+        if (ev.cancelable) ev.preventDefault();
+        const maxV = Math.max(0, (st.vScroller.scrollHeight || 0) - (st.vScroller.clientHeight || 0));
+        if (maxV >= 28) {
+          st.vScroller.scrollTop -= appDy;
+          st.vy = st.vy * 0.35 + (appDy / dt) * 0.65;
+        } else {
+          if (tot.appDy < -26) setBottomNavShrunk(true);
+          else if (tot.appDy > 22) setBottomNavShrunk(false);
+        }
+      }
+    },
+    { passive: false }
+  );
+
+  document.addEventListener(
+    'touchend',
+    () => {
+      const st = rotatedTouchScroll.active;
+      rotatedTouchScroll.active = null;
+      if (!st || !st.axis || !document.documentElement.classList.contains('ios-portrait-lock')) return;
+      if (performance.now() - st.lastT > 90) return;
+
+      let vel = st.axis === 'h' ? st.vx * 16 : st.vy * 16;
+      const targetEl = st.axis === 'h' ? st.hScroller : st.vScroller;
+      if (!targetEl || Math.abs(vel) < 0.8) return;
+
+      const step = () => {
+        if (!document.documentElement.classList.contains('ios-portrait-lock')) {
+          rotatedTouchScroll.rafId = 0;
+          return;
+        }
+        if (st.axis === 'h') {
+          targetEl.scrollLeft -= vel;
+        } else {
+          targetEl.scrollTop -= vel;
+        }
+        vel *= 0.93;
+        if (Math.abs(vel) >= 0.45) {
+          rotatedTouchScroll.rafId = requestAnimationFrame(step);
+        } else {
+          rotatedTouchScroll.rafId = 0;
+        }
+      };
+      rotatedTouchScroll.rafId = requestAnimationFrame(step);
+    },
+    { passive: true }
+  );
+
   // ─── Адаптация высоты под экранную клавиатуру телефона (visualViewport) ───
 
   let baseFullHeight = window.innerHeight || document.documentElement.clientHeight || 0;
@@ -5597,7 +5747,23 @@
   }
 
   function syncViewportMetrics() {
+    if (typeof window.__meSyncOrientation === 'function') {
+      window.__meSyncOrientation();
+    }
     const root = document.getElementById('app');
+    const isPortraitLocked = document.documentElement.classList.contains('ios-portrait-lock');
+    if (isPortraitLocked) {
+      document.documentElement.style.removeProperty('--club-vvh');
+      document.documentElement.style.removeProperty('--club-vvt');
+      if (root) root.classList.remove('kbd-active');
+      if (state.keyboardOpen) {
+        state.keyboardOpen = false;
+        const shell = document.querySelector('.app-shell');
+        if (shell) shell.classList.remove('kbd-open');
+      }
+      return;
+    }
+
     const vv = window.visualViewport;
     const winH = window.innerHeight || document.documentElement.clientHeight || 0;
     baseFullHeight = Math.max(baseFullHeight, winH, vv ? Math.round(vv.height) : 0);

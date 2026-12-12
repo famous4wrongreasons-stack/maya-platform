@@ -10,47 +10,117 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="М. Эстетика">
+  <meta name="screen-orientation" content="portrait">
+  <meta name="x5-orientation" content="portrait">
   <meta name="format-detection" content="telephone=no">
   <title>Мужская Эстетика</title>
 
-  <link rel="manifest" href="/app/manifest.json?v=15">
-  <link rel="icon" type="image/svg+xml" href="/app/icons/icon.svg?v=15">
-  <link rel="icon" type="image/png" sizes="192x192" href="/app/icons/icon-192.png?v=15">
-  <link rel="apple-touch-icon" sizes="180x180" href="/app/icons/apple-touch-icon.png?v=15">
+  <link rel="manifest" href="/app/manifest.json?v=16">
+  <link rel="icon" type="image/svg+xml" href="/app/icons/icon.svg?v=16">
+  <link rel="icon" type="image/png" sizes="192x192" href="/app/icons/icon-192.png?v=16">
+  <link rel="apple-touch-icon" sizes="180x180" href="/app/icons/apple-touch-icon.png?v=16">
 
-  <link rel="stylesheet" href="/app/fonts.css?v=15">
-  <link rel="stylesheet" href="/app/app.css?v=15">
+  <link rel="stylesheet" href="/app/fonts.css?v=16">
+  <link rel="stylesheet" href="/app/app.css?v=16">
 
   <script>
-    // Замер полной высоты экрана от края до края (включая нижнюю safe-area на iPhone Pro Max)
+    // Замер полной высоты экрана от края до края + жёсткая вертикальная ориентация (включая контр-поворот на iOS PWA)
     (function () {
       var doc = document.documentElement;
       doc.style.background = '#D2D2D2';
-      function syncFullHeight() {
+
+      function tryNativePortraitLock() {
+        try {
+          if (window.screen && screen.orientation && typeof screen.orientation.lock === 'function') {
+            var p = screen.orientation.lock('portrait-primary');
+            if (p && p.catch) {
+              p.catch(function () {
+                try {
+                  var p2 = screen.orientation.lock('portrait');
+                  if (p2 && p2.catch) p2.catch(function () {});
+                } catch (_e2) {}
+              });
+            }
+          }
+        } catch (_e) {}
+      }
+
+      function getLandscapeAngle() {
+        if (typeof window.orientation === 'number' && (window.orientation === 90 || window.orientation === -90)) {
+          return window.orientation;
+        }
+        if (window.screen && screen.orientation && typeof screen.orientation.angle === 'number') {
+          var a = screen.orientation.angle;
+          if (a === 90) return 90;
+          if (a === 270 || a === -90) return -90;
+        }
+        return 90;
+      }
+
+      function syncViewportAndOrientation() {
+        tryNativePortraitLock();
+        var screenW = (window.screen && window.screen.width) ? window.screen.width : 0;
         var screenH = (window.screen && window.screen.height) ? window.screen.height : 0;
-        var innerH = window.innerHeight || 0;
+        var innerW = window.innerWidth || doc.clientWidth || 0;
+        var innerH = window.innerHeight || doc.clientHeight || 0;
         var clientH = doc.clientHeight || 0;
         var isStandalone = (window.navigator && window.navigator.standalone === true) ||
           (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
-        // В standalone-режиме iOS innerHeight часто меньше физического экрана на 34pt (home indicator).
-        // Если разница между screen.height и innerHeight укладывается в системные инсеты (<= 110pt),
-        // растягиваем оболочку до полного физического экрана от края до края!
-        var fullH = Math.max(innerH, clientH);
-        if (isStandalone && screenH > fullH && (screenH - fullH) <= 110) {
-          fullH = screenH;
-        }
-        if (fullH > 0) {
-          doc.style.setProperty('--me-full-h', fullH + 'px');
+
+        var shortSide = Math.min(innerW, innerH);
+        var longSide = Math.max(innerW, innerH);
+        var isTouchPhone = shortSide > 0 && shortSide <= 540 && (
+          (navigator.maxTouchPoints && navigator.maxTouchPoints > 0) ||
+          (window.matchMedia && window.matchMedia('(pointer: coarse)').matches)
+        );
+        // Отличаем реальный поворот телефона в альбомный режим (ширина > 540px и больше высоты)
+        // от открытия клавиатуры в портретном режиме (где ширина остаётся <= 540px)
+        var isPhoneLandscape = Boolean(isTouchPhone && innerW > 540 && innerW > innerH + 40);
+
+        if (isPhoneLandscape) {
+          var ang = getLandscapeAngle();
+          var rotDeg = ang === -90 ? 90 : -90;
+          doc.classList.add('ios-portrait-lock');
+          doc.classList.toggle('ios-rot-90', rotDeg === -90);
+          doc.classList.toggle('ios-rot-270', rotDeg === 90);
+          doc.style.setProperty('--lock-pw', shortSide + 'px');
+          doc.style.setProperty('--lock-ph', longSide + 'px');
+          doc.style.setProperty('--lock-rot', rotDeg + 'deg');
+          doc.style.setProperty('--me-full-h', longSide + 'px');
+          window.__mePortraitLockRot = rotDeg;
+        } else {
+          doc.classList.remove('ios-portrait-lock', 'ios-rot-90', 'ios-rot-270');
+          doc.style.removeProperty('--lock-pw');
+          doc.style.removeProperty('--lock-ph');
+          doc.style.removeProperty('--lock-rot');
+          window.__mePortraitLockRot = 0;
+
+          var fullH = Math.max(innerH, clientH);
+          var physLong = Math.max(screenW, screenH);
+          if (isStandalone && physLong > fullH && (physLong - fullH) <= 110) {
+            fullH = physLong;
+          }
+          if (fullH > 0) {
+            doc.style.setProperty('--me-full-h', fullH + 'px');
+          }
         }
       }
-      syncFullHeight();
-      window.addEventListener('resize', syncFullHeight, { passive: true });
+
+      window.__meSyncOrientation = syncViewportAndOrientation;
+      syncViewportAndOrientation();
+      window.addEventListener('resize', syncViewportAndOrientation, { passive: true });
       window.addEventListener('orientationchange', function () {
-        setTimeout(syncFullHeight, 150);
+        syncViewportAndOrientation();
+        setTimeout(syncViewportAndOrientation, 80);
+        setTimeout(syncViewportAndOrientation, 240);
       }, { passive: true });
+      if (window.screen && screen.orientation && screen.orientation.addEventListener) {
+        try { screen.orientation.addEventListener('change', syncViewportAndOrientation); } catch (_e) {}
+      }
       document.addEventListener('visibilitychange', function () {
-        if (!document.hidden) syncFullHeight();
+        if (!document.hidden) syncViewportAndOrientation();
       });
+      document.addEventListener('pointerdown', tryNativePortraitLock, { once: true, passive: true });
     })();
 
     // Ранний перехват события установки Android до инициализации основного приложения
@@ -110,7 +180,7 @@
   <div id="me-bg" aria-hidden="true"></div>
   <div id="app" aria-live="polite"></div>
 
-  <script src="/app/qrcode.js?v=15"></script>
-  <script src="/app/app.js?v=15"></script>
+  <script src="/app/qrcode.js?v=16"></script>
+  <script src="/app/app.js?v=16"></script>
 </body>
 </html>
