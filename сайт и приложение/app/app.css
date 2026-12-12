@@ -90,9 +90,26 @@ body {
   line-height: 1.45;
   overflow: hidden;
   overscroll-behavior: none;
+  text-size-adjust: 100%;
+  -moz-text-size-adjust: 100%;
   -webkit-text-size-adjust: 100%;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+}
+
+/* Android (все версии ОС, 3-кнопочная панель ■ ◉ ◀, 2-кнопочная и жестовая навигация, APK и любые браузеры):
+ * Строго привязываем нижнюю границу #app к реальной видимой области над системным баром Android (без 100lvh-переполнения). */
+html.is-android {
+  --me-sat: max(env(safe-area-inset-top, 0px), var(--me-native-sat, 0px));
+  --me-sab: max(env(safe-area-inset-bottom, 0px), var(--me-native-sab, 0px));
+}
+
+html.is-android,
+html.is-android body {
+  height: 100% !important;
+  max-height: 100dvh;
+  min-height: 0 !important;
+  overflow: hidden !important;
 }
 
 /* Непрерывная подложка от верхнего до нижнего края физического дисплея (перекрывает safe-area с запасом) */
@@ -192,6 +209,24 @@ html.ios-portrait-lock #app {
   top: var(--club-vvt, 0px);
   height: var(--club-vvh, 100dvh);
   min-height: 0;
+}
+
+html.is-android:not(.ios-portrait-lock) #app {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: auto !important;
+  max-height: var(--me-full-h, 100dvh);
+  min-height: 0 !important;
+}
+
+html.is-android:not(.ios-portrait-lock) #app.kbd-active {
+  top: var(--club-vvt, 0px);
+  bottom: auto;
+  height: var(--club-vvh, 100dvh) !important;
+  max-height: none;
 }
 
 .app-shell {
@@ -333,8 +368,12 @@ html.ios-portrait-lock #app {
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
   scrollbar-width: none;
-  padding: 4px var(--pad-x) calc(96px + var(--me-sab));
+  padding: 4px var(--pad-x) calc(128px + var(--me-sab));
   animation: meScreenIn 0.2s ease;
+}
+
+html.is-android .screen-scroll {
+  padding-bottom: calc(138px + var(--me-sab, 0px));
 }
 
 .screen-scroll::-webkit-scrollbar {
@@ -455,7 +494,7 @@ html.ios-portrait-lock #app {
 .chip-row {
   display: flex;
   flex-wrap: nowrap;
-  gap: 8px;
+  gap: 7px;
   overflow-x: auto;
   padding-bottom: 2px;
   margin-bottom: 14px;
@@ -468,7 +507,7 @@ html.ios-portrait-lock #app {
 
 .service-pill-chip {
   flex: 0 0 auto;
-  padding: 9px 16px;
+  padding: 8.5px 14px;
   border-radius: 999px;
   border: 1px solid var(--line-strong);
   background: transparent;
@@ -653,7 +692,7 @@ html.ios-portrait-lock #app {
 .chat-fab-btn {
   position: absolute;
   right: 16px;
-  bottom: calc(74px + var(--me-sab));
+  bottom: calc(78px + var(--me-sab));
   z-index: 28;
   width: 48px;
   height: 48px;
@@ -714,11 +753,19 @@ html.ios-portrait-lock #app {
   display: none;
 }
 
+html.is-android .chat-fab-btn {
+  bottom: calc(82px + var(--me-sab, 0px));
+}
+
+html.is-android .work-switch-pill {
+  bottom: calc(86px + var(--me-sab, 0px));
+}
+
 /* Тёмная плавающая капсула слева внизу на Главной (для Мастера и Руководителя — как на эталонном скрине) */
 .work-switch-pill {
   position: absolute;
   left: 16px;
-  bottom: calc(79px + var(--me-sab));
+  bottom: calc(82px + var(--me-sab));
   z-index: 28;
   display: inline-flex;
   align-items: center;
@@ -2213,16 +2260,24 @@ html.ios-portrait-lock #app {
 
 .chat-composer {
   flex-shrink: 0;
-  padding: 8px 14px calc(74px + var(--me-sab));
+  padding: 8px 14px calc(78px + var(--me-sab));
   transition: padding-bottom 0.38s cubic-bezier(0.32, 0.72, 0, 1);
 }
 
+html.is-android .chat-composer {
+  padding-bottom: calc(82px + var(--me-sab, 0px));
+}
+
 .app-shell.nav-shrunk:not(.kbd-open) .chat-composer {
-  padding-bottom: calc(56px + var(--me-sab));
+  padding-bottom: calc(58px + var(--me-sab));
+}
+
+html.is-android .app-shell.nav-shrunk:not(.kbd-open) .chat-composer {
+  padding-bottom: calc(64px + var(--me-sab, 0px));
 }
 
 .app-shell.kbd-open .chat-composer {
-  padding-bottom: 10px;
+  padding-bottom: calc(10px + var(--me-sab, 0px));
 }
 
 .chat-composer-pill {
@@ -2293,6 +2348,11 @@ html.ios-portrait-lock #app {
     opacity 0.38s cubic-bezier(0.32, 0.72, 0, 1),
     box-shadow 0.38s cubic-bezier(0.32, 0.72, 0, 1);
   will-change: transform, opacity;
+}
+
+/* На Android всегда держим гарантированный зазор 12px НАД трёхкнопочным / жестовым системным меню */
+html.is-android .bottom-bar-wrap {
+  bottom: calc(12px + var(--me-sab, 0px));
 }
 
 .bottom-bar-wrap.is-shrunk,
@@ -2829,7 +2889,44 @@ html.ios-portrait-lock .cuts-collage-stage {
 
 @media (max-height: 730px) {
   html:not(.ios-portrait-lock) .cuts-collage-stage {
-    height: 196px;
+    height: clamp(172px, 24vh, 204px);
+  }
+  html:not(.ios-portrait-lock) .app-topbar {
+    padding-top: calc(max(10px, var(--me-sat)) + 4px);
+    padding-bottom: 9px;
+  }
+  html:not(.ios-portrait-lock) .hero-window-card {
+    padding: 17px 17px 16px;
+    margin-bottom: 12px;
+  }
+  html:not(.ios-portrait-lock) .hero-window-title {
+    font-size: clamp(24px, 7.2vw, 30px);
+    margin: 7px 0 5px;
+  }
+  html:not(.ios-portrait-lock) .hero-window-sub {
+    margin-bottom: 13px;
+  }
+  html:not(.ios-portrait-lock) .hero-cta-pill {
+    min-height: 48px;
+  }
+  html:not(.ios-portrait-lock) .section-head-row {
+    margin: 13px 2px 9px;
+  }
+  html:not(.ios-portrait-lock) .chip-row {
+    margin-bottom: 11px;
+  }
+  html:not(.ios-portrait-lock) .home-loyalty-row {
+    margin: 12px 0;
+  }
+  html:not(.ios-portrait-lock) .quick-4-tile {
+    padding: 11px 4px 10px;
+    gap: 6px;
+  }
+}
+
+@media (max-height: 640px) {
+  html:not(.ios-portrait-lock) .cuts-collage-stage {
+    height: 152px;
   }
 }
 
@@ -3027,6 +3124,17 @@ html.ios-portrait-lock .cuts-collage-stage {
 @media (max-width: 360px) {
   :root {
     --pad-x: 13px;
+  }
+  .brand-title {
+    font-size: 11px;
+    letter-spacing: 0.16em;
+  }
+  .bottom-bar-wrap {
+    width: calc(100% - 20px);
+  }
+  .service-pill-chip {
+    padding: 8px 13px;
+    font-size: 12px;
   }
   .quick-4-grid {
     gap: 6px;

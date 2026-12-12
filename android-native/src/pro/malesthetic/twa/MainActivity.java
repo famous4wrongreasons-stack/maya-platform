@@ -109,6 +109,7 @@ public class MainActivity extends Activity {
         setupWebView();
         setupSplashOverlay();
         setContentView(rootLayout);
+        rootLayout.post(() -> rootLayout.requestApplyInsets());
 
         if (Build.VERSION.SDK_INT >= 33) {
             backInvokedCallback = this::handleSmartBack;
@@ -146,12 +147,16 @@ public class MainActivity extends Activity {
         return null;
     }
 
+    @SuppressWarnings("deprecation")
     private void configureSystemBars() {
         Window window = getWindow();
         if (window == null) return;
         window.getDecorView().setBackgroundColor(COLOR_PAPER);
         window.setStatusBarColor(COLOR_PAPER);
         window.setNavigationBarColor(COLOR_PAPER);
+        if (Build.VERSION.SDK_INT >= 28) {
+            window.setNavigationBarDividerColor(COLOR_PAPER);
+        }
 
         if (Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(false);
@@ -170,16 +175,45 @@ public class MainActivity extends Activity {
         }
     }
 
+    @SuppressWarnings("deprecation")
     private void applySafeInsets(final View container) {
         if (Build.VERSION.SDK_INT >= 30) {
             container.setOnApplyWindowInsetsListener((v, windowInsets) -> {
-                Insets bars = windowInsets.getInsets(
-                        WindowInsets.Type.systemBars()
-                                | WindowInsets.Type.displayCutout()
-                                | WindowInsets.Type.ime()
+                int barTypes = WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout()
+                        | WindowInsets.Type.tappableElement();
+                Insets vis = windowInsets.getInsets(barTypes | WindowInsets.Type.ime());
+                Insets stable = windowInsets.getInsetsIgnoringVisibility(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
                 );
-                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                int left = Math.max(vis.left, stable.left);
+                int top = Math.max(vis.top, stable.top);
+                int right = Math.max(vis.right, stable.right);
+                int bottom = Math.max(vis.bottom, stable.bottom);
+                v.setPadding(left, top, right, bottom);
+                if (webView != null) {
+                    webView.post(() -> webView.evaluateJavascript(
+                            "try{if(window.__meSyncOrientation)window.__meSyncOrientation();}catch(_e){}",
+                            null
+                    ));
+                }
                 return WindowInsets.CONSUMED;
+            });
+        } else {
+            container.setOnApplyWindowInsetsListener((v, windowInsets) -> {
+                int left = windowInsets.getSystemWindowInsetLeft();
+                int top = windowInsets.getSystemWindowInsetTop();
+                int right = windowInsets.getSystemWindowInsetRight();
+                int bottom = windowInsets.getSystemWindowInsetBottom();
+                if (Build.VERSION.SDK_INT >= 28 && windowInsets.getDisplayCutout() != null) {
+                    android.view.DisplayCutout dc = windowInsets.getDisplayCutout();
+                    left = Math.max(left, dc.getSafeInsetLeft());
+                    top = Math.max(top, dc.getSafeInsetTop());
+                    right = Math.max(right, dc.getSafeInsetRight());
+                    bottom = Math.max(bottom, dc.getSafeInsetBottom());
+                }
+                v.setPadding(left, top, right, bottom);
+                return windowInsets.consumeSystemWindowInsets();
             });
         }
     }
@@ -211,7 +245,7 @@ public class MainActivity extends Activity {
         String defaultUa = s.getUserAgentString();
         if (defaultUa == null) defaultUa = "";
         String cleanUa = defaultUa.replace("; wv)", ")").replace(" wv ", " ");
-        s.setUserAgentString(cleanUa + " MalestheticAndroid/3.0");
+        s.setUserAgentString(cleanUa + " MalestheticAndroid/3.1");
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
@@ -575,6 +609,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        configureSystemBars();
+        if (rootLayout != null) {
+            rootLayout.requestApplyInsets();
+        }
         if (webView != null) {
             webView.onResume();
         }

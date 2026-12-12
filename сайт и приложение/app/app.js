@@ -7013,16 +7013,15 @@
 
     const vv = window.visualViewport;
     const winH = window.innerHeight || document.documentElement.clientHeight || 0;
-    baseFullHeight = Math.max(baseFullHeight, winH, vv ? Math.round(vv.height) : 0);
-
-    if (!vv) {
-      if (root) root.classList.remove('kbd-active');
-      return;
+    if (!isTextEntryFocused()) {
+      baseFullHeight = Math.max(baseFullHeight, winH, vv ? Math.round(vv.height) : 0);
+    } else if (!baseFullHeight) {
+      baseFullHeight = Math.max(winH, vv ? Math.round(vv.height) : 0);
     }
 
-    const vvH = Math.round(vv.height);
-    const vvTop = Math.max(0, Math.round(vv.offsetTop || 0));
-    const kbdNow = isTextEntryFocused() && (baseFullHeight - vvH > 120);
+    const vvH = vv && vv.height > 0 ? Math.round(vv.height) : winH;
+    const vvTop = vv ? Math.max(0, Math.round(vv.offsetTop || 0)) : 0;
+    const kbdNow = isTextEntryFocused() && baseFullHeight > 0 && (baseFullHeight - vvH > 110);
 
     if (kbdNow) {
       document.documentElement.style.setProperty('--club-vvh', vvH + 'px');
