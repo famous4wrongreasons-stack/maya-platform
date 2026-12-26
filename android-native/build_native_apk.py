@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Сборка нативного Android APK «Мужская Эстетика» (pro.malesthetic.twa v3.0.0)
-напрямую через Android SDK (aapt2 + javac + d8 + zipalign) без браузерной обёртки TWA/CustomTabs."""
+"""Build an unsigned native APK with AndroidX and Firebase via Gradle 8.14.3."""
 
 from __future__ import annotations
 
@@ -8,23 +7,13 @@ import os
 import shutil
 import struct
 import subprocess
-import zipfile
+import json
 import zlib
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parent
 SDK_DIR = Path.home() / "Library/Android/sdk"
-BUILD_TOOLS = SDK_DIR / "build-tools/36.1.0"
-ANDROID_JAR = SDK_DIR / "platforms/android-36/android.jar"
 JBR_HOME = Path("/Applications/Android Studio.app/Contents/jbr/Contents/Home")
-
-AAPT2 = BUILD_TOOLS / "aapt2"
-D8 = BUILD_TOOLS / "d8"
-ZIPALIGN = BUILD_TOOLS / "zipalign"
-JAVAC = JBR_HOME / "bin/javac"
-
-BUILD_OUT = Path("/tmp/malesthetic_native_v3_build")
-ALIGNED_APK = Path("/tmp/malesthetic_v3_aligned.apk")
 
 LIME = (0xDF, 0xFF, 0x00, 0xFF)
 INK = (0x07, 0x07, 0x0A, 0xFF)
@@ -168,87 +157,25 @@ def generate_icons() -> None:
 
 
 def main() -> None:
-    generate_icons()
-    if BUILD_OUT.exists():
-        shutil.rmtree(BUILD_OUT)
-    (BUILD_OUT / "compiled_res").mkdir(parents=True)
-    (BUILD_OUT / "gen").mkdir(parents=True)
-    (BUILD_OUT / "classes").mkdir(parents=True)
-    (BUILD_OUT / "dex").mkdir(parents=True)
-
+    config = PROJECT_DIR / "google-services.json"
+    if not config.is_file():
+        raise SystemExit("Download google-services.json from malesthetic-android-503759 into android-native/.")
+    settings = json.loads(config.read_text())
+    if settings["project_info"]["project_id"] != "malesthetic-android-503759":
+        raise SystemExit("Unexpected Firebase project")
     env = os.environ.copy()
-    env["JAVA_HOME"] = str(JBR_HOME)
-    env["PATH"] = f"{JBR_HOME / 'bin'}:{env.get('PATH', '')}"
-
-    # 1. aapt2 compile
-    res_zip = BUILD_OUT / "compiled_res.zip"
-    subprocess.run(
-        [str(AAPT2), "compile", "--dir", str(PROJECT_DIR / "res"), "-o", str(res_zip)],
-        check=True,
-        env=env,
-    )
-
-    # 2. aapt2 link
-    linked_apk = BUILD_OUT / "unaligned_no_dex.apk"
-    subprocess.run(
-        [
-            str(AAPT2),
-            "link",
-            "-I", str(ANDROID_JAR),
-            "--manifest", str(PROJECT_DIR / "AndroidManifest.xml"),
-            "--java", str(BUILD_OUT / "gen"),
-            "--min-sdk-version", "24",
-            "--target-sdk-version", "35",
-            "-o", str(linked_apk),
-            str(res_zip),
-        ],
-        check=True,
-        env=env,
-    )
-
-    # 3. javac
-    java_sources = list((PROJECT_DIR / "src").rglob("*.java")) + list((BUILD_OUT / "gen").rglob("*.java"))
-    subprocess.run(
-        [
-            str(JAVAC),
-            "-encoding", "UTF-8",
-            "--release", "11",
-            "-classpath", str(ANDROID_JAR),
-            "-d", str(BUILD_OUT / "classes"),
-            *[str(p) for p in java_sources],
-        ],
-        check=True,
-        env=env,
-    )
-
-    # 4. d8 -> classes.dex
-    class_files = [str(p) for p in (BUILD_OUT / "classes").rglob("*.class")]
-    subprocess.run(
-        [
-            str(D8),
-            "--min-api", "24",
-            "--lib", str(ANDROID_JAR),
-            "--output", str(BUILD_OUT / "dex"),
-            *class_files,
-        ],
-        check=True,
-        env=env,
-    )
-
-    # 5. Merge classes.dex into APK
-    unaligned_apk = BUILD_OUT / "unaligned_with_dex.apk"
-    shutil.copy2(linked_apk, unaligned_apk)
-    with zipfile.ZipFile(unaligned_apk, "a") as zf:
-        dex_info = zipfile.ZipInfo("classes.dex", date_time=(2026, 12, 12, 0, 0, 0))
-        dex_info.compress_type = zipfile.ZIP_DEFLATED
-        zf.writestr(dex_info, (BUILD_OUT / "dex/classes.dex").read_bytes())
-
-    # 6. zipalign
-    subprocess.run([str(ZIPALIGN), "-p", "-f", "4", str(unaligned_apk), str(ALIGNED_APK)], check=True, env=env)
-    badging = subprocess.check_output([str(AAPT2), "dump", "badging", str(ALIGNED_APK)], text=True, env=env)
-    for line in badging.splitlines()[:8]:
-        print(line)
-    print("Native APK built & aligned:", ALIGNED_APK, "size:", ALIGNED_APK.stat().st_size)
+    if SDK_DIR.is_dir():
+        env.setdefault("ANDROID_HOME", str(SDK_DIR))
+    if JBR_HOME.is_dir():
+        env.setdefault("JAVA_HOME", str(JBR_HOME))
+    cached = list((Path.home()/".gradle/wrapper/dists").glob("gradle-8.14.3-*/*/gradle-8.14.3/bin/gradle"))
+    gradle = env.get("GRADLE_BIN") or (str(cached[0]) if cached else shutil.which("gradle"))
+    if not gradle:
+        raise SystemExit("Set GRADLE_BIN to the path of Gradle 8.14.3.")
+    generate_icons()
+    subprocess.run([gradle, "--console=plain", "assembleRelease"], cwd=PROJECT_DIR, env=env, check=True)
+    apk = PROJECT_DIR / "build/outputs/apk/release/Malesthetic-release-unsigned.apk"
+    print("Unsigned release, use the existing signing certificate:", apk, apk.stat().st_size)
 
 
 if __name__ == "__main__":

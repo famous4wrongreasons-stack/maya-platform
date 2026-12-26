@@ -14,14 +14,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from datetime import date, datetime, time as dtime, timedelta
+from html import unescape
 import json
 import logging
 import os
 import re
 import secrets
 import sqlite3
+from threading import Lock
 import time
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
@@ -87,6 +90,9 @@ except ImportError:  # pragma: no cover — fallback для локального
 
 import business_rules
 import client_record_actions
+import club_insights as insights
+import master_maya
+from pathlib import Path
 import config
 import database
 import loyalty
@@ -208,7 +214,8 @@ async def club_options_handler(_request: web.Request) -> web.Response:
 async def _read_payload(request: web.Request) -> dict:
     data: dict[str, Any] = {}
     for k, v in request.query.items():
-        data[k] = v
+        if k not in ("unlock", "unlock_device", "unlock_ui", "unlock_grant", "finance_grant"):
+            data[k] = v
     if request.method in ("POST", "PUT", "PATCH"):
         try:
             body = await request.json()
@@ -297,6 +304,7 @@ def _synthetic_phone_chat_id(phone_hash: str) -> int:
 
 _PHONE_SEND_HITS: dict[str, list[float]] = {}
 _PHONE_CHECK_HITS: dict[str, list[float]] = {}
+_STAFF_PHONE_LOOKUPS: dict[str, list[float]] = {}
 
 
 def _club_rate_ok(bucket: dict[str, list[float]], key: str, limit: int, window_sec: float = 600.0) -> bool:
@@ -454,6 +462,8 @@ def resolve_club_identity(
     *,
     verify_init_data_fn: Callable[[str], dict | None] | None = None,
     yc: Any = None,
+    consent_reader=None,
+    consent_only=False,
 ) -> dict | None:
     """Устанавливает личность и роль строго на сервере (guest | master | owner)."""
     token = _extract_session_token(request, body)
@@ -514,6 +524,11 @@ def resolve_club_identity(
 
     client_row = database.get_client(chat_id)
     client_id = int(client_row["id"]) if client_row and client_row.get("id") else None
+    # Resolve only the authenticated subject before exposing cabinet data or matching staff in CRM.
+    consents = consent_reader(database, client_id) if consent_reader else None
+    if consents and (consent_only or not consents["ready"]):
+        return {"chat_id": chat_id, "client_id": client_id, "session_token": token,
+                "consents": consents, "role": "pending"}
     phone = (client_row.get("phone") or "").strip() if client_row else ""
     phone_hash = (client_row.get("phone_hash") or "") if client_row else ""
     if phone and not phone_hash:
@@ -611,6 +626,7 @@ def resolve_club_identity(
         "phone_masked": _mask_phone(phone),
         "email": sess_email,
         "consent_given": consent_given,
+        "consents": consents,
     }
 
 
@@ -727,7 +743,7 @@ def resolve_report_period(payload: dict, now_dt: datetime | None = None) -> dict
         label = "Текущий цикл (Чт–Ср)"
         payday = target["payday"]
     elif period == "prev_pay_cycle":
-        target = cycles["before_previous_cycle"] if cycles["is_thursday"] else cycles["previous_cycle"]
+        target = cycles["previous_cycle"]  # Последний закрытый цикл, включая день выплаты
         start_d = date.fromisoformat(target["start"])
         end_d = date.fromisoformat(target["end"])
         label = "Предыдущий цикл (Чт–Ср)"
@@ -851,8 +867,19 @@ def calculate_utilization_for_period(
     total_avail = 0
     total_busy = 0
 
+    sched_by_sid: dict[int, list] = {}
+    if len(staff_ids) > 1:
+        def _fetch_sched(s_id: int):
+            return s_id, yc.get_staff_schedule(int(s_id), start_iso, end_iso)
+        with ThreadPoolExecutor(max_workers=min(6, len(staff_ids))) as pool:
+            for s_id, rows in pool.map(_fetch_sched, staff_ids):
+                sched_by_sid[int(s_id)] = rows
+    else:
+        for sid in staff_ids:
+            sched_by_sid[int(sid)] = yc.get_staff_schedule(int(sid), start_iso, end_iso)
+
     for sid in staff_ids:
-        rows = yc.get_staff_schedule(int(sid), start_iso, end_iso)
+        rows = sched_by_sid.get(int(sid))
         if rows and isinstance(rows[0], dict) and rows[0].get("error"):
             raise CRMUnavailableError(str(rows[0]["error"]))
         avail_min = 0
@@ -950,7 +977,7 @@ def calculate_admin_period_salary(
     """Единая функция расчёта личной зарплаты администратора за период по рабочим сменам в YClients.
 
     - Отработанные смены (`shifts_worked`): все рабочие дни (`is_working` и непустые `slots`)
-      в диапазоне `[start_date, min(end_date, today_msk)]`.
+      с начала первого интервала смены по Москве. За один день учитывается один выход.
     - Запланированные смены за весь период (`shifts_scheduled`): все рабочие дни в `[start_date, end_date]`.
     - Выплата за смену (`shift_rate_rub`): фиксированная ставка за выход (по умолчанию 2 500 ₽).
     """
@@ -971,17 +998,27 @@ def calculate_admin_period_salary(
     shifts_scheduled = 0
     shifts_breakdown: list[dict] = []
 
-    for row in (rows or []):
-        if not isinstance(row, dict):
-            continue
+    if not isinstance(rows, list):
+        raise CRMUnavailableError("График администратора недоступен.")
+    days = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("error"):
+            raise CRMUnavailableError("Неполный график администратора.")
         d_str = str(row.get("date") or "")[:10]
-        if not (start_date <= d_str <= end_date):
+        if not (start_date <= d_str <= end_date) or not row.get("is_working"):
             continue
-        raw_slots = [sl for sl in (row.get("slots") or []) if isinstance(sl, dict) and sl.get("from") and sl.get("to")]
-        if not (row.get("is_working") and raw_slots):
-            continue
-        hours_str = f"{raw_slots[0]['from']}–{raw_slots[-1]['to']}"
-        is_worked = d_str <= today_iso
+        for slot in row.get("slots") or []:
+            try:
+                start_min = datetime.strptime(str(slot["from"])[:5], "%H:%M").strftime("%H:%M")
+                end_min = datetime.strptime(str(slot["to"])[:5], "%H:%M").strftime("%H:%M")
+            except (KeyError, TypeError, ValueError) as exc:
+                raise CRMUnavailableError("Не удалось проверить часы смены.") from exc
+            days.setdefault(d_str, []).append((start_min, end_min))
+    for d_str, times in sorted(days.items()):
+        first = min(begin for begin, _ in times)
+        last = max(end for _, end in times)
+        hours_str = f"{first}–{last}"
+        is_worked = d_str < today_iso or (d_str == today_iso and first <= cur.strftime("%H:%M"))
         shifts_scheduled += 1
         if is_worked:
             shifts_worked += 1
@@ -1014,12 +1051,24 @@ def calculate_admin_period_salary(
     }
 
 
+_FINANCE_RAW_CACHE: dict[tuple[int, str, str], tuple[float, list[dict], list[dict]]] = {}
+_FINANCE_CACHE_LOCK = Lock()
+_FINANCE_CACHE_TTL = 45.0
+
+
+def _clear_finance_raw_cache() -> None:
+    with _FINANCE_CACHE_LOCK:
+        _FINANCE_RAW_CACHE.clear()
+
+
 def calculate_period_finance(
     yc,
     start_iso: str,
     end_iso: str,
     *,
     now_dt: datetime | None = None,
+    prefetched_txs: list[dict] | None = None,
+    prefetched_recs: list[dict] | None = None,
 ) -> dict:
     """ЕДИНАЯ серверная функция расчёта выручки по оплаченным услугам после скидок и зарплат.
     Используется одновременно в `my_salary` (кабинет мастера) и `report` (кабинет владельца),
@@ -1032,13 +1081,33 @@ def calculate_period_finance(
     if start_iso > today_iso:
         txs: list[dict] = []
         recs: list[dict] = []
+    elif prefetched_txs is not None and prefetched_recs is not None:
+        txs = prefetched_txs
+        recs = prefetched_recs
     else:
         query_end = min(end_iso, today_iso)
-        try:
-            txs = yc.get_company_transactions(start_iso, query_end, raise_on_error=True)
-            recs = yc.get_company_records(start_iso, query_end, raise_on_error=True)
-        except Exception as exc:
-            raise CRMUnavailableError(str(exc)) from exc
+        cache_key = (id(yc), start_iso, query_end)
+        now_ts = time.monotonic()
+        hit = None
+        with _FINANCE_CACHE_LOCK:
+            entry = _FINANCE_RAW_CACHE.get(cache_key)
+            if entry and (now_ts - entry[0]) < _FINANCE_CACHE_TTL:
+                hit = (entry[1], entry[2])
+        if hit is not None:
+            txs, recs = hit
+        else:
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f_txs = pool.submit(yc.get_company_transactions, start_iso, query_end, raise_on_error=True)
+                    f_recs = pool.submit(yc.get_company_records, start_iso, query_end, raise_on_error=True)
+                    txs = f_txs.result()
+                    recs = f_recs.result()
+            except Exception as exc:
+                raise CRMUnavailableError(str(exc)) from exc
+            with _FINANCE_CACHE_LOCK:
+                if len(_FINANCE_RAW_CACHE) > 24:
+                    _FINANCE_RAW_CACHE.clear()
+                _FINANCE_RAW_CACHE[cache_key] = (time.monotonic(), txs, recs)
 
     rec_staff: dict[int, int] = {}
     for r in recs:
@@ -1062,8 +1131,12 @@ def calculate_period_finance(
         "loyalty_certificate": 0.0,
     }
 
+    # Payroll remains based on positive sales. Avoid quoting an owner's total
+    # when a refund or an uncertain payment needs reconciliation.
+    service_issue = ""
     for tx in txs:
         if not isinstance(tx, dict):
+            service_issue = "incomplete"
             continue
         tx_date = str(tx.get("date") or tx.get("datetime") or "")[:10]
         if tx_date and not (start_iso <= tx_date <= end_iso):
@@ -1074,7 +1147,15 @@ def calculate_period_finance(
         try:
             amount = float(tx.get("amount") or 0.0)
         except (TypeError, ValueError):
-            amount = 0.0
+            if item_type == "service":
+                service_issue = "incomplete"
+            continue
+        if item_type == "service":
+            if not tx_date or tx.get("amount") in (None, "") or not (-float("inf") < amount < float("inf")):
+                service_issue = "incomplete"
+                continue
+            if amount < 0:
+                service_issue = "refund"
         if amount <= 0:
             continue
 
@@ -1102,6 +1183,13 @@ def calculate_period_finance(
                 except (TypeError, ValueError):
                     sid_resolved = None
 
+            if tx.get("record_id"):
+                try:
+                    record_master = rec_staff.get(int(tx["record_id"]))
+                except (ValueError, TypeError):
+                    record_master = None
+                if record_master and sid_resolved and record_master != sid_resolved:
+                    service_issue = "incomplete"
             if sid_resolved is not None and sid_resolved in CLUB_MASTER_BY_ID:
                 service_gross_by_staff[sid_resolved] = service_gross_by_staff.get(sid_resolved, 0.0) + amount
             else:
@@ -1157,7 +1245,36 @@ def calculate_period_finance(
         "hired_gross_total": hired_gross_total,
         "hired_salary_total": hired_salary_total,
         "records_in_window": recs,
+        "txs_in_window": txs,
+        "service_issue": service_issue,
     }
+
+
+def owner_income(fin: dict, admins: list, today_iso: str) -> dict:
+    """Owner-only breakdown of service payments after team accruals (RUB)."""
+    through = min(today_iso, fin["end"])
+    if through < fin["start"]:
+        return {"status": "future"}
+    issue = fin.get("service_issue")
+    if issue:
+        return {"status": issue}
+    if fin["unassigned_service_gross"]:
+        return {"status": "unassigned"}
+    owner = fin.get("owner_personal")
+    if (not owner or not owner.get("is_owner") or owner["staff_id"] != business_rules.OWNER_STAFF_ID
+            or owner["percent"] != 100 or owner["salary"] != owner["gross"]):
+        return {"status": "incomplete"}
+    own = owner["gross"]
+    team = fin["hired_gross_total"]
+    if own + team != fin["service_revenue"]:
+        return {"status": "incomplete"}
+    if len({row["staff_id"] for row in admins}) != len(admins):
+        return {"status": "admins"}
+    # The owner's work is already in service_revenue. Payout confirmations
+    # settle accruals and must not reduce earnings a second time.
+    remainder = team - fin["hired_salary_total"] - sum(row["salary"] for row in admins)
+    return {"status": "ok", "through": through, "own": own, "from_team": remainder,
+            "total": own + remainder}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1226,6 +1343,62 @@ def derive_vapid_public_key_b64url(private_key_raw: str) -> str:
         return ""
 
 
+_VISIT_ATMOSPHERE_VALUES = ("normal", "quiet", "talk")
+_VISIT_ATMOSPHERE_TAG_RE = re.compile(
+    r"\s*\[Атмосфера:\s*(в тишине|открыт к беседе|по настроению)\]\s*",
+    re.IGNORECASE,
+)
+
+
+def parse_visit_atmosphere_comment(comment: Any) -> str:
+    m = _VISIT_ATMOSPHERE_TAG_RE.search(str(comment or ""))
+    if not m:
+        return ""
+    raw = m.group(1).strip().lower()
+    if raw == "в тишине":
+        return "quiet"
+    if raw == "открыт к беседе":
+        return "talk"
+    if raw == "по настроению":
+        return "normal"
+    return ""
+
+
+def apply_visit_atmosphere_comment(comment: Any, atmosphere: str) -> str:
+    stripped = _VISIT_ATMOSPHERE_TAG_RE.sub(" ", str(comment or ""))
+    base = re.sub(r"[ \t]{2,}", " ", stripped).strip()
+    mood = str(atmosphere or "").strip().lower()
+    tag = ""
+    if mood == "quiet":
+        tag = "[Атмосфера: в тишине]"
+    elif mood == "talk":
+        tag = "[Атмосфера: открыт к беседе]"
+    if tag and base:
+        return f"{tag} {base}"
+    return tag or base
+
+
+def resolve_record_atmosphere(rec: dict, db_map: dict[int, str] | None = None) -> str:
+    if not isinstance(rec, dict):
+        return "normal"
+    raw_id = rec.get("id") if rec.get("id") is not None else rec.get("record_id")
+    try:
+        rid = int(raw_id) if raw_id is not None else 0
+    except (TypeError, ValueError):
+        rid = 0
+    if rid > 0:
+        if db_map is not None:
+            if rid in db_map and db_map[rid] in _VISIT_ATMOSPHERE_VALUES:
+                return db_map[rid]
+        elif hasattr(database, "get_visit_atmosphere"):
+            with contextlib.suppress(Exception):
+                stored = database.get_visit_atmosphere(rid, company_id=CLUB_COMPANY_ID)
+                if stored in _VISIT_ATMOSPHERE_VALUES:
+                    return stored
+    parsed = parse_visit_atmosphere_comment(rec.get("comment") or "")
+    return parsed if parsed in _VISIT_ATMOSPHERE_VALUES else "normal"
+
+
 def summarize_client_records(records: list[dict], *, now_dt: datetime | None = None) -> dict:
     """Формирует предстоящие визиты, полную историю (от новых к старым) и счётчик
     завершённых визитов.
@@ -1242,6 +1415,20 @@ def summarize_client_records(records: list[dict], *, now_dt: datetime | None = N
         key=lambda r: str(r.get("datetime") or r.get("date") or ""),
         reverse=True,
     )
+    db_atmo_map: dict[int, str] = {}
+    if hasattr(database, "get_visit_atmospheres"):
+        with contextlib.suppress(Exception):
+            db_atmo_map = database.get_visit_atmospheres(
+                [r.get("id") for r in sorted_recs if r.get("id") is not None],
+                company_id=CLUB_COMPANY_ID,
+            )
+    db_addons_map: dict[int, set[int]] = {}
+    if hasattr(database, "get_repeat_visit_addons_map"):
+        with contextlib.suppress(Exception):
+            db_addons_map = database.get_repeat_visit_addons_map(
+                [r.get("id") for r in sorted_recs if r.get("id") is not None],
+                company_id=CLUB_COMPANY_ID,
+            )
 
     for rec in sorted_recs:
         dt_msk = _parse_record_msk(rec)
@@ -1302,6 +1489,21 @@ def summarize_client_records(records: list[dict], *, now_dt: datetime | None = N
         except (TypeError, ValueError):
             dur_sec = 3600
 
+        try:
+            rec_id_int = int(rec.get("id") or 0)
+        except (TypeError, ValueError):
+            rec_id_int = 0
+        addon_set = db_addons_map.get(rec_id_int) or set()
+        repeat_services_out = [
+            s for s in services_out
+            if s.get("id") is None or int(s["id"]) not in addon_set
+        ]
+        if not repeat_services_out:
+            repeat_services_out = services_out
+        repeat_service_ids = [
+            int(s["id"]) for s in repeat_services_out if s.get("id") is not None
+        ]
+
         item = {
             "record_id": rec.get("id"),
             "datetime": dt_msk.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1316,12 +1518,16 @@ def summarize_client_records(records: list[dict], *, now_dt: datetime | None = N
             "master_initials": master_meta["initials"] if master_meta else master_name[:2].upper(),
             "services": services_out,
             "service_ids": service_ids,
+            "repeat_services": repeat_services_out,
+            "repeat_service_ids": repeat_service_ids,
+            "one_time_addon_ids": sorted(addon_set),
             "total_cost": total_cost,
             "status": (
                 "cancelled" if is_cancelled
                 else ("upcoming" if is_future else ("completed" if is_attended else "past"))
             ),
-            "can_repeat": bool(sid_int in CLUB_MASTER_BY_ID and service_ids),
+            "atmosphere": resolve_record_atmosphere(rec, db_atmo_map),
+            "can_repeat": bool(sid_int in CLUB_MASTER_BY_ID and repeat_service_ids),
         }
 
         if is_future and not is_cancelled:
@@ -1343,12 +1549,47 @@ def summarize_client_records(records: list[dict], *, now_dt: datetime | None = N
     }
 
 
+def _booking_name_for_phone(yc, phone: str) -> str:
+    """Return a single unambiguous name for a validated full number, never partial matches."""
+    for query in (phone[1:], phone):
+        data = yc._post(f"company/{CLUB_COMPANY_ID}/clients/search", {
+            "fields": ["id", "name", "phone"],
+            "filters": [{"type": "quick_search", "state": {"value": query}}],
+            "page": 1, "page_size": 20,
+        })
+        if data.get("success") is False or not isinstance(data.get("data"), list):
+            raise ValueError("Client search unavailable")
+        matches = [row for row in data["data"] if isinstance(row, dict)
+                   and _normalize_phone_digits(row.get("phone")) == phone]
+        if not matches:
+            continue
+        if len(matches) != 1 or len(data["data"]) == 20:
+            return ""
+        card = matches[0]
+        name = " ".join(str(card.get("name") or "").split())
+        if len(name) < 2 or not card.get("id"):
+            return ""
+        return name[:80]
+    return ""
+
+
+_CLIENT_CARDS_CACHE: dict[tuple[int, str], tuple[float, int, dict, list[int]]] = {}
+_CLIENT_CARDS_LOCK = Lock()
+_CLIENT_CARDS_TTL = 300.0
+
+
 def _resolve_yc_client_cards(yc, phone: str) -> tuple[int | None, dict | None, list[int]]:
     """Находит все карточки гостя в YClients филиала 503759 по последним 10 цифрам телефона
     (включая возможные дубли карточек с форматами 8... / +7...)."""
     pkey = _phone_key(phone)
     if not pkey:
         return None, None, []
+    cache_key = (id(yc), pkey)
+    now_ts = time.monotonic()
+    with _CLIENT_CARDS_LOCK:
+        hit = _CLIENT_CARDS_CACHE.get(cache_key)
+        if hit and (now_ts - hit[0]) < _CLIENT_CARDS_TTL:
+            return hit[1], hit[2], list(hit[3])
     cards: list[dict] = []
     if hasattr(yc, "find_all_clients_by_phone"):
         raw_cards = yc.find_all_clients_by_phone(phone) or []
@@ -1356,7 +1597,7 @@ def _resolve_yc_client_cards(yc, phone: str) -> tuple[int | None, dict | None, l
             if isinstance(c, dict) and c.get("id"):
                 if _phone_key(c.get("phone") or phone) == pkey or not c.get("phone"):
                     cards.append(c)
-    if not cards:
+    elif hasattr(yc, "find_client_by_phone"):
         found = yc.find_client_by_phone(phone)
         if isinstance(found, dict) and found.get("id"):
             if _phone_key(found.get("phone") or phone) == pkey or not found.get("phone"):
@@ -1374,6 +1615,10 @@ def _resolve_yc_client_cards(yc, phone: str) -> tuple[int | None, dict | None, l
         cid = int(c["id"])
         if cid not in all_ids:
             all_ids.append(cid)
+    with _CLIENT_CARDS_LOCK:
+        if len(_CLIENT_CARDS_CACHE) > 512:
+            _CLIENT_CARDS_CACHE.clear()
+        _CLIENT_CARDS_CACHE[cache_key] = (time.monotonic(), int(primary["id"]), primary, list(all_ids))
     return int(primary["id"]), primary, all_ids
 
 
@@ -1392,8 +1637,14 @@ def _fetch_merged_client_records(
     """Собирает и дедуплицирует записи по всем карточкам одного телефона в YClients."""
     merged: list[dict] = []
     seen_rids: set[int] = set()
-    for cid in client_ids:
-        recs = yc.get_all_client_records(int(cid), max_pages, raise_on_error) or []
+    if len(client_ids) > 1:
+        def _load_one(cid_val: int):
+            return yc.get_all_client_records(int(cid_val), max_pages, raise_on_error) or []
+        with ThreadPoolExecutor(max_workers=min(4, len(client_ids))) as pool:
+            batches = list(pool.map(_load_one, client_ids))
+    else:
+        batches = [yc.get_all_client_records(int(cid), max_pages, raise_on_error) or [] for cid in client_ids]
+    for recs in batches:
         for r in recs:
             if not isinstance(r, dict):
                 continue
@@ -1416,6 +1667,110 @@ def _fetch_merged_client_records(
 #  Фабрика и регистрация HTTP-обработчиков /api/club/*
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _club_rows(response: dict) -> list:
+    if not response.get("success") or not isinstance(response.get("data"), list):
+        raise CRMUnavailableError()
+    return response["data"]
+
+
+def _master_ratings(yc) -> dict:
+    """Ориентируемся на рейтинг и видимость в форме онлайн-записи."""
+    ratings = {}
+    for row in _club_rows(yc._get(f"book_staff/{CLUB_COMPANY_ID}")):
+        sid = int(row["id"])
+        if (sid not in CLUB_MASTER_BY_ID or not int(row.get("show_rating") or 0)
+                or int(row.get("hidden") or 0) or int(row.get("fired") or 0)):
+            continue
+        rating = float(row.get("rating") or 0)
+        count = max(0, int(row.get("comments_count") or 0))
+        ratings[sid] = {"rating": rating if 0 < rating <= 5 else None, "ratings_count": count}
+    return ratings
+
+
+def _master_reviews(yc, staff_id: int, count: int) -> list:
+    """Только текстовые отзывы выбранного мастера. Не кэшируем исходные данные гостей."""
+    reviews = []
+    seen = set()
+    batch = 100
+    for start in range(0, count, batch):
+        rows = _club_rows(yc._get(f"comments/{CLUB_COMPANY_ID}/", {
+            "staff_id": staff_id, "page": start // batch + 1, "count": batch,
+        }))
+        for row in rows:
+            if (str(row.get("salon_id")) != str(CLUB_COMPANY_ID)
+                    or str(row.get("master_id")) != str(staff_id) or str(row.get("type")) != "1"
+                    or any(str(row.get(k, 1)).lower() not in ("1", "true")
+                           for k in ("is_public", "is_published", "is_visible"))
+                    or str(row.get("is_deleted", 0)).lower() not in ("0", "false")):
+                continue
+            review_id = row.get("id")
+            if not review_id or review_id in seen:
+                continue
+            seen.add(review_id)
+            text = unescape(str(row.get("text") or "")).strip()
+            if not text:
+                continue
+            text = re.sub(r"(?i)\b[\w.+-]+@[\w.-]+\.\w+\b|(?<!\w)@[\w.]+", "[контакт скрыт]", text)
+            text = re.sub(r"\+?\d(?:[\s().-]*\d){9,}", "[телефон скрыт]", text)
+            raw_date = str(row.get("date") or "")
+            if raw_date.isdigit() and len(raw_date) <= 10:
+                raw_date = datetime.fromtimestamp(int(raw_date), MOSCOW_TZ).date().isoformat()
+            score = str(row.get("rating"))
+            reviews.append({
+                "date": raw_date[:10] if _DATE_RE.fullmatch(raw_date[:10]) else "",
+                "rating": int(score) if score in ("1", "2", "3", "4", "5") else None,
+                "text": text,
+            })
+        if len(rows) < batch:
+            break
+    return sorted(reviews, key=lambda item: item["date"], reverse=True)
+
+
+
+# The website signs only verified YCLIENTS receipts. No contact details, ad
+# platform credentials or guest session tokens are accepted on this route.
+_SITE_VERIFY_KEY = bytes.fromhex("b47667f43391e71668e0ad1a4101bec7df93df6130bfb380a2636011a45d6d89")
+
+def _site_receipt(data, now):
+    if not isinstance(data,dict) or set(data)!={"receipt","signature"}:
+        return None
+    receipt,signature=data["receipt"],data["signature"]
+    if not isinstance(receipt,str) or not isinstance(signature,str):
+        return None
+    if not re.fullmatch(r's1:503759:(vk|direct):[1-9][0-9]{0,18}:[1-9][0-9]{0,18}:[0-9]{4}-[0-9]{2}-[0-9]{2}:[0-9]{10}',receipt):
+        return None
+    if not re.fullmatch('[0-9a-f]{128}',signature):
+        return None
+    _,_,source,ad,record,day,stamp=receipt.split(':')
+    if abs(now-int(stamp))>300:
+        return None
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        Ed25519PublicKey.from_public_bytes(_SITE_VERIFY_KEY).verify(bytes.fromhex(signature),receipt.encode('ascii'))
+        date.fromisoformat(day)
+    except Exception:
+        return None
+    return source,record,day,ad,'site'
+
+
+async def _ad_receipt_handler(request):
+    if request.content_length is None or request.content_length>512 or request.content_type!='application/json':
+        return _json_response({'ok':False},status=400)
+    try:
+        data=await request.json()
+    except Exception:
+        return _json_response({'ok':False},status=400)
+    proof=_site_receipt(data,time.time())
+    if not proof:
+        return _json_response({'ok':False},status=403)
+    try:
+        import ad_performance
+        ok=await asyncio.to_thread(ad_performance.remember_source,*proof)
+    except Exception:
+        ok=False
+    return _json_response({'ok':bool(ok)},status=200 if ok else 503)
+
+
 def register_club_routes(
     web_app: web.Application,
     *,
@@ -1426,6 +1781,8 @@ def register_club_routes(
     delete_push_fn: Callable[[str], Any] | None = None,
     push_db_fn: Callable[[], sqlite3.Connection] | None = None,
     send_push_fn: Callable[..., Any] | None = None,
+    send_admin_push_fn: Callable[..., Any] | None = None,
+    client_push_fn: Callable[..., Any] | None = None,
     on_record_event_fn: Callable[..., Any] | None = None,
     get_payment_poller_fn: Callable[[], Any] | None = None,
     get_sub_poller_fn: Callable[[], Any] | None = None,
@@ -1445,8 +1802,59 @@ def register_club_routes(
                 seed_only=True,
             )
 
-    def _resolve_ident(request: web.Request, body: dict) -> dict | None:
-        return resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn, yc=yc)
+    import club_security as guard
+    guard.install(database)
+    import app_consent as consent
+    consent.install(database)
+    import haircut_reminders as haircuts
+    haircuts.install(database)
+    import app_unlock as unlock
+    unlock.install(database)
+    import gift_shop as gifts
+    gifts.install()
+    import owner_growth as growth
+    growth.install()
+    import maya_offers as offers
+    web_app.router.add_post("/api/maya-answer",offers.hook)
+    import max_login
+    max_gate = max_login.MaxLogin(max_login.settings(), _json_response)
+    max_starts = {}
+    if max_gate.config:
+        web_app.router.add_post("/api/maya-max-login", max_gate.hook)
+    if hasattr(web_app, "cleanup_ctx"):
+        web_app.cleanup_ctx.append(gifts.lifetime)
+        if client_push_fn:
+            web_app.cleanup_ctx.append(haircuts.lifetime(database, yc, push_db_fn, client_push_fn, now_fn))
+
+    async def _owner_alert():
+        if not send_push_fn or not push_db_fn:
+            return
+        try:
+            sid = business_rules.OWNER_STAFF_ID
+            endpoints = await asyncio.to_thread(master_maya._eligible, push_db_fn, sid)
+            for endpoint in endpoints:
+                await send_push_fn({"staff_id": sid}, title="Безопасность · Мужская Эстетика",
+                    body="Новый вход сотрудника. Проверьте устройства в кабинете.",
+                    tag="me-access", url="/app/?tab=security", data={"event":"security.login"},
+                    only_endpoint=endpoint)
+        except Exception:
+            logger.warning("Security notification unavailable")
+
+    def _resolve_ident(request: web.Request, body: dict, *, entry=False, push_ticket=False) -> dict | None:
+        ident = resolve_club_identity(request, body, verify_init_data_fn=verify_init_data_fn,
+                                      yc=yc, consent_reader=consent.status,
+                                      consent_only=entry and ("decision" in body or body.get("only_consents") is True))
+        if ident and ident["role"] == "pending" and not entry:
+            raise consent.Pending
+        if ident and ident.get("role") in guard.STAFF:
+            status = guard.observe(database, ident, body.get("device_class") or request.headers.get("User-Agent", ""))
+            if status == "blocked":
+                return None
+            if status == "login":
+                asyncio.create_task(_owner_alert())
+        if ident and not entry and not push_ticket:
+            unlock.require(database, ident, body)
+        return ident
 
     def _fire_record_event(kind: str, record_id: Any, snapshot: dict | None = None) -> None:
         if not on_record_event_fn or not record_id:
@@ -1472,6 +1880,8 @@ def register_club_routes(
             pass
 
     def _unbind_push(endpoint: str = "", session_token: str = ""):
+        if endpoint.startswith("fcm:"):
+            endpoint = ""
         if endpoint and delete_push_fn:
             try:
                 delete_push_fn(endpoint)
@@ -1514,6 +1924,13 @@ def register_club_routes(
             or getattr(request, "remote", "")
             or "local"
         )
+
+        if mode == "max_status":
+            return _json_response({"ok": True, "max_enabled": bool(max_gate.config)})
+        if mode == "max_start":
+            if not _club_rate_ok(max_starts, client_ip, 30, 60):
+                return _json_response({"ok": False, "error": "rate_limited"}, 429)
+            return max_gate.start(body)
 
         # ── Прямой вход / подтверждение по номеру телефона и SMS-коду YClients ──
         if mode == "phone_start":
@@ -1567,21 +1984,17 @@ def register_club_routes(
                 msg = "Неверный код подтверждения. Проверьте цифры и попробуйте снова." if ver_err == "wrong_code" else "Не удалось проверить код. Повторите попытку."
                 return _json_response({"ok": False, "error": ver_err or "wrong_code", "message": msg}, status=400)
 
-            yc_card_name = ""
-            try:
-                _, yc_card, _ = await asyncio.to_thread(_resolve_yc_client_cards, yc, norm)
-                yc_card_name = str((yc_card or {}).get("name") or "").strip()
-            except Exception:
-                yc_card_name = ""
-
             if mode == "phone_link" and ident_existing:
+                try:
+                    _, yc_card, _ = await asyncio.to_thread(_resolve_yc_client_cards, yc, norm)
+                    yc_card_name = str((yc_card or {}).get("name") or "").strip()
+                except Exception:
+                    yc_card_name = ""
                 target_chat_id = int(ident_existing["chat_id"])
                 cid = ident_existing["client_id"] or database.get_or_create_client(target_chat_id)
                 cur_client = database.get_client(target_chat_id) or {}
                 final_name = cur_client.get("name") or yc_card_name or yc_auth_name or ident_existing["display_name"]
                 database.update_client(cid, name=final_name or None, phone=norm)
-                if not database.has_valid_consent(cid):
-                    database.save_consent(cid, True, source="club_phone_link")
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(loyalty.lazy_backfill_for_client, cid, norm)
                 return _json_response({
@@ -1604,12 +2017,9 @@ def register_club_routes(
 
             cid = database.get_or_create_client(target_chat_id)
             cur_client = database.get_client(target_chat_id) or {}
-            final_name = yc_card_name or cur_client.get("name") or yc_auth_name or "Гость"
+            # The profile and loyalty history are fetched on /me and /card after entry.
+            final_name = cur_client.get("name") or yc_auth_name or "Гость"
             database.update_client(cid, name=final_name, phone=norm)
-            if not database.has_valid_consent(cid):
-                database.save_consent(cid, True, source="club_phone_login")
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(loyalty.lazy_backfill_for_client, cid, norm)
 
             is_staff = bool(
                 target_chat_id in _founder_ids()
@@ -1800,6 +2210,8 @@ def register_club_routes(
         nonce = str(body.get("nonce") or "").strip()
         if not _NONCE_RE.fullmatch(nonce):
             return _json_response({"ok": False, "status": "expired", "error": "bad_nonce"}, status=400)
+        if nonce.startswith("mx_"):
+            return await max_gate.poll(nonce, body)
         res = database.applogin_poll(nonce)
         if res.get("status") == "ready":
             return _json_response({
@@ -1817,19 +2229,54 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = _resolve_ident(request, body)
+        ident = _resolve_ident(request, body, entry=True)
         if not ident:
             return _json_response(
                 {"ok": False, "error": "unauthorized", "message": "Сессия истекла. Войдите снова."},
                 status=401,
             )
-        if body.get("accept_pdn") is True:
-            cid = ident["client_id"] or database.get_or_create_client(ident["chat_id"])
-            database.save_consent(cid, True, source="club_pwa")
-            if body.get("accept_marketing") is not None:
-                database.set_marketing_consent(cid, bool(body.get("accept_marketing")))
-            ident["client_id"] = cid
-            ident["consent_given"] = True
+        if "accept_pdn" in body or "accept_marketing" in body:
+            return _json_response({"ok": False, "error": "app_update_required",
+                "message": "Обновите страницу приложения для выбора согласий."}, status=428)
+        if "unlock" in body:
+            if (request.method != "POST" or "unlock" in request.query or "decision" in body or
+                    "only_consents" in body or not ident["consents"]["ready"]):
+                return _json_response({"ok": False, "error": "invalid_operation"}, status=400)
+            try:
+                out = unlock.operate(database, ident, body)
+            except unlock.Invalid:
+                return _json_response({"ok": False, "error": "unlock_invalid",
+                    "message": "Подтверждение недействительно. Повторите попытку."}, status=409)
+            return _json_response({"ok": True, **out})
+        if "decision" in body:
+            if ident["consents"]["ready"]:
+                unlock.require(database, ident, body)
+            if request.method != "POST" or "decision" in request.query:
+                return _json_response({"ok": False, "error": "method"}, status=405)
+            try:
+                revoked_sessions = []
+                result = consent.decide(database, ident, body["decision"], revoked_sessions=revoked_sessions, entry=body.get("consent_entry","profile"))
+            except consent.Invalid:
+                return _json_response({"ok": False, "error": "invalid_consent",
+                    "message": "Решение или условия изменились. Проверьте их ещё раз."}, status=409)
+            for revoked in revoked_sessions:
+                _cancel_android_tickets(revoked)
+                _unbind_push(session_token=revoked)
+            return _json_response({"ok": True, "consents": result})
+        if not ident["consents"]["ready"]:
+            if body.get("consent_ui") != 1:
+                return _json_response({"ok": False, "error": "consent_required",
+                    "message": "Закройте и откройте приложение, чтобы выбрать согласия."}, status=428)
+            return _json_response({"ok": True, "consents": ident["consents"]})
+        if body.get("only_consents") is True:
+            return _json_response({"ok": True, "consents": ident["consents"]})
+
+        lock = unlock.inspect(database, ident, body)
+        if lock["locked"]:
+            if body.get("unlock_ui") != 1:
+                return _json_response({"ok": False, "error": "unlock_required",
+                    "message": "Закройте и заново откройте приложение для защищённого входа."}, status=423)
+            return _json_response({"ok": True, "consents": ident["consents"], "device_lock":lock})
 
         # Для мастеров и руководителя автоматически подтягиваем номер из карточки сотрудника YClients, если в БД его ещё нет
         if ident["role"] in ("master", "owner") and not ident["phone_linked"] and ident["staff_id"]:
@@ -1846,8 +2293,10 @@ def register_club_routes(
         yc_client_ids: list[int] = []
         if ident["phone_linked"]:
             try:
-                yc_client_id, yc_card, yc_client_ids = await asyncio.to_thread(
-                    _resolve_yc_client_cards, yc, ident["phone"]
+                _me_timeout = 1.5 if ident["role"] in ("owner", "master", "admin") else 3.0
+                yc_client_id, yc_card, yc_client_ids = await asyncio.wait_for(
+                    asyncio.to_thread(_resolve_yc_client_cards, yc, ident["phone"]),
+                    timeout=_me_timeout,
                 )
                 yc_name = str((yc_card or {}).get("name") or "").strip()
                 if yc_name and ident["role"] == "guest":
@@ -1872,6 +2321,15 @@ def register_club_routes(
             "yc_client_id": yc_client_id,
             "yc_cards_matched": len(yc_client_ids),
             "consent_given": ident["consent_given"],
+            "consents": ident["consents"],
+            "device_lock": lock,
+            "visit_offer": offers.pass_info(ident,now_fn().astimezone(MOSCOW_TZ)) if ident["role"]=="guest" else None,
+            "haircutReminder": haircuts.profile(database, ident["client_id"], now_fn().astimezone(MOSCOW_TZ))
+                               if ident["role"] == "guest" else None,
+            "invitation": growth.inbox(ident,now_fn().astimezone(MOSCOW_TZ)) if ident["role"]=="guest" else None,
+            "released": growth.overview() if ident["role"]=="owner" and master_maya.is_stas(ident["chat_id"]) else 0,
+            "maya_work": ident["role"] == "owner" and master_maya.is_stas(ident["chat_id"]),
+            "security_access": bool(ident["role"] == "owner" and ident["session_token"] and master_maya.is_stas(ident["chat_id"])),
             "link_phone_url": f"https://t.me/{BOT_USERNAME}?start=linkphone",
             "link_phone_tg": f"tg://resolve?domain={BOT_USERNAME}&start=linkphone",
             "salon": {
@@ -1891,33 +2349,65 @@ def register_club_routes(
         token = _extract_session_token(request, body)
         endpoint = str(body.get("endpoint") or "").strip()
         if token:
+            _cancel_android_tickets(token)
             database.revoke_web_session(token)
-        if endpoint or token:
-            _unbind_push(endpoint=endpoint, session_token=token)
+            _unbind_push(session_token=token)
         return _json_response({"ok": True, "logged_out": True})
 
     # ─── 2. ЗАПИСЬ ГОСТЯ (masters, services, dates, slots, book, move, cancel) ─
 
+    # Один снимок рейтингов и по одному списку на мастера. Только в памяти этого филиала.
+    review_cache = {}
+    review_locks = {k: asyncio.Lock() for k in (0, *CLUB_MASTER_IDS)}
+
+    async def cached_reviews(key, fetch, *args):
+        async with review_locks[key]:
+            expires, params, value = review_cache.get(key, (0, (), None))
+            if expires <= time.monotonic() or params != args:
+                value = await asyncio.to_thread(fetch, yc, *args)
+                review_cache[key] = (time.monotonic() + 300, args, value)
+            return value
+
     async def masters_handler(request: web.Request) -> web.Response:
         body = await _read_payload(request)
         b_err = _verify_branch(yc, body)
-        if b_err:
+        if b_err is not None:
             return b_err
         ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
-        live_by_id: dict[int, dict] = {}
+        with_reviews = "reviews_staff_id" in body
+        if with_reviews:
+            try:
+                sid = int(str(body["reviews_staff_id"]))
+                page = int(str(body.get("page", 1)))
+            except ValueError:
+                sid = page = 0
+            if sid not in CLUB_MASTER_BY_ID or page < 1 or page > 10000:
+                return _json_response({"ok": False, "error": "invalid_reviews_request"}, status=400)
+
         try:
-            live = await asyncio.to_thread(yc.get_masters)
-            for row in (live or []):
-                if isinstance(row, dict) and row.get("id") in CLUB_MASTER_BY_ID:
-                    live_by_id[int(row["id"])] = row
+            # Не задерживаем каталог на весь сетевой таймаут при сбое YCLIENTS.
+            ratings = await asyncio.wait_for(cached_reviews(0, _master_ratings), timeout=2.5)
+            if with_reviews:
+                if sid not in ratings:
+                    return _json_response({"ok": False, "error": "reviews_hidden"}, status=404)
+                profile = ratings[sid]
+                items = await cached_reviews(sid, _master_reviews, sid, profile["ratings_count"])
+                size = 10
+                start = (page - 1) * size
+                return _json_response({
+                    "ok": True, "staff_id": sid, **profile, "total": len(items),
+                    "reviews": items[start:start + size], "has_more": start + size < len(items),
+                })
         except Exception as exc:
-            logger.warning("masters live fetch warning: %s", exc)
+            logger.warning("YClients master reviews unavailable: %s", type(exc).__name__)
+            if with_reviews:
+                return _json_response({"ok": False, "error": "reviews_unavailable"}, status=502)
+            ratings = None  # Каталог и запись работают независимо от отзывов.
 
         masters_out = []
         for m in CLUB_MASTERS_CATALOG:
-            lv = live_by_id.get(m["id"]) or {}
             masters_out.append({
                 "id": m["id"],
                 "slug": m["slug"],
@@ -1925,7 +2415,9 @@ def register_club_routes(
                 "rank": m["rank"],
                 "tier": m["tier"],
                 "initials": m["initials"],
-                "photo": m["photo"] or lv.get("avatar") or "",
+                "photo": m["photo"],
+                "reviews_enabled": ratings is None or m["id"] in ratings,
+                **((ratings or {}).get(m["id"], {})),
             })
         return _json_response({"ok": True, "company_id": CLUB_COMPANY_ID, "masters": masters_out})
 
@@ -1987,10 +2479,30 @@ def register_club_routes(
             })
         return _json_response({"ok": True, "staff_id": staff_id, "services": services_out})
 
-    def _fetch_available_dates_sync(staff_id: int, service_ids: list[int], today_d: date) -> list[str]:
+    def _fetch_available_dates_sync(staff_id: int, service_ids: list[int], today_d: date) -> tuple[list[str], list[str]]:
         date_from = today_d.isoformat()
         date_to = (today_d + timedelta(days=30)).isoformat()
-        sched_rows = yc.get_staff_schedule(staff_id, date_from, date_to)
+
+        def _get_book_dates():
+            try:
+                params: list[tuple[str, Any]] = [
+                    ("staff_id", staff_id),
+                    ("date_from", date_from),
+                    ("date_to", date_to),
+                    ("with_seances", 1),
+                ]
+                for sid in service_ids:
+                    params.append(("service_ids[]", sid))
+                return yc._get(f"book_dates/{yc.company_id}", params)
+            except Exception:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_sched = pool.submit(yc.get_staff_schedule, staff_id, date_from, date_to)
+            f_bd = pool.submit(_get_book_dates)
+            sched_rows = f_sched.result()
+            resp = f_bd.result()
+
         if sched_rows and isinstance(sched_rows[0], dict) and sched_rows[0].get("error"):
             raise CRMUnavailableError(str(sched_rows[0]["error"]))
         working_dates = {
@@ -1998,30 +2510,19 @@ def register_club_routes(
             for r in (sched_rows or [])
             if isinstance(r, dict) and r.get("is_working") and (r.get("slots") or [])
         }
-        # Дополнительно запрашиваем book_dates YClients с учётом длительности выбранных услуг
+        # Дополнительно учитываем book_dates YClients с длительностью выбранных услуг
         book_dates: list[str] = []
-        try:
-            params: list[tuple[str, Any]] = [
-                ("staff_id", staff_id),
-                ("date_from", date_from),
-                ("date_to", date_to),
-                ("with_seances", 1),
-            ]
-            for sid in service_ids:
-                params.append(("service_ids[]", sid))
-            resp = yc._get(f"book_dates/{yc.company_id}", params)
-            raw_bd = ((resp or {}).get("data") or {}).get("booking_dates") or []
-            for d in raw_bd:
-                ds = str(d)[:10]
-                if _DATE_RE.fullmatch(ds) and ds >= date_from:
-                    if not working_dates or ds in working_dates:
-                        book_dates.append(ds)
-        except Exception:
-            book_dates = []
+        raw_bd = ((resp or {}).get("data") or {}).get("booking_dates") or []
+        for d in raw_bd:
+            ds = str(d)[:10]
+            if _DATE_RE.fullmatch(ds) and ds >= date_from:
+                if not working_dates or ds in working_dates:
+                    book_dates.append(ds)
 
         candidates = sorted(set(book_dates) if book_dates else (d for d in working_dates if d >= date_from))
-        # Убеждаемся, что первая открываемая дата реально имеет свободные слоты
+        # Убеждаемся, что первая открываемая дата реально имеет свободные слоты, и возвращаем их сразу (без повторного запроса)
         verified: list[str] = []
+        first_slots: list[str] = []
         checked_first = False
         for ds in candidates:
             if not checked_first:
@@ -2033,8 +2534,9 @@ def register_club_routes(
                 if not slots:
                     continue
                 checked_first = True
+                first_slots = slots
             verified.append(ds)
-        return verified
+        return verified, first_slots
 
     def _filter_future_slots_sync(raw_slots: list[dict], date_str: str, cur_dt: datetime) -> list[str]:
         cur_msk = cur_dt.astimezone(MOSCOW_TZ)
@@ -2078,20 +2580,13 @@ def register_club_routes(
         service_ids = _parse_service_ids(body.get("service_ids") or body.get("service_id"))
         today_d = now_fn().astimezone(MOSCOW_TZ).date()
         try:
-            dates = await asyncio.to_thread(_fetch_available_dates_sync, staff_id, service_ids, today_d)
+            dates, first_slots = await asyncio.to_thread(_fetch_available_dates_sync, staff_id, service_ids, today_d)
         except CRMUnavailableError:
             return _json_response(
                 {"ok": False, "error": "crm_unavailable", "message": "Не удалось загрузить график мастера."},
                 status=502,
             )
-        first_slots: list[str] = []
         first_date = dates[0] if dates else None
-        if first_date:
-            try:
-                raw_sl = await asyncio.to_thread(yc.get_available_slots, staff_id, first_date, service_ids or None)
-                first_slots = _filter_future_slots_sync(raw_sl, first_date, now_fn())
-            except Exception:
-                first_slots = []
         return _json_response({
             "ok": True,
             "staff_id": staff_id,
@@ -2153,6 +2648,11 @@ def register_club_routes(
         service_ids = _parse_service_ids(body.get("service_ids") or body.get("service_id"))
         if not service_ids:
             return _json_response({"ok": False, "error": "bad_service", "message": "Выберите хотя бы одну услугу."}, status=400)
+        raw_one_time_addons = _parse_service_ids(body.get("one_time_addon_ids"))
+        svc_set = set(service_ids)
+        one_time_addon_ids = [aid for aid in raw_one_time_addons if aid in svc_set]
+        if len(one_time_addon_ids) >= len(svc_set):
+            one_time_addon_ids = []
 
         try:
             dt_local = client_record_actions.parse_new_datetime(body, now=now_fn())
@@ -2193,6 +2693,7 @@ def register_club_routes(
                             "time": time_str,
                             "datetime": dt_local,
                             "service_ids": service_ids,
+                            "atmosphere": resolve_record_atmosphere(existing),
                         }
                         if req_id:
                             database.club_idempotency_set("book", actor_key, req_id, 200, ok_payload)
@@ -2200,12 +2701,16 @@ def register_club_routes(
             except Exception:
                 pass
 
+            raw_atmo = str(body.get("atmosphere") or "normal").strip().lower()
+            requested_atmo = raw_atmo if raw_atmo in _VISIT_ATMOSPHERE_VALUES else "normal"
             wishes_info = database.get_client_wishes(
                 client_id=ident["client_id"],
                 chat_id=ident["chat_id"],
                 phone_hash=ident["phone_hash"],
             )
             comment = wishes_info.get("wishes") or ""
+            if requested_atmo in ("quiet", "talk"):
+                comment = apply_visit_atmosphere_comment(comment, requested_atmo)
             client_name = ident["display_name"] or "Гость"
 
             res = await asyncio.to_thread(
@@ -2218,8 +2723,31 @@ def register_club_routes(
                 comment,
             )
             if res.get("success"):
+                if one_time_addon_ids and res.get("record_id") and hasattr(database, "set_repeat_visit_addons"):
+                    with contextlib.suppress(Exception):
+                        database.set_repeat_visit_addons(
+                            int(res["record_id"]),
+                            one_time_addon_ids,
+                            company_id=CLUB_COMPANY_ID,
+                            created_at=now_fn().astimezone(MOSCOW_TZ).isoformat(timespec="seconds"),
+                        )
+                if requested_atmo in ("quiet", "talk") and res.get("record_id") and hasattr(database, "set_visit_atmosphere"):
+                    with contextlib.suppress(Exception):
+                        database.set_visit_atmosphere(
+                            int(res["record_id"]),
+                            requested_atmo,
+                            company_id=CLUB_COMPANY_ID,
+                            updated_at=now_fn().astimezone(MOSCOW_TZ).isoformat(timespec="seconds"),
+                        )
                 yc._clear_staff_day_caches(staff_id, date_str)
                 _fire_record_event("create", res.get("record_id"))
+                growth.booking(ident,body.get("invitation"),res.get("record_id"),staff_id,iso_dt,now_fn().astimezone(MOSCOW_TZ))
+                if body.get("ad_ref") and ident.get("role")=="guest" and not body.get("invitation"):
+                    try:
+                        import ad_performance
+                        await asyncio.to_thread(ad_performance.remember,body["ad_ref"],res.get("record_id"),date_str)
+                    except Exception:
+                        pass  # Tracking must never turn a successful booking into a retry.
                 ok_payload = {
                     "ok": True,
                     "record_id": res.get("record_id"),
@@ -2230,6 +2758,7 @@ def register_club_routes(
                     "time": time_str,
                     "datetime": dt_local,
                     "service_ids": service_ids,
+                    "atmosphere": requested_atmo,
                 }
                 if req_id:
                     database.club_idempotency_set("book", actor_key, req_id, 200, ok_payload)
@@ -2434,6 +2963,35 @@ def register_club_routes(
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
 
         cur_dt = now_fn().astimezone(MOSCOW_TZ)
+        if body.get("mode")=="maya_messages":
+            if request.method!="POST":
+                return _json_response({"ok":False,"error":"method"},status=405)
+            if body.get("surface")=="staff":
+                unlock.require(database,ident,body,finance=True)
+            import owner_dialogue
+            try:
+                owner_dialogue.manage(ident,body)
+                return _json_response({"ok":True,"history_updated":True})
+            except growth.Stop as exc:
+                return _json_response({"ok":False,"message":str(exc)},status=exc.status)
+            except Exception as exc:
+                logger.warning("MAYA history unavailable (%s)",type(exc).__name__)
+                return _json_response({"ok":False,"message":"Не удалось обновить историю. Открой чат заново."},status=503)
+        if body.get("mode")=="visit_offer":
+            if request.method!="POST":return _json_response({"ok":False},status=405)
+            try:
+                if "channel" in body:offers.request_link(ident,body,cur_dt)
+                return _json_response({"ok":True,"visit_offer":offers.pass_info(ident,cur_dt)})
+            except growth.Stop as exc:
+                return _json_response({"ok":False,"message":str(exc)},status=exc.status)
+        if body.get("mode")=="invitation":
+            if request.method!="POST":
+                return _json_response({"ok":False,"error":"method"},status=405)
+            try:
+                growth.respond(ident,body,cur_dt)
+                return _json_response({"ok":True})
+            except growth.Stop as exc:
+                return _json_response({"ok":False,"message":str(exc)},status=exc.status)
         today_iso = cur_dt.date().isoformat()
         yc_client_id: int | None = None
         raw_records: list[dict] = []
@@ -2467,12 +3025,19 @@ def register_club_routes(
                     "message": "Не удалось загрузить историю посещений из YClients. Повторите загрузку.",
                 }, status=502)
 
-            # Идемпотентный импорт/backfill бонусного баланса из карты лояльности YClients
+            # Синхронизация бонусного баланса 1-в-1 с картой лояльности YClients (с кэшем 2 мин)
             if ident["client_id"]:
                 try:
-                    await asyncio.to_thread(loyalty.lazy_backfill_for_client, ident["client_id"], ident["phone"])
+                    synced = await asyncio.to_thread(
+                        loyalty.sync_yclients_loyalty_balance,
+                        ident["client_id"],
+                        ident["phone"],
+                        yc_client_id=yc_client_id,
+                    )
+                    if synced is None and not database.client_has_loyalty_yclients_import(ident["client_id"]):
+                        await asyncio.to_thread(loyalty.lazy_backfill_for_client, ident["client_id"], ident["phone"])
                 except Exception as exc:
-                    logger.debug("card lazy_backfill skipped: %s", exc)
+                    logger.debug("card loyalty sync skipped: %s", exc)
 
         visits_summary = summarize_client_records(raw_records, now_dt=cur_dt)
 
@@ -2555,6 +3120,17 @@ def register_club_routes(
         except Exception as exc:
             logger.warning("card_handler referral lookup failed: %s", exc)
 
+        try:
+            care_list = [
+                {"title": str(c.get("title") or "").strip(), "price": int(c.get("price") or 0)}
+                for c in (loyalty.current_care_services() or loyalty.CARE_SERVICES)
+                if isinstance(c, dict) and c.get("title") and int(c.get("price") or 0) > 0
+            ]
+        except Exception:
+            care_list = [
+                {"title": c["title"], "price": int(c["price"])}
+                for c in loyalty.CARE_SERVICES
+            ]
         return _json_response({
             "ok": True,
             "profile": {
@@ -2571,6 +3147,7 @@ def register_club_routes(
             "loyalty": {
                 "balance": int(bonus_balance),
                 "rate_pct": int(loyalty.CASHBACK_PCT),
+                "care_services": care_list,
             },
             "referral": {
                 "code": ref_code,
@@ -2597,6 +3174,81 @@ def register_club_routes(
         ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
+
+        if str(body.get("mode") or "").strip().lower() == "visit_atmosphere":
+            if request.method != "POST":
+                return _json_response({"ok": False, "error": "method"}, status=405)
+            if not ident["phone_linked"]:
+                return _json_response(
+                    {"ok": False, "error": "phone_required", "message": "Подтвердите номер в боте."},
+                    status=409,
+                )
+            try:
+                record_id = int(body.get("record_id") or 0)
+            except (TypeError, ValueError):
+                record_id = 0
+            if record_id <= 0:
+                return _json_response(
+                    {"ok": False, "error": "bad_record_id", "message": "Не указан ID записи."},
+                    status=400,
+                )
+            mood = str(body.get("atmosphere") or body.get("mood") or "").strip().lower()
+            if mood not in _VISIT_ATMOSPHERE_VALUES:
+                return _json_response(
+                    {"ok": False, "error": "bad_atmosphere", "message": "Выберите формат атмосферы визита."},
+                    status=400,
+                )
+            req_id = str(body.get("request_id") or "").strip()[:120]
+            actor_key = str(ident["chat_id"])
+
+            async with _get_lock(_USER_LOCKS, f"atmo:{actor_key}:{record_id}"):
+                if req_id:
+                    cached = database.club_idempotency_get("atmo", actor_key, req_id)
+                    if cached:
+                        return _json_response(cached[1], status=cached[0])
+                try:
+                    owned_rec = await asyncio.to_thread(
+                        client_record_actions._owned_upcoming_record,
+                        yc,
+                        record_id,
+                        ident["phone"],
+                        action="atmosphere",
+                        now=now_fn(),
+                    )
+                except client_record_actions.ClientRecordError as err:
+                    return _json_response(
+                        {"ok": False, "error": err.code, "message": err.message},
+                        status=err.status,
+                    )
+
+                yc_synced = False
+                if hasattr(yc, "set_record_atmosphere"):
+                    try:
+                        yc_res = await asyncio.to_thread(yc.set_record_atmosphere, record_id, mood)
+                        yc_synced = bool((yc_res or {}).get("success"))
+                    except Exception as exc:
+                        logger.warning("set_record_atmosphere warning record=%s: %s", record_id, exc)
+                elif isinstance(owned_rec, dict):
+                    owned_rec["comment"] = apply_visit_atmosphere_comment(owned_rec.get("comment") or "", mood)
+                    yc_synced = True
+
+                saved = database.set_visit_atmosphere(
+                    record_id,
+                    mood,
+                    company_id=CLUB_COMPANY_ID,
+                    updated_at=now_fn().astimezone(MOSCOW_TZ).isoformat(timespec="seconds"),
+                )
+                ok_payload = {
+                    "ok": True,
+                    "record_id": record_id,
+                    "atmosphere": saved["atmosphere"],
+                    "updated_at": saved["updated_at"],
+                    "yc_synced": yc_synced,
+                }
+                if req_id:
+                    database.club_idempotency_set("atmo", actor_key, req_id, 200, ok_payload)
+                return _json_response(ok_payload, status=200)
+
         text = str(body.get("wishes") if body.get("wishes") is not None else (body.get("text") or ""))
         if len(text.strip()) > 1000:
             return _json_response(
@@ -2961,6 +3613,42 @@ def register_club_routes(
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
+        op = str(body.get("mode") or "")
+        if op in ("gift_offer_lookup","gift_offer_confirm"):
+            if request.method!="POST":return _json_response({"ok":False},status=405)
+            ident=_resolve_ident(request,body)
+            if not ident:return _json_response({"ok":False},status=401)
+            if ident["role"]=="owner":unlock.require(database,ident,body,finance=True)
+            try:
+                data=await asyncio.to_thread(offers.scan,yc,ident,body,now_fn().astimezone(MOSCOW_TZ))
+                guard.record(database,ident,"growth",op)
+                return _json_response({"ok":True,"offer_pass":data})
+            except growth.Stop as exc:
+                return _json_response({"ok":False,"message":str(exc)},status=exc.status)
+            except Exception:
+                return _json_response({"ok":False,"message":"Невозможно проверить визит. Повторите проверку."},status=503)
+        if op in gifts.PUBLIC | gifts.STAFF | gifts.BUYER:
+            if op == "gift_owner_issue" and request.method != "POST":
+                return _json_response({"ok":False}, status=405)
+            current = None
+            if op not in gifts.PUBLIC:
+                current = _resolve_ident(request, body)
+                if not current:
+                    return _json_response({"ok":False, "error":"unauthorized"}, status=401)
+                if op in gifts.STAFF and current["role"] == "owner":
+                    unlock.require(database, current, body, finance=True)
+            try:
+                result = await gifts.handle(op, body, current, yc, getattr(web_app.get("bot_app"), "bot", None))
+                return _json_response({"ok":True, **result})
+            except gifts.Error as exc:
+                return _json_response({"ok":False, "error":"gift_error", "message":str(exc)}, status=exc.status)
+            except Exception as exc:
+                logger.warning("Gift operation unavailable: %s", type(exc).__name__)
+                return _json_response({"ok":False, "error":"gift_unavailable",
+                       "message":"Сервис временно недоступен. Проверьте статус перед повтором."}, status=503)
+        if op and op not in ("create", "status"):
+            return _json_response({"ok":False, "error":"bad_action"}, status=400)
+
         ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
@@ -3334,7 +4022,10 @@ def register_club_routes(
         и атомарно активирует продукт максимум один раз."""
         body = await _read_payload(request)
         obj = body.get("object") if isinstance(body.get("object"), dict) else {}
-        payment_id = str(obj.get("id") or body.get("payment_id") or "").strip()
+        payment_id = str((obj.get("payment_id") if body.get("event")=="refund.succeeded" else obj.get("id"))
+                         or body.get("payment_id") or "").strip()
+        if payment_id and not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", payment_id):
+            return _json_response({"ok":False, "error":"bad_payment_id"}, status=400)
         if not payment_id:
             return _json_response({"ok": False, "error": "missing_payment_id"}, status=400)
         try:
@@ -3344,6 +4035,11 @@ def register_club_routes(
             return _json_response({"ok": False, "error": "verify_failed"}, status=502)
 
         yk_status = str((live or {}).get("status") or "")
+        try:
+            if await gifts.reconcile(payment_id, live, getattr(web_app.get("bot_app"), "bot", None)):
+                return _json_response({"ok":True, "kind":"gift"})
+        except gifts.Error:
+            return _json_response({"ok":False, "error":"verification_failed"}, status=409)
         cert = database.get_gift_certificate_by_payment_id(payment_id)
         if cert:
             state = await _reconcile_cert_order(cert["code"], live_status=yk_status)
@@ -3393,14 +4089,46 @@ def register_club_routes(
     async def schedule_handler(request: web.Request) -> web.Response:
         body = await _read_payload(request)
         b_err = _verify_branch(yc, body)
-        if b_err:
+        if b_err is not None:
             return b_err
         ident = _resolve_ident(request, body)
         mode = str(body.get("mode") or "view").strip().lower()
 
-        if mode == "staff_book":
+        if mode == "staff_client_lookup":
             staff_id, err_resp = _require_master_or_owner(ident, body)
-            if err_resp:
+            if err_resp is not None:
+                return err_resp
+            if ident["role"] not in ("owner", "admin"):
+                return _json_response({"ok": False, "error": "forbidden"}, status=403)
+            raw = str(body.get("client_phone") or "").strip()
+            digits = re.sub(r"\D", "", raw)
+            incomplete = len(digits) == 10 and (raw.startswith("+") or digits.startswith(("7", "8")))
+            phone = _normalize_phone_digits(raw)
+            if incomplete or not re.fullmatch(r"\+?[0-9\s().-]+", raw) or not re.fullmatch(r"7[0-9]{10}", phone):
+                return _json_response({"ok": False, "error": "bad_client_phone"}, status=400)
+            actor = f"{ident['role']}:{ident['chat_id']}"
+            if not _club_rate_ok(_STAFF_PHONE_LOOKUPS, actor, 30, 60):
+                return _json_response({"ok": False, "error": "rate_limited"}, status=429)
+            try:
+                name = await asyncio.to_thread(_booking_name_for_phone, yc, phone)
+            except Exception:
+                return _json_response({"ok": False, "error": "lookup_unavailable"}, status=502)
+            guard.record(database, ident, "lookup")
+            return _json_response({"ok": True, "client_name": name})
+
+        if mode == "staff_book":
+            paid_sources = ("vk", "direct")
+            manual_sources = ("2gis", "yandex_maps", "sarafan", "instagram")
+            if "ad_source" in body or "ad_id" in body:
+                if not ident or ident["role"] not in ("master", "owner", "admin"):
+                    return _json_response({"ok":False,"error":"forbidden"},status=403)
+                src,ad=body.get("ad_source"),body.get("ad_id","")
+                if (src not in (*paid_sources, *manual_sources) or not isinstance(ad,str)
+                        or (ad and not re.fullmatch("[1-9][0-9]{0,18}",ad))
+                        or (src in manual_sources and ad)):
+                    return _json_response({"ok":False,"error":"bad_ad","message":"Проверьте источник и номер объявления."},status=400)
+            staff_id, err_resp = _require_master_or_owner(ident, body)
+            if err_resp is not None:
                 return err_resp
             assert ident is not None and staff_id is not None
 
@@ -3461,6 +4189,7 @@ def register_club_routes(
 
                 yc._clear_staff_day_caches(staff_id, date_str)
                 _fire_record_event("create", res.get("record_id"))
+                guard.record(database, ident, "create", f"{staff_id} {date_str} {time_str}")
                 ok_payload = {
                     "ok": True,
                     "record_id": res.get("record_id"),
@@ -3471,6 +4200,14 @@ def register_club_routes(
                     "client_name": client_name,
                     "service_ids": service_ids,
                 }
+                if "ad_source" in body:
+                    try:
+                        import ad_performance
+                        ok_payload["ad_saved"]=bool(await asyncio.to_thread(
+                            ad_performance.remember_source,src,
+                            res.get("record_id"),date_str,ad,"manual"))
+                    except Exception:
+                        ok_payload["ad_saved"]=False
                 if req_id:
                     database.club_idempotency_set("staff_book", actor_key, req_id, 200, ok_payload)
                 return _json_response(ok_payload, status=200)
@@ -3486,7 +4223,7 @@ def register_club_routes(
                 return _json_response({"ok": False, "error": "bad_record_id", "message": "Не указан ID записи."}, status=400)
 
             rec, author_staff_id, err_resp = await _load_verified_master_record(ident, record_id)
-            if err_resp:
+            if err_resp is not None:
                 return err_resp
             assert rec is not None and author_staff_id is not None
 
@@ -3510,6 +4247,7 @@ def register_club_routes(
                 with contextlib.suppress(Exception):
                     loyalty.refund_for_cancelled_record(record_id)
                 _fire_record_event("delete", record_id, rec)
+                guard.record(database, ident, "cancel", f"{old_sid} {old_date_str or ''}")
                 return _json_response({"ok": True, "record_id": record_id, "cancelled": True})
 
             new_date = str(body.get("date") or "").strip()
@@ -3555,6 +4293,7 @@ def register_club_routes(
                 yc._clear_staff_day_caches(old_sid, old_date_str)
             yc._clear_staff_day_caches(target_sid, new_date)
             _fire_record_event("update", record_id)
+            guard.record(database, ident, "move", f"{target_sid} {new_date} {new_time}")
             return _json_response({
                 "ok": True,
                 "record_id": int(res.get("record_id") or record_id),
@@ -3565,20 +4304,301 @@ def register_club_routes(
             })
 
         staff_id, err_resp = _require_master_or_owner(ident, body)
-        if err_resp:
+        if err_resp is not None:
             return err_resp
         assert staff_id is not None
+
+        if mode == "request_window_fill":
+            if request.method != "POST":
+                return _json_response({"ok": False, "error": "method"}, status=405)
+            if (not ident or ident["role"] != "master" or staff_id != ident["staff_id"]
+                    or staff_id not in CLUB_MASTER_IDS or staff_id == business_rules.OWNER_STAFF_ID):
+                return _json_response({"ok": False, "error": "forbidden"}, status=403)
+            if not ident["consent_given"]:
+                return _json_response({"ok": False, "error": "needs_consent"}, status=403)
+            cur_msk = now_fn().astimezone(MOSCOW_TZ)
+            today_iso = cur_msk.date().isoformat()
+            tomorrow_iso = (cur_msk.date() + timedelta(days=1)).isoformat()
+            slot_date = str(body.get("date") or today_iso).strip()
+            slot_win = str(body.get("window") or "").strip()[:32]
+            if slot_date not in (today_iso, tomorrow_iso) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d[–-](?:[01]\d|2[0-3]):[0-5]\d", slot_win):
+                return _json_response({"ok": False, "error": "bad_window", "message": "Проверьте дату и интервал окна."}, status=400)
+            try:
+                sched_chk = await asyncio.to_thread(yc.get_staff_schedule, staff_id, slot_date, slot_date)
+                recs_chk = await asyncio.to_thread(yc._records_for_schedule_change, staff_id, slot_date)
+            except Exception:
+                return _json_response({"ok": False, "error": "crm_unavailable", "message": "Не удалось сверить окно с YCLIENTS."}, status=502)
+            shifts_chk = insights.working(sched_chk, slot_date)
+            busy_chk = []
+            for r in (recs_chk or []):
+                if not isinstance(r, dict) or not master_maya._scoped(r, staff_id):
+                    continue
+                dt_r, len_r = insights.stamp(r), insights.duration(r)
+                if dt_r and dt_r.date().isoformat() == slot_date and len_r:
+                    st_m = dt_r.hour * 60 + dt_r.minute
+                    busy_chk.append((st_m, st_m + len_r))
+            cur_min = cur_msk.hour * 60 + cur_msk.minute if slot_date == today_iso else 0
+            free_gaps = [(max(a, cur_min), b) for a, b in insights.gaps(shifts_chk, busy_chk) if b - max(a, cur_min) >= 45]
+            if not free_gaps:
+                return _json_response({"ok": False, "error": "window_closed", "message": "Это окно уже занято в YCLIENTS."}, status=409)
+            cand_cnt = max(0, min(500, int(body.get("candidates") or 0)))
+            pot_rub = max(0, min(100000, int(body.get("potential_earn_rub") or 0)))
+            m_name = CLUB_MASTER_BY_ID[staff_id]["name"]
+            saved_req = database.create_window_fill_request(
+                staff_id, m_name, slot_date, slot_win, cand_cnt, pot_rub, company_id=CLUB_COMPANY_ID,
+            )
+            if send_push_fn:
+                day_word = "сегодня" if slot_date == today_iso else "завтра"
+                cand_tail = f" · своих постоянников к возврату: {cand_cnt}" if cand_cnt > 0 else ""
+                for target_sid in (int(business_rules.OWNER_STAFF_ID), int(getattr(business_rules, "ADMIN_STAFF_ID", 6047940))):
+                    with contextlib.suppress(Exception):
+                        await send_push_fn(
+                            {"staff_id": target_sid},
+                            title=f"Окно у мастера · {m_name.split()[0]}",
+                            body=f"Просит заполнить окно {day_word} {slot_win}{cand_tail}.",
+                            url="/app/?tab=schedule",
+                            tag=f"winfill-{staff_id}-{slot_date}-{slot_win}",
+                            data={"event": "schedule.window_fill", "staff_id": staff_id, "date": slot_date},
+                        )
+            return _json_response({
+                "ok": True,
+                "request": saved_req,
+                "message": f"Заявка на окно {slot_win} передана администратору.",
+            })
+
+        if mode == "resolve_window_fill":
+            if request.method != "POST":
+                return _json_response({"ok": False, "error": "method"}, status=405)
+            if not ident or ident["role"] not in ("owner", "admin"):
+                return _json_response({"ok": False, "error": "forbidden"}, status=403)
+            try:
+                req_id = int(body.get("request_id") or 0)
+            except (TypeError, ValueError):
+                req_id = 0
+            if req_id <= 0:
+                return _json_response({"ok": False, "error": "bad_request"}, status=400)
+            resolved = database.resolve_window_fill_request(req_id, company_id=CLUB_COMPANY_ID)
+            return _json_response({"ok": True, "resolved": resolved})
+
+        if mode == "master_chat":
+            if request.method != "POST":
+                return _json_response({"ok": False, "error": "method"}, status=405)
+            if (not ident or ident["role"] != "master" or staff_id != ident["staff_id"]
+                    or staff_id not in CLUB_MASTER_IDS or staff_id == business_rules.OWNER_STAFF_ID
+                    or any(k in body for k in ("client_id", "target_staff_id", "yc_client_id", "chat_id"))):
+                return _json_response({"ok": False, "error": "forbidden"}, status=403)
+            if not ident["consent_given"]:
+                return _json_response({"ok": False, "error": "needs_consent"}, status=403)
+            try:
+                if body.get("automatic") is True:
+                    answer = await asyncio.to_thread(
+                        master_maya.automatic_reply, yc, staff_id, now_fn().astimezone(MOSCOW_TZ),
+                        body.get("seen"),
+                    )
+                else:
+                    answer = await asyncio.to_thread(
+                        master_maya.answer, yc, staff_id, now_fn().astimezone(MOSCOW_TZ), body,
+                    )
+            except master_maya.InvalidRequest:
+                return _json_response({"ok": False, "error": "bad_request",
+                                       "message": "Откройте смену на сегодня или завтра."}, status=400)
+            except Exception as exc:
+                logger.warning("master_chat lookup failed (%s)", type(exc).__name__)
+                return _json_response({"ok": False, "error": "crm_unavailable",
+                                       "message": "Не удалось сверить смену с YCLIENTS. Попробуйте ещё раз."}, status=502)
+            return _json_response({"ok": True, **answer})
 
         cur_msk = now_fn().astimezone(MOSCOW_TZ)
         date_str = str(body.get("date") or "").strip() or cur_msk.date().isoformat()
         if not _DATE_RE.fullmatch(date_str):
             return _json_response({"ok": False, "error": "bad_date", "message": "Укажите дату YYYY-MM-DD."}, status=400)
 
+        # Fast in-memory badge lookup from local salon_insights snapshot (0 YCLIENTS HTTP calls!)
+        _snap_dir = getattr(salon_insights, "directory", None) if "salon_insights" in locals() else None
+        _cid_visits_map: dict[int, int] = {}
+        if _snap_dir is not None and getattr(_snap_dir, "people", None):
+            for _g in _snap_dir.people.values():
+                _cnt = len(_g.get("past") or ())
+                for _c in (_g.get("cids") or ()):
+                    _cid_visits_map[int(_c)] = _cnt
+
+        def _fast_badge(cid_int: int) -> tuple[str, str, int]:
+            cnt = _cid_visits_map.get(cid_int, 0)
+            if cnt >= 2:
+                return ("regular", "Постоянник", cnt)
+            if cnt == 1:
+                return ("repeat", "Повторный", 1)
+            return ("new", "Новенький", 0)
+
+        _sched_cache = getattr(register_club_routes, "_staff_sched_cache", None)
+        if _sched_cache is None:
+            _sched_cache = {}
+            register_club_routes._staff_sched_cache = _sched_cache
+
+        async def _cached_staff_schedule(sid_i: int, d_iso: str):
+            ck = (sid_i, d_iso)
+            hit = _sched_cache.get(ck)
+            now_m = time.monotonic()
+            if hit and (now_m - hit[0]) < 90.0:
+                return hit[1]
+            rows = await asyncio.to_thread(yc.get_staff_schedule, sid_i, d_iso, d_iso)
+            if rows and isinstance(rows[0], dict) and rows[0].get("error"):
+                raise CRMUnavailableError(str(rows[0]["error"]))
+            _sched_cache[ck] = (now_m, rows)
+            if len(_sched_cache) > 250:
+                cutoff = now_m - 120.0
+                for k_old in [k for k, v in _sched_cache.items() if v[0] < cutoff]:
+                    _sched_cache.pop(k_old, None)
+            return rows
+
+        if mode == "day_grid":
+            if not ident or ident["role"] not in ("owner", "admin"):
+                return _json_response({"ok": False, "error": "forbidden"}, status=403)
+            adm_contacts = database.list_salon_admin_contacts() if hasattr(database, "list_salon_admin_contacts") else []
+            adm_sids = [
+                int(adm_c.get("yclients_staff_id") or getattr(business_rules, "ADMIN_STAFF_ID", 6047940))
+                for adm_c in adm_contacts
+            ]
+            master_ids = [int(m["id"]) for m in CLUB_MASTERS_CATALOG]
+
+            async def _safe_sched(sid_i: int):
+                try:
+                    return await _cached_staff_schedule(sid_i, date_str)
+                except Exception:
+                    return []
+
+            try:
+                all_recs_task = asyncio.to_thread(yc.get_company_records, date_str, date_str, 5, True)
+                sched_tasks = [_safe_sched(sid_i) for sid_i in (*master_ids, *adm_sids)]
+                gathered = await asyncio.gather(all_recs_task, *sched_tasks)
+                all_day_recs = gathered[0] or []
+                sched_by_sid = dict(zip((*master_ids, *adm_sids), gathered[1:]))
+            except Exception as exc:
+                logger.error("day_grid load failed date=%s: %s", date_str, exc)
+                return _json_response(
+                    {"ok": False, "error": "crm_unavailable", "message": "Не удалось загрузить график из YClients."},
+                    status=502,
+                )
+
+            recs_by_sid: dict[int, list[tuple[datetime, dict]]] = {sid_i: [] for sid_i in master_ids}
+            all_rec_ids = []
+            _day_rec_cache = getattr(register_club_routes, "_day_rec_cache", None)
+            if _day_rec_cache is None:
+                _day_rec_cache = {}
+                register_club_routes._day_rec_cache = _day_rec_cache
+            _now_rc = time.monotonic()
+            for rec in all_day_recs:
+                if not isinstance(rec, dict) or rec.get("deleted") or _is_gift_or_tech_record(rec):
+                    continue
+                if rec.get("id") is not None:
+                    try:
+                        _day_rec_cache[int(rec["id"])] = (_now_rc, rec)
+                    except (TypeError, ValueError):
+                        pass
+                if rec.get("attendance") == -1 or rec.get("visit_attendance") == -1:
+                    continue
+                sid_r = rec.get("staff_id") or ((rec.get("staff") or {}).get("id") if isinstance(rec.get("staff"), dict) else None)
+                try:
+                    sid_int = int(sid_r) if sid_r is not None else 0
+                except (TypeError, ValueError):
+                    sid_int = 0
+                if sid_int not in recs_by_sid:
+                    continue
+                dt_msk = _parse_record_msk(rec)
+                if not dt_msk or dt_msk.date().isoformat() != date_str:
+                    continue
+                recs_by_sid[sid_int].append((dt_msk, rec))
+                if rec.get("id") is not None:
+                    all_rec_ids.append(rec.get("id"))
+
+            atmo_map: dict[int, str] = {}
+            if all_rec_ids and hasattr(database, "get_visit_atmospheres"):
+                with contextlib.suppress(Exception):
+                    atmo_map = database.get_visit_atmospheres(all_rec_ids, company_id=CLUB_COMPANY_ID)
+
+            columns_out = []
+            for m in CLUB_MASTERS_CATALOG:
+                m_sid = int(m["id"])
+                m_sched_rows = sched_by_sid.get(m_sid) or []
+                shift_row = next(
+                    (r for r in m_sched_rows if isinstance(r, dict) and str(r.get("date") or "")[:10] == date_str),
+                    {},
+                )
+                shift_slots = shift_row.get("slots") or []
+                is_working = bool(shift_row.get("is_working") and shift_slots)
+                m_recs = sorted(recs_by_sid.get(m_sid) or [], key=lambda pair: pair[0])
+                items_col = []
+                for dt_msk, rec in m_recs:
+                    c_obj = rec.get("client") if isinstance(rec.get("client"), dict) else {}
+                    c_id = int(c_obj["id"]) if c_obj.get("id") and str(c_obj["id"]).isdigit() else None
+                    st_code, st_label, comp_cnt = _fast_badge(c_id) if c_id else ("new", "Новенький", 0)
+                    svcs = [str(s.get("title") or "Услуга").strip() for s in (rec.get("services") or []) if isinstance(s, dict)]
+                    total_cost = sum(
+                        round(float(s.get("cost") if s.get("cost") is not None else (s.get("price_min") or 0))) * max(1, int(s.get("amount") or 1))
+                        for s in (rec.get("services") or [])
+                        if isinstance(s, dict)
+                    )
+                    dur_sec = int(rec.get("seance_length") or rec.get("length") or 3600)
+                    items_col.append({
+                        "record_id": rec.get("id"),
+                        "time": dt_msk.strftime("%H:%M"),
+                        "end_time": (dt_msk + timedelta(seconds=max(60, dur_sec))).strftime("%H:%M"),
+                        "client_name": (c_obj.get("name") or "Гость").strip() or "Гость",
+                        "services": svcs,
+                        "services_label": ", ".join(svcs) if svcs else "Услуга",
+                        "total_cost": total_cost,
+                        "guest_status_code": st_code,
+                        "guest_status_label": st_label,
+                        "completed_visits": comp_cnt,
+                        "atmosphere": resolve_record_atmosphere(rec, atmo_map),
+                        "advice": None,
+                        "attendance": rec.get("attendance", 0),
+                    })
+                columns_out.append({
+                    "staff_id": m_sid,
+                    "master_name": m["name"],
+                    "is_working": is_working,
+                    "shift_slots": shift_slots,
+                    "records": items_col,
+                })
+
+            admins_day_out = []
+            for adm_c, adm_sid in zip(adm_contacts, adm_sids):
+                adm_rows = sched_by_sid.get(adm_sid) or []
+                adm_row = next(
+                    (r for r in adm_rows if isinstance(r, dict) and str(r.get("date") or "")[:10] == date_str),
+                    {},
+                )
+                adm_slots = adm_row.get("slots") or []
+                admins_day_out.append({
+                    "staff_id": adm_sid,
+                    "name": str(adm_c.get("label") or "Виктория"),
+                    "shift_rate_rub": int(adm_c.get("shift_rate_rub") or getattr(business_rules, "ADMIN_SHIFT_RATE_RUB", 2500)),
+                    "is_working": bool(adm_row.get("is_working") and adm_slots),
+                    "shift_slots": adm_slots,
+                })
+
+            window_fill_requests_out = []
+            if hasattr(database, "list_open_window_fill_requests"):
+                with contextlib.suppress(Exception):
+                    window_fill_requests_out = database.list_open_window_fill_requests(
+                        cur_msk.date().isoformat(), company_id=CLUB_COMPANY_ID,
+                    )
+
+            return _json_response({
+                "ok": True,
+                "date": date_str,
+                "today": cur_msk.date().isoformat(),
+                "columns": columns_out,
+                "admins_day": admins_day_out,
+                "window_fill_requests": window_fill_requests_out,
+            })
+
         try:
-            sched_rows = await asyncio.to_thread(yc.get_staff_schedule, staff_id, date_str, date_str)
-            if sched_rows and isinstance(sched_rows[0], dict) and sched_rows[0].get("error"):
-                raise CRMUnavailableError(str(sched_rows[0]["error"]))
-            day_recs = await asyncio.to_thread(yc._records_for_schedule_change, staff_id, date_str)
+            sched_rows, day_recs = await asyncio.gather(
+                _cached_staff_schedule(staff_id, date_str),
+                asyncio.to_thread(yc._records_for_schedule_change, staff_id, date_str),
+            )
         except Exception as exc:
             logger.error("master schedule load failed staff=%s date=%s: %s", staff_id, date_str, exc)
             return _json_response(
@@ -3613,14 +4633,23 @@ def register_club_routes(
 
         active_recs.sort(key=lambda pair: pair[0])
 
+        atmo_by_record: dict[int, str] = {}
+        if hasattr(database, "get_visit_atmospheres"):
+            with contextlib.suppress(Exception):
+                atmo_by_record = database.get_visit_atmospheres(
+                    [r.get("id") for _, r in active_recs if r.get("id") is not None],
+                    company_id=CLUB_COMPANY_ID,
+                )
+
         # Подсчитываем реальные завершённые визиты каждого гостя для индикатора Новенький / Постоянник
+        # Мгновенно из локального среза (без десятков последовательных запросов в YCLIENTS API!)
         badge_by_cid: dict[int, tuple[str, str, int]] = {}
-        for cid in client_ids_to_check:
-            try:
-                c_recs = await asyncio.to_thread(yc.get_all_client_records, cid, 25, False)
-                summ = summarize_client_records(c_recs, now_dt=cur_msk)
-                badge_by_cid[cid] = (summ["status_code"], summ["status_label"], summ["completed_visits"])
-            except Exception:
+        advice_by_record = {}
+        if _cid_visits_map:
+            for cid in client_ids_to_check:
+                badge_by_cid[cid] = _fast_badge(cid)
+        else:
+            for cid in client_ids_to_check:
                 badge_by_cid[cid] = ("new", "Новенький", 0)
 
         items_out = []
@@ -3650,6 +4679,8 @@ def register_club_routes(
                 "guest_status_code": st_code,
                 "guest_status_label": st_label,
                 "completed_visits": comp_cnt,
+                "atmosphere": resolve_record_atmosphere(rec, atmo_by_record),
+                "advice": advice_by_record.get(rec.get("id")),
                 "attendance": rec.get("attendance", 0),
             })
 
@@ -3676,6 +4707,14 @@ def register_club_routes(
                 except Exception as exc:
                     logger.warning("admin schedule day load skipped staff=%s: %s", adm_sid, exc)
 
+        window_fill_requests_out: list[dict] = []
+        if ident and ident["role"] in ("owner", "admin") and body.get("include_admin"):
+            if hasattr(database, "list_open_window_fill_requests"):
+                with contextlib.suppress(Exception):
+                    window_fill_requests_out = database.list_open_window_fill_requests(
+                        cur_msk.date().isoformat(), company_id=CLUB_COMPANY_ID,
+                    )
+
         return _json_response({
             "ok": True,
             "date": date_str,
@@ -3686,6 +4725,7 @@ def register_club_routes(
             "shift_slots": shift_slots,
             "records": items_out,
             **({"admins_day": admins_day_out} if admins_day_out else {}),
+            **({"window_fill_requests": window_fill_requests_out} if window_fill_requests_out else {}),
         })
 
     async def _load_verified_master_record(ident: dict, record_id: int) -> tuple[dict | None, int | None, web.Response | None]:
@@ -3695,7 +4735,13 @@ def register_club_routes(
         if ident["role"] in ("master", "owner") and not ident["staff_id"]:
             return None, None, _json_response({"ok": False, "error": "forbidden"}, status=403)
         author_staff_id = int(ident["staff_id"]) if ident.get("staff_id") else 0
-        rec = await asyncio.to_thread(yc.get_record, record_id)
+        rec = None
+        _day_rec_cache = getattr(register_club_routes, "_day_rec_cache", None) or {}
+        _rc_hit = _day_rec_cache.get(record_id)
+        if _rc_hit and (time.monotonic() - _rc_hit[0]) < 90.0:
+            rec = _rc_hit[1]
+        if not isinstance(rec, dict) or not rec:
+            rec = await asyncio.to_thread(yc.get_record, record_id)
         if not isinstance(rec, dict) or not rec:
             return None, None, _json_response({"ok": False, "error": "not_found", "message": "Запись не найдена."}, status=404)
         rec_sid = rec.get("staff_id") or ((rec.get("staff") or {}).get("id") if isinstance(rec.get("staff"), dict) else None)
@@ -3713,7 +4759,7 @@ def register_club_routes(
     async def dossier_handler(request: web.Request) -> web.Response:
         body = await _read_payload(request)
         b_err = _verify_branch(yc, body)
-        if b_err:
+        if b_err is not None:
             return b_err
         ident = _resolve_ident(request, body)
         if not ident:
@@ -3726,7 +4772,7 @@ def register_club_routes(
             return _json_response({"ok": False, "error": "bad_record_id"}, status=400)
 
         rec, author_staff_id, err_resp = await _load_verified_master_record(ident, record_id)
-        if err_resp:
+        if err_resp is not None:
             return err_resp
         assert rec is not None and author_staff_id is not None
 
@@ -3738,7 +4784,20 @@ def register_club_routes(
 
         client_records: list[dict] = []
         dossier_cids: list[int] = [yc_cid] if yc_cid else []
-        if c_phone:
+        # 1) Fast RAM lookup of duplicate client cards from local salon_insights snapshot (0 YCLIENTS HTTP calls!)
+        _snap_dir = getattr(salon_insights, "directory", None) if "salon_insights" in locals() else None
+        _found_in_snap = False
+        if _snap_dir is not None and getattr(_snap_dir, "people", None) and (yc_cid or c_phone_hash):
+            for _g in _snap_dir.people.values():
+                _g_cids = _g.get("cids") or ()
+                _g_ph = str((_g.get("card") or ("", "", ""))[1] or "")
+                if (yc_cid and yc_cid in _g_cids) or (c_phone_hash and _g_ph == c_phone_hash):
+                    _found_in_snap = True
+                    for _ec in _g_cids:
+                        if int(_ec) not in dossier_cids:
+                            dossier_cids.append(int(_ec))
+                    break
+        if c_phone and not _found_in_snap:
             try:
                 _, _, extra_cids = await asyncio.to_thread(_resolve_yc_client_cards, yc, c_phone)
                 for ec in extra_cids:
@@ -3749,7 +4808,7 @@ def register_club_routes(
         if dossier_cids:
             try:
                 client_records = await asyncio.to_thread(
-                    _fetch_merged_client_records, yc, dossier_cids, max_pages=50, raise_on_error=True
+                    _fetch_merged_client_records, yc, dossier_cids, max_pages=2, raise_on_error=True
                 )
             except Exception as exc:
                 logger.error("dossier history load failed: %s", exc)
@@ -3805,9 +4864,25 @@ def register_club_routes(
             if isinstance(s, dict)
         )
         rec_dur_min = max(15, round(int(rec.get("seance_length") or rec.get("length") or 3600) / 60))
+        rec_atmo = resolve_record_atmosphere(rec)
+        advice = None
+        if ident["role"] in ("master", "owner") and rec_sid_val in CLUB_MASTER_BY_ID and rec_dt and rec_dt >= cur_msk - timedelta(hours=1):
+            with contextlib.suppress(Exception):
+                advice = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        insights.for_record,
+                        yc,
+                        dict(rec, atmosphere=rec_atmo),
+                        client_records,
+                        cur_msk,
+                        (guest_wishes or {}).get("wishes", ""),
+                    ),
+                    timeout=1.5,
+                )
 
         return _json_response({
             "ok": True,
+            "advice": advice,
             "record": {
                 "record_id": record_id,
                 "staff_id": rec_sid_val,
@@ -3818,6 +4893,7 @@ def register_club_routes(
                 "total_cost": rec_total_cost,
                 "services": rec_svcs,
                 "service_ids": rec_svc_ids,
+                "atmosphere": rec_atmo,
             },
             "client": {
                 "name": c_name,
@@ -3883,6 +4959,15 @@ def register_club_routes(
         )
         return _json_response({"ok": True, **saved})
 
+    # Chrome and the Android WebView do not share storage. A random handoff
+    # grants only one registration and never exposes the app session to Chrome.
+    android_tickets: dict[str, tuple[float, str, int]] = {}
+
+    def _cancel_android_tickets(session: str):
+        for ticket, (_, owner, _) in list(android_tickets.items()):
+            if owner == session:
+                android_tickets.pop(ticket, None)
+
     async def push_key_handler(request: web.Request) -> web.Response:
         body = await _read_payload(request)
         b_err = _verify_branch(yc, body)
@@ -3900,22 +4985,113 @@ def register_club_routes(
         return _json_response({"ok": True, "public_key": pub_key})
 
     async def push_handler(request: web.Request) -> web.Response:
+        import admin_push
         body = await _read_payload(request)
         b_err = _verify_branch(yc, body)
         if b_err:
             return b_err
-        ident = _resolve_ident(request, body)
+        mode = str(body.get("mode") or "subscribe").strip().lower()
+        if mode in ("android_key", "android_bind"):
+            ticket = str(body.get("ticket", ""))
+            grant = android_tickets.get(ticket)
+            if (request.method != "POST" or "ticket" in request.query or
+                    _extract_session_token(request, body) or not grant or grant[0] <= time.monotonic()):
+                return _json_response({"ok": False, "error": "expired_ticket",
+                                       "message": "Начните подключение заново в приложении."}, status=403)
+            ident = _resolve_ident(request, {"session_token": grant[1]}, push_ticket=True)
+            if not ident or ident["session_token"] != grant[1] or admin_push.binding_id(ident) != grant[2]:
+                android_tickets.pop(ticket, None)
+                return _json_response({"ok": False, "error": "expired_ticket"}, status=403)
+        else:
+            ident = _resolve_ident(request, body)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
-        if ident["role"] not in ("master", "owner") or not ident["staff_id"]:
-            return _json_response({"ok": False, "error": "forbidden", "message": "Web Push уведомления расписания доступны мастерам."}, status=403)
+        if mode == "inbox":
+            import notification_inbox
+            data = await asyncio.to_thread(notification_inbox.list_for_ident, ident, 50)
+            return _json_response({"ok": True, **data})
+        if mode == "inbox_read":
+            import notification_inbox
+            await asyncio.to_thread(notification_inbox.mark_all_read, ident)
+            return _json_response({"ok": True, "unread_count": 0})
+        if mode == "haircut_reminder":
+            return await haircuts.handle(request, body, ident, database, yc, push_db_fn, _json_response, now_fn)
+        if ident["role"] == "guest":
+            import guest_push
+            _ensure_push_session_col()
+            return await guest_push.handle(request,body,ident,mode,database,push_db_fn,client_push_fn,_json_response)
+        if body.get("audience") == "guest":
+            return _json_response({"ok":False,"error":"forbidden"},status=403)
+        key = admin_push.binding_id(ident)
+        if ident["role"] not in ("master", "owner", "admin") or not key:
+            return _json_response({"ok": False, "error": "forbidden"}, status=403)
+        if ident["role"] == "admin":
+            if request.method != "POST" or not ident["session_token"] or not push_db_fn:
+                return _json_response({"ok": False, "error": "session_required"}, status=403)
+            _ensure_push_session_col()
 
-        mode = str(body.get("mode") or "subscribe").strip().lower()
         sub = body.get("subscription") if isinstance(body.get("subscription"), dict) else {}
         endpoint = str(body.get("endpoint") or sub.get("endpoint") or "").strip()
+        session = ident["session_token"]
+        if mode == "native_bind":
+            if request.method != "POST" or not session or not push_db_fn:
+                return _json_response({"ok": False, "error": "session_required"}, status=403)
+            import native_fcm
+            try:
+                sub = native_fcm.subscription(body.get("fcm_token"), body.get("binding"), key)
+            except ValueError:
+                return _json_response({"ok": False, "error": "invalid_subscription"}, status=400)
+            endpoint = sub["endpoint"]
+            _cancel_android_tickets(session)
+        elif endpoint.startswith("fcm:"):
+            # Native devices may only be addressed through the authenticated session.
+            return _json_response({"ok": False, "error": "invalid_subscription"}, status=400)
+        if mode == "android_start":
+            if request.method != "POST" or not session or not push_db_fn:
+                return _json_response({"ok": False, "error": "session_required"}, status=403)
+            _cancel_android_tickets(session)
+            ticket = secrets.token_urlsafe(32)
+            android_tickets[ticket] = (time.monotonic() + 300, session, key)
+            asyncio.get_running_loop().call_later(300, android_tickets.pop, ticket, None)
+            return _json_response({"ok": True, "ticket": ticket})
+        if mode == "android_key":
+            key = derive_vapid_public_key_b64url(vapid_private_key)
+            if not key:
+                return _json_response({"ok": False, "error": "vapid_not_configured"}, status=503)
+            return _json_response({"ok": True, "public_key": key})
+        if mode == "android_bind":
+            keys = sub.get("keys") if isinstance(sub.get("keys"), dict) else {}
+            if (not re.fullmatch(r"https://fcm[.]googleapis[.]com/(?:fcm/send|wp)/[A-Za-z0-9_:.=-]{8,4096}", endpoint)
+                    or not re.fullmatch(r"[a-zA-Z0-9_-]{87}", str(keys.get("p256dh")))
+                    or not re.fullmatch(r"[a-zA-Z0-9_-]{22}", str(keys.get("auth")))):
+                return _json_response({"ok": False, "error": "invalid_subscription",
+                                       "message": "Попробуйте подключить заново в Chrome."}, status=400)
+            android_tickets.pop(ticket, None)
+            sub = {"endpoint": endpoint, "keys": {"p256dh": keys["p256dh"], "auth": keys["auth"]}}
+
+        if ident["role"] == "admin":
+            if mode in ("unsubscribe", "subscribe"):
+                _cancel_android_tickets(session)
+            return await admin_push.handle(body, ident, mode, sub, endpoint, database,
+                                           push_db_fn, send_admin_push_fn, _json_response)
+
+        # An Android wrapper can check/test only its own session. Never infer
+        # this phone's status from an account-level device count.
+        android = body.get("android") is True
+        if android and mode in ("status", "test", "unsubscribe"):
+            if not session or not push_db_fn:
+                return _json_response({"ok": False, "error": "session_required"}, status=403)
+            _ensure_push_session_col()
+            with contextlib.closing(push_db_fn()) as conn:
+                row = conn.execute(
+                    "SELECT endpoint FROM master_push_subscriptions WHERE session_token=? AND staff_id=? LIMIT 1",
+                    (session, int(ident["staff_id"])),
+                ).fetchone()
+                endpoint = row["endpoint"] if row else ""
 
         if mode == "unsubscribe":
-            _unbind_push(endpoint=endpoint, session_token=ident["session_token"])
+            _cancel_android_tickets(session)
+            _unbind_push(session_token=ident["session_token"])
             return _json_response({"ok": True, "subscribed": False})
 
         if mode == "status":
@@ -3923,25 +5099,53 @@ def register_club_routes(
             devices_count = 0
             if push_db_fn:
                 try:
+                    from club_security import live_push
+                    _ensure_push_session_col()
                     with contextlib.closing(push_db_fn()) as conn:
-                        cnt_row = conn.execute(
-                            "SELECT COUNT(*) AS cnt FROM master_push_subscriptions WHERE staff_id = ?",
-                            (int(ident["staff_id"]),),
-                        ).fetchone()
-                        devices_count = int((cnt_row["cnt"] if cnt_row else 0) or 0)
-                        if endpoint:
+                        if endpoint and session:
                             row = conn.execute(
-                                "SELECT staff_id FROM master_push_subscriptions WHERE endpoint = ? LIMIT 1",
+                                "SELECT id, staff_id, session_token FROM master_push_subscriptions WHERE endpoint = ? LIMIT 1",
                                 (endpoint,),
                             ).fetchone()
-                            bound = bool(row and int(row["staff_id"] or 0) == int(ident["staff_id"]))
+                            if row and int(row["staff_id"] or 0) == int(ident["staff_id"]):
+                                if row["session_token"] != session:
+                                    # Auto-heal stale session_token on the same authenticated device!
+                                    conn.execute(
+                                        "UPDATE master_push_subscriptions SET session_token=?, updated_at=? WHERE id=?",
+                                        (session, now_fn().astimezone(MOSCOW_TZ).strftime("%Y-%m-%dT%H:%M:%S"), int(row["id"])),
+                                    )
+                                    conn.commit()
+                                bound = True
+                        all_rows = conn.execute(
+                            "SELECT staff_id, session_token FROM master_push_subscriptions WHERE staff_id = ?",
+                            (int(ident["staff_id"]),),
+                        ).fetchall()
+                        devices_count = sum(
+                            1 for r in all_rows
+                            if live_push(database, r["session_token"], int(ident["staff_id"]))
+                        )
                 except Exception:
                     bound = False
-            return _json_response({"ok": True, "subscribed": bound, "devices_count": devices_count})
+            return _json_response({"ok": True, "subscribed": bound, "devices_count": devices_count,
+                                   "native": bool(bound and android and endpoint.startswith("fcm:"))})
 
         if mode == "test":
+            if (android or body.get("this_device") is True) and not endpoint:
+                return _json_response({"ok": False, "error": "no_active_devices",
+                                       "message": "Сначала подключите этот телефон."}, status=409)
             if not send_push_fn:
                 return _json_response({"ok": False, "error": "push_sender_unavailable", "message": "Сервис отправки Web Push не подключён."}, status=503)
+            if endpoint and session and push_db_fn:
+                try:
+                    _ensure_push_session_col()
+                    with contextlib.closing(push_db_fn()) as conn:
+                        conn.execute(
+                            "UPDATE master_push_subscriptions SET session_token=?, updated_at=? WHERE endpoint=? AND staff_id=?",
+                            (session, now_fn().astimezone(MOSCOW_TZ).strftime("%Y-%m-%dT%H:%M:%S"), endpoint, int(ident["staff_id"])),
+                        )
+                        conn.commit()
+                except Exception:
+                    pass
             master_obj = database.get_master_by_staff_id(int(ident["staff_id"])) or {
                 "yclients_staff_id": int(ident["staff_id"]),
                 "staff_id": int(ident["staff_id"]),
@@ -3951,26 +5155,30 @@ def register_club_routes(
             sent_cnt = await send_push_fn(
                 master_obj,
                 title="Мужская Эстетика · Проверка Push",
-                body=f"Уведомления для {CLUB_MASTER_BY_ID[int(ident['staff_id'])]['name']} активны и доставляются мгновенно.",
+                body="Уведомления о записях подключены на этом устройстве.",
                 url="/app/?tab=schedule",
                 tag=f"test-push-{ident['staff_id']}-{int(time.time())}",
                 data={"event": "push.test"},
+                only_endpoint=endpoint,
             )
             if not sent_cnt:
                 return _json_response({
                     "ok": False,
                     "error": "no_active_devices",
-                    "message": "Нет активной подписки устройства. Откройте приложение с иконки «На экран Домой» (PWA) и нажмите «Включить Web Push».",
+                    "message": "Не удалось отправить уведомление. Проверьте разрешения и подключите устройство заново.",
                 }, status=409)
             return _json_response({"ok": True, "sent": int(sent_cnt)})
 
+        if mode not in ("subscribe", "android_bind", "native_bind"):
+            return _json_response({"ok": False, "error": "invalid_mode"}, status=400)
         keys = sub.get("keys") if isinstance(sub.get("keys"), dict) else {}
-        if not endpoint or not keys.get("p256dh") or not keys.get("auth"):
+        if mode != "native_bind" and (not endpoint.startswith("https://") or endpoint != sub.get("endpoint")
+                                     or not keys.get("p256dh") or not keys.get("auth")):
             return _json_response({"ok": False, "error": "invalid_subscription", "message": "Некорректные данные Web Push подписки."}, status=400)
 
         saved = False
         ua = request.headers.get("User-Agent", "")
-        if save_push_fn:
+        if save_push_fn and mode == "subscribe":
             saved = bool(save_push_fn(int(ident["staff_id"]), int(ident["chat_id"]), sub, ua))
         if push_db_fn:
             _ensure_push_session_col()
@@ -4008,12 +5216,20 @@ def register_club_routes(
                             "UPDATE master_push_subscriptions SET session_token = ? WHERE endpoint = ?",
                             (ident["session_token"] or None, endpoint),
                         )
+                    if mode in ("android_bind", "native_bind"):
+                        conn.execute(
+                            "DELETE FROM master_push_subscriptions WHERE session_token=? AND endpoint<>?",
+                            (session, endpoint),
+                        )
                     conn.commit()
             except Exception as exc:
+                saved = False
                 logger.error("push save sqlite error: %s", exc)
 
         if not saved:
             return _json_response({"ok": False, "error": "push_save_failed"}, status=500)
+        if mode == "android_bind":
+            return _json_response({"ok": True, "subscribed": True})
         return _json_response({"ok": True, "subscribed": True, "staff_id": int(ident["staff_id"])})
 
     async def my_salary_handler(request: web.Request) -> web.Response:
@@ -4026,6 +5242,8 @@ def register_club_routes(
         if b_err:
             return b_err
         ident = _resolve_ident(request, body)
+        if ident and ident.get("role") == "owner":
+            unlock.require(database, ident, body, finance=True)
         if not ident:
             return _json_response({"ok": False, "error": "unauthorized"}, status=401)
         is_admin_role = ident["role"] == "admin"
@@ -4047,6 +5265,19 @@ def register_club_routes(
 
         cur_msk = now_fn().astimezone(MOSCOW_TZ)
         cycles = resolve_thursday_pay_cycles(cur_msk)
+        sal_mode = str(body.get("mode") or "view").strip().lower()
+        if sal_mode == "set_goal":
+            if request.method != "POST":
+                return _json_response({"ok": False, "error": "method"}, status=405)
+            raw_target = body.get("target_rub")
+            try:
+                target_val = int(raw_target)
+            except (TypeError, ValueError):
+                return _json_response({"ok": False, "error": "bad_goal", "message": "Укажите сумму цели в рублях."}, status=400)
+            if target_val != 0 and not (5000 <= target_val <= 500000):
+                return _json_response({"ok": False, "error": "bad_goal", "message": "Цель должна быть от 5 000 до 500 000 ₽."}, status=400)
+            database.set_master_weekly_goal(session_sid, target_val, company_id=CLUB_COMPANY_ID)
+
         requested_cycle = str(body.get("cycle") or "default").strip().lower()
 
         if requested_cycle in ("", "default"):
@@ -4161,28 +5392,27 @@ def register_club_routes(
                 "available_cycles": avail_cycles_list,
             })
 
+        goal_row = database.get_master_weekly_goal(session_sid, company_id=CLUB_COMPANY_ID) if hasattr(database, "get_master_weekly_goal") else None
+        open_c = cycles["open_cycle"]
+        need_separate_open = (selected["start"] != open_c["start"]) and (cycles["is_thursday"] or bool(goal_row))
         try:
-            fin = await asyncio.to_thread(
-                calculate_period_finance,
-                yc,
-                selected["start"],
-                selected["end"],
-                now_dt=cur_msk,
-            )
+            if need_separate_open:
+                fin, open_fin_extra = await asyncio.gather(
+                    asyncio.to_thread(calculate_period_finance, yc, selected["start"], selected["end"], now_dt=cur_msk),
+                    asyncio.to_thread(calculate_period_finance, yc, open_c["start"], open_c["end"], now_dt=cur_msk),
+                )
+            else:
+                fin = await asyncio.to_thread(
+                    calculate_period_finance,
+                    yc,
+                    selected["start"],
+                    selected["end"],
+                    now_dt=cur_msk,
+                )
+                open_fin_extra = fin if selected["start"] == open_c["start"] else None
             new_thu_payload = None
             if cycles["is_thursday"]:
-                open_c = cycles["open_cycle"]
-                open_fin = (
-                    fin
-                    if selected["start"] == open_c["start"]
-                    else await asyncio.to_thread(
-                        calculate_period_finance,
-                        yc,
-                        open_c["start"],
-                        open_c["end"],
-                        now_dt=cur_msk,
-                    )
-                )
+                open_fin = fin if selected["start"] == open_c["start"] else open_fin_extra
                 open_row = open_fin["by_staff_id"][session_sid]
                 new_thu_payload = {
                     "cycle": "current",
@@ -4208,6 +5438,27 @@ def register_club_routes(
             else ("К выплате сегодня" if selected["is_payout_today"] else ("Рассчитано за период" if selected["is_closed"] else "Накоплено за период"))
         )
 
+        open_cycle_salary = None
+        if selected["start"] == open_c["start"]:
+            open_cycle_salary = int(my_row["salary"])
+        elif new_thu_payload is not None:
+            open_cycle_salary = int(new_thu_payload["salary"])
+        elif goal_row and open_fin_extra is not None:
+            open_cycle_salary = int(open_fin_extra["by_staff_id"][session_sid]["salary"])
+        if open_cycle_salary is None:
+            open_cycle_salary = int(my_row["salary"]) if not selected["is_closed"] else 0
+
+        target_goal_rub = int(goal_row["target_rub"]) if goal_row else 0
+        weekly_goal_payload = {
+            "target_rub": target_goal_rub,
+            "open_cycle_start": open_c["start"],
+            "open_cycle_end": open_c["end"],
+            "open_cycle_payday": open_c["payday"],
+            "open_cycle_salary": open_cycle_salary,
+            "remaining_rub": max(0, target_goal_rub - open_cycle_salary) if target_goal_rub > 0 else 0,
+            "progress_pct": min(100, round((open_cycle_salary / target_goal_rub) * 100)) if target_goal_rub > 0 else 0,
+        }
+
         return _json_response({
             "ok": True,
             "staff_id": session_sid,
@@ -4228,6 +5479,7 @@ def register_club_routes(
             "payout_confirmed_at": my_row["payout_confirmed_at"],
             "payout_status_label": payout_status_label,
             "new_thursday": new_thu_payload,
+            "weekly_goal": weekly_goal_payload,
             "available_cycles": avail_cycles_list,
         })
 
@@ -4243,18 +5495,124 @@ def register_club_routes(
             )
         return None
 
+    salon_insights = insights.Insights(
+        yc, Path(database.DB_PATH).with_name(".club-insights-503759.enc"), CLUB_MASTER_BY_ID
+    )
+
+    if hasattr(web_app, "cleanup_ctx"):
+        import maya_strategy
+        web_app.cleanup_ctx.append(maya_strategy.monitor(salon_insights))
+        import ad_performance
+        web_app.cleanup_ctx.append(ad_performance.monitor(salon_insights,client_push_fn))
+
+    async def owner_insights(body, cur, show_growth=False, full_phones=False):
+        mode = body.get("mode")
+        review = None
+        if "return_group" in body:
+            if not show_growth:
+                return _json_response({"ok": False, "error": "forbidden"}, status=403)
+            if mode != "clients" and not (mode == "maya_clients" and body.get("inline") is True):
+                return _json_response({"ok": False, "error": "invalid_group"}, status=400)
+            def review(phones):
+                return insights.return_permissions(database, phones)
+        key = "club_return_limit_503759"
+        limit = insights.number(database.get_setting(key)) or insights.DEFAULT_LIMIT
+        if mode == "client_limit":
+            limit = insights.number(body.get("days"))
+            if limit not in (60, 90, 120):
+                return _json_response({"ok": False, "error": "bad_limit"}, status=400)
+            database.set_setting(key, str(limit))
+            return _json_response({"ok": True, "limit": limit})
+        try:
+            directory = await salon_insights.get(cur)
+            want_export_all = bool(full_phones and body.get("export_all") is True and "return_group" not in body)
+            if mode == "today_brief":
+                result = await salon_insights.brief(directory, limit)
+                if show_growth:
+                    result['signal'] = await asyncio.to_thread(growth.signal, directory)
+                    result['released'] = growth.overview()
+            elif mode == "clients":
+                result = await asyncio.to_thread(
+                    directory.customers, body, limit,
+                    review=review, include_cids=bool(full_phones), export_all=want_export_all,
+                )
+                if full_phones:
+                    await asyncio.to_thread(insights.enrich_owner_phones, yc, database, result)
+            else:
+                result = await asyncio.to_thread(
+                    insights.maya_answer, directory, body, limit,
+                    review=review, include_cids=bool(full_phones), export_all=want_export_all,
+                )
+                if full_phones:
+                    await asyncio.to_thread(insights.enrich_owner_phones, yc, database, result)
+            return _json_response({"ok": True, **result})
+        except insights.InvalidGroup:
+            return _json_response({"ok": False, "error": "invalid_group",
+                                   "message": "Обновите список и выберите группу заново."}, status=400)
+        except Exception as exc:
+            logger.warning("Club insights: %s", type(exc).__name__)
+            return _json_response({"ok": False, "error": "insights_unavailable",
+                                   "message": "Не удалось сверить базу с YCLIENTS. Повторите позже."}, status=503)
+
     async def report_handler(request: web.Request) -> web.Response:
         body = await _read_payload(request)
         b_err = _verify_branch(yc, body)
-        if b_err:
+        if b_err is not None:
             return b_err
         ident = _resolve_ident(request, body)
         o_err = _require_owner(ident)
-        if o_err:
+        if o_err is not None:
             return o_err
         assert ident is not None
 
+        if body.get("mode") not in ("security","clients","maya_clients","client_limit"):
+            unlock.require(database, ident, body, finance=True)
         cur_msk = now_fn().astimezone(MOSCOW_TZ)
+        if body.get("mode") == "growth":
+            if request.method!="POST":
+                return _json_response({"ok":False,"error":"method"},status=405)
+            try:
+                result=await growth.handle(body,ident,yc,salon_insights,lambda:now_fn().astimezone(MOSCOW_TZ),client_push_fn)
+                return _json_response({"ok":True,**result})
+            except growth.Stop as exc:
+                return _json_response({"ok":False,"message":str(exc)},status=exc.status)
+            except Exception as exc:
+                logger.warning("MAYA growth unavailable (%s)",type(exc).__name__)
+                return _json_response({"ok":False,"message":"Не удалось сверить данные. Обновите план."},status=503)
+        if body.get("mode") == "security":
+            if not master_maya.is_stas(ident["chat_id"]) or not ident.get("session_token"):
+                return _json_response({"ok": False, "error": "forbidden"}, status=403)
+            if request.method != "POST":
+                return _json_response({"ok": False, "error": "method"}, status=405)
+            operation = body.get("operation", "view")
+            if operation != "view":
+                if body.get("confirm") is not True:
+                    return _json_response({"ok": False, "error": "confirmation_required"}, status=400)
+                try:
+                    tokens = guard.change(database, ident, business_rules.OWNER_STAFF_ID,
+                                          operation, str(body.get("target") or ""))
+                except ValueError:
+                    return _json_response({"ok": False, "error": "invalid_target",
+                        "message": "Проверьте устройство и обновите список."}, status=409)
+                for session in tokens:
+                    _cancel_android_tickets(session)
+                    _unbind_push(session_token=session)
+            return _json_response(guard.summary(database, ident, business_rules.OWNER_STAFF_ID))
+        if body.get("mode") == "maya_clients" and not master_maya.is_stas(ident["chat_id"]):
+            return _json_response({"ok": False, "error": "forbidden"}, status=403)
+        if body.get("mode") in ("clients", "today_brief", "maya_clients", "client_limit"):
+            if body.get("mode") == "client_limit" and request.method != "POST":
+                return _json_response({"ok": False, "error": "method"}, status=405)
+            is_owner_stas = bool(
+                ident.get("session_token")
+                and ident.get("role") == "owner"
+                and master_maya.is_stas(ident.get("chat_id"))
+            )
+            owner_unlocked_finance = bool(
+                is_owner_stas
+                and not unlock.inspect(database, ident, body, finance=True).get("locked", True)
+            )
+            return await owner_insights(body, cur_msk, is_owner_stas, full_phones=owner_unlocked_finance)
         admin_contacts_all = database.list_salon_admin_contacts() if hasattr(database, "list_salon_admin_contacts") else []
         admin_by_sid = {
             int(a["yclients_staff_id"]): a
@@ -4306,17 +5664,81 @@ def register_club_routes(
         except ValueError as exc:
             return _json_response({"ok": False, "error": "bad_period", "message": str(exc)}, status=400)
 
+        today_iso = cur_msk.date().isoformat()
+        admin_specs: list[tuple[int, int, str]] = []
+        admin_complete = bool(admin_contacts_all)
+        seen_admins = {}
+        for adm_c in admin_contacts_all:
+            adm_sid = int(adm_c.get("yclients_staff_id") or getattr(business_rules, "ADMIN_STAFF_ID", 6047940))
+            adm_rate = int(adm_c.get("shift_rate_rub") or getattr(business_rules, "ADMIN_SHIFT_RATE_RUB", 2500))
+            if not adm_c.get("yclients_staff_id") or adm_c.get("shift_rate_rub") == 0:
+                admin_complete = False
+            if adm_sid in seen_admins:
+                if seen_admins[adm_sid] != adm_rate:
+                    admin_complete = False
+                continue
+            seen_admins[adm_sid] = adm_rate
+            admin_specs.append((adm_sid, adm_rate, str(adm_c.get("label") or "Виктория")))
+
+        need_future_recs = bounds["end"] > today_iso
+        need_separate_today_fin = not (bounds["start"] <= today_iso <= bounds["end"])
+
+        async def _safe_admin_sal(a_sid: int, a_rate: int, a_name: str, d_s: str, d_e: str):
+            try:
+                return await asyncio.to_thread(
+                    calculate_admin_period_salary, yc, a_sid, a_rate, d_s, d_e, name=a_name, now_dt=cur_msk,
+                )
+            except Exception as exc:
+                logger.warning("Admin payroll unavailable (%s)", type(exc).__name__)
+                return None
+
+        async def _safe_today_fin():
+            try:
+                return await asyncio.to_thread(calculate_period_finance, yc, today_iso, today_iso, now_dt=cur_msk)
+            except Exception as exc:
+                logger.warning("today_summary skip: %s", exc)
+                return None
+
         try:
-            fin = await asyncio.to_thread(
+            fin_task = asyncio.to_thread(
                 calculate_period_finance, yc, bounds["start"], bounds["end"], now_dt=cur_msk
             )
-            # Для загрузки учитываем все записи периода (включая сегодняшние будущие слоты до конца периода)
-            if bounds["end"] > cur_msk.date().isoformat():
-                all_period_recs = await asyncio.to_thread(
-                    yc.get_company_records, bounds["start"], bounds["end"], 25, True
-                )
+            future_recs_task = (
+                asyncio.to_thread(yc.get_company_records, bounds["start"], bounds["end"], 25, True)
+                if need_future_recs else None
+            )
+            admin_tasks = [
+                _safe_admin_sal(a_sid, a_rate, a_name, bounds["start"], bounds["end"])
+                for a_sid, a_rate, a_name in admin_specs
+            ]
+            today_fin_task = _safe_today_fin() if need_separate_today_fin else None
+            today_adm_tasks = (
+                [_safe_admin_sal(a_sid, a_rate, a_name, today_iso, today_iso) for a_sid, a_rate, a_name in admin_specs]
+                if need_separate_today_fin else []
+            )
+
+            # Запускаем финансы, будущие записи (если нужно), графики админов и сводку за сегодня ПАРАЛЛЕЛЬНО
+            gather_list: list[Any] = [fin_task]
+            if future_recs_task is not None:
+                gather_list.append(future_recs_task)
+            gather_list.extend(admin_tasks)
+            if today_fin_task is not None:
+                gather_list.append(today_fin_task)
+            gather_list.extend(today_adm_tasks)
+
+            results = await asyncio.gather(*gather_list)
+            idx = 0
+            fin = results[idx]; idx += 1
+            if future_recs_task is not None:
+                all_period_recs = results[idx]; idx += 1
             else:
                 all_period_recs = fin["records_in_window"]
+            admin_res = results[idx:idx + len(admin_tasks)]; idx += len(admin_tasks)
+            day_fin_ext = results[idx] if today_fin_task is not None else None
+            if today_fin_task is not None:
+                idx += 1
+            day_adm_ext = results[idx:idx + len(today_adm_tasks)]
+
             util = await asyncio.to_thread(
                 calculate_utilization_for_period, yc, bounds["start"], bounds["end"], all_period_recs
             )
@@ -4340,83 +5762,67 @@ def register_club_routes(
         cycles = resolve_thursday_pay_cycles(cur_msk)
 
         admins_payroll = []
-        for adm_c in admin_contacts_all:
-            adm_sid = int(adm_c.get("yclients_staff_id") or getattr(business_rules, "ADMIN_STAFF_ID", 6047940))
-            adm_rate = int(adm_c.get("shift_rate_rub") or getattr(business_rules, "ADMIN_SHIFT_RATE_RUB", 2500))
-            try:
-                adm_row = await asyncio.to_thread(
-                    calculate_admin_period_salary,
-                    yc,
-                    adm_sid,
-                    adm_rate,
-                    bounds["start"],
-                    bounds["end"],
-                    name=str(adm_c.get("label") or "Виктория"),
-                    now_dt=cur_msk,
-                )
+        for adm_row in admin_res:
+            if adm_row is None:
+                admin_complete = False
+            else:
                 admins_payroll.append(adm_row)
-            except Exception as exc:
-                logger.warning("admin payroll skip staff=%s: %s", adm_sid, exc)
 
         admins_salary_total = sum(int(a.get("salary") or 0) for a in admins_payroll)
 
         # Сводка «Заработано за сегодня» (Europe/Moscow) для экрана «Зарплаты команды»
-        today_iso = cur_msk.date().isoformat()
         today_summary = None
         try:
             if bounds["start"] == today_iso and bounds["end"] == today_iso:
                 day_fin = fin
                 day_admins = admins_payroll
-            else:
-                day_fin = await asyncio.to_thread(
-                    calculate_period_finance, yc, today_iso, today_iso, now_dt=cur_msk
+            elif bounds["start"] <= today_iso <= bounds["end"]:
+                # Сегодня уже внутри загруженного периода — считаем в RAM за 0 запросов к YClients!
+                day_fin = calculate_period_finance(
+                    yc, today_iso, today_iso, now_dt=cur_msk,
+                    prefetched_txs=fin.get("txs_in_window") or [],
+                    prefetched_recs=fin.get("records_in_window") or [],
                 )
                 day_admins = []
-                for adm_c in admin_contacts_all:
-                    adm_sid = int(adm_c.get("yclients_staff_id") or getattr(business_rules, "ADMIN_STAFF_ID", 6047940))
-                    adm_rate = int(adm_c.get("shift_rate_rub") or getattr(business_rules, "ADMIN_SHIFT_RATE_RUB", 2500))
-                    with contextlib.suppress(Exception):
-                        day_adm_row = await asyncio.to_thread(
-                            calculate_admin_period_salary,
-                            yc,
-                            adm_sid,
-                            adm_rate,
-                            today_iso,
-                            today_iso,
-                            name=str(adm_c.get("label") or "Виктория"),
-                            now_dt=cur_msk,
-                        )
-                        day_admins.append(day_adm_row)
+                for adm in admins_payroll:
+                    worked = int(any(day["date"] == today_iso and day["worked"]
+                                     for day in adm["shifts_breakdown"]))
+                    day_admins.append({**adm, "shifts_worked": worked,
+                                       "salary": worked * adm["shift_rate_rub"]})
+            else:
+                day_fin = day_fin_ext
+                day_admins = [a for a in day_adm_ext if a is not None]
 
-            day_admins_sal = sum(int(a.get("salary") or 0) for a in day_admins)
-            day_owner = next((r for r in day_fin["masters"] if r["is_owner"]), None)
-            today_summary = {
-                "date": today_iso,
-                "total_revenue": day_fin["total_revenue"],
-                "service_revenue": day_fin["service_revenue"],
-                "hired_gross_total": day_fin["hired_gross_total"],
-                "hired_salary_total": day_fin["hired_salary_total"],
-                "admins_salary_total": day_admins_sal,
-                "team_salary_total": day_fin["hired_salary_total"] + day_admins_sal,
-                "owner_personal_gross": int(day_owner["gross"]) if day_owner else 0,
-                "unassigned_service_gross": day_fin["unassigned_service_gross"],
-                "by_staff_id": {
-                    str(m["staff_id"]): {
-                        "gross": m["gross"],
-                        "salary": m["salary"],
-                        "is_owner": m["is_owner"],
-                    }
-                    for m in day_fin["masters"]
-                },
-                "admins_by_staff_id": {
-                    str(a["staff_id"]): {
-                        "salary": a["salary"],
-                        "shifts_worked": a["shifts_worked"],
-                        "shift_rate_rub": a["shift_rate_rub"],
-                    }
-                    for a in day_admins
-                },
-            }
+            if day_fin is not None:
+                day_admins_sal = sum(int(a.get("salary") or 0) for a in day_admins)
+                day_owner = next((r for r in day_fin["masters"] if r["is_owner"]), None)
+                today_summary = {
+                    "date": today_iso,
+                    "total_revenue": day_fin["total_revenue"],
+                    "service_revenue": day_fin["service_revenue"],
+                    "hired_gross_total": day_fin["hired_gross_total"],
+                    "hired_salary_total": day_fin["hired_salary_total"],
+                    "admins_salary_total": day_admins_sal,
+                    "team_salary_total": day_fin["hired_salary_total"] + day_admins_sal,
+                    "owner_personal_gross": int(day_owner["gross"]) if day_owner else 0,
+                    "unassigned_service_gross": day_fin["unassigned_service_gross"],
+                    "by_staff_id": {
+                        str(m["staff_id"]): {
+                            "gross": m["gross"],
+                            "salary": m["salary"],
+                            "is_owner": m["is_owner"],
+                        }
+                        for m in day_fin["masters"]
+                    },
+                    "admins_by_staff_id": {
+                        str(a["staff_id"]): {
+                            "salary": a["salary"],
+                            "shifts_worked": a["shifts_worked"],
+                            "shift_rate_rub": a["shift_rate_rub"],
+                        }
+                        for a in day_admins
+                    },
+                }
         except Exception as exc:
             logger.warning("today_summary skip: %s", exc)
 
@@ -4445,7 +5851,8 @@ def register_club_routes(
             "admins_payroll": admins_payroll,
             "admins_salary_total": admins_salary_total,
             "owner_personal": owner_master,
-            "today_summary": today_summary,
+            "owner_income": owner_income(fin, admins_payroll, today_iso) if admin_complete else {"status": "admins"},
+            "today_summary": today_summary if admin_complete else None,
             "pay_cycles": {
                 "is_thursday": cycles["is_thursday"],
                 "default_pay_cycle": cycles["previous_cycle"] if cycles["is_thursday"] else cycles["open_cycle"],
@@ -4486,13 +5893,25 @@ def register_club_routes(
             if not _DATE_RE.fullmatch(d_to) or d_from > d_to:
                 return _json_response({"ok": False, "error": "bad_date_range"}, status=400)
 
+            adm_contacts = database.list_salon_admin_contacts() if hasattr(database, "list_salon_admin_contacts") else []
+            adm_sids = [
+                int(adm_c.get("yclients_staff_id") or getattr(business_rules, "ADMIN_STAFF_ID", 6047940))
+                for adm_c in adm_contacts
+            ]
             try:
-                period_recs = await asyncio.to_thread(yc.get_company_records, d_from, d_to, 25, True)
+                all_shift_res = await asyncio.gather(
+                    asyncio.to_thread(yc.get_company_records, d_from, d_to, 25, True),
+                    *(asyncio.to_thread(yc.get_staff_schedule, m["id"], d_from, d_to) for m in CLUB_MASTERS_CATALOG),
+                    *(asyncio.to_thread(yc.get_staff_schedule, a_sid, d_from, d_to) for a_sid in adm_sids),
+                )
             except Exception:
                 return _json_response(
                     {"ok": False, "error": "crm_unavailable", "message": "Не удалось загрузить записи из YClients."},
                     status=502,
                 )
+            period_recs = all_shift_res[0]
+            master_sched_rows_list = all_shift_res[1:1 + len(CLUB_MASTERS_CATALOG)]
+            admin_sched_rows_list = all_shift_res[1 + len(CLUB_MASTERS_CATALOG):]
 
             bookings_by_staff_day: dict[tuple[int, str], list[dict]] = {}
             for r in (period_recs or []):
@@ -4510,9 +5929,8 @@ def register_club_routes(
                     })
 
             masters_shifts = []
-            for m in CLUB_MASTERS_CATALOG:
+            for m, rows in zip(CLUB_MASTERS_CATALOG, master_sched_rows_list):
                 sid = m["id"]
-                rows = await asyncio.to_thread(yc.get_staff_schedule, sid, d_from, d_to)
                 if rows and isinstance(rows[0], dict) and rows[0].get("error"):
                     return _json_response(
                         {"ok": False, "error": "crm_unavailable", "message": "Не удалось загрузить график из YClients."},
@@ -4547,11 +5965,8 @@ def register_club_routes(
                 })
 
             admins_shifts = []
-            adm_contacts = database.list_salon_admin_contacts() if hasattr(database, "list_salon_admin_contacts") else []
-            for adm_c in adm_contacts:
-                adm_sid = int(adm_c.get("yclients_staff_id") or getattr(business_rules, "ADMIN_STAFF_ID", 6047940))
+            for adm_c, adm_sid, adm_rows in zip(adm_contacts, adm_sids, admin_sched_rows_list):
                 adm_rate = int(adm_c.get("shift_rate_rub") or getattr(business_rules, "ADMIN_SHIFT_RATE_RUB", 2500))
-                adm_rows = await asyncio.to_thread(yc.get_staff_schedule, adm_sid, d_from, d_to)
                 if adm_rows and isinstance(adm_rows[0], dict) and adm_rows[0].get("error"):
                     adm_rows = []
                 adm_by_day = {
@@ -4773,6 +6188,12 @@ def register_club_routes(
             st_http = 502 if err_code in ("schedule_unavailable", "record_check_failed", "schedule_update_failed") else 400
             return _json_response({"ok": False, **res}, status=st_http)
 
+        if mode == "apply":
+            _sc = getattr(register_club_routes, "_staff_sched_cache", None)
+            if isinstance(_sc, dict):
+                _sc.pop((int(staff_id), date_str), None)
+            hours = ", ".join(f"{p['from']}–{p['to']}" for p in res.get("slots") or []) or "выходной"
+            guard.record(database, ident, "shift", f"{staff_id} {date_str} {hours}")
         # После успешного изменения смены мастера перечитываем актуальные гостевые слоты
         guest_slots: list[str] = []
         if is_master_sid and mode == "apply" and res.get("is_working"):
@@ -4818,7 +6239,21 @@ def register_club_routes(
         ("report", report_handler),
         ("shift", shift_handler),
     ]
+    def with_consent_check(handler):
+        async def checked(request):
+            try:
+                return await handler(request)
+            except unlock.Locked as reason:
+                return _json_response({"ok":False, "error":"unlock_required", "scope":str(reason),
+                    "message":"Подтвердите доступ на устройстве."}, status=423)
+            except consent.Pending:
+                return _json_response({"ok": False, "error": "consent_required",
+                    "message": "Сначала выберите согласия при входе в приложение."}, status=428)
+        return checked
+
+    web_app.router.add_post("/api/club/ad-receipt", _ad_receipt_handler)
     for name, handler in routes:
+        handler = with_consent_check(handler)
         path = f"/api/club/{name}"
         web_app.router.add_get(path, handler)
         web_app.router.add_post(path, handler)

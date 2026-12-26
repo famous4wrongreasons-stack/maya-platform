@@ -100,6 +100,9 @@ def _owned_upcoming_record(
     if not authenticated_phone or not record_phone or authenticated_phone != record_phone:
         raise ClientRecordError("not_yours", "Эта запись принадлежит другому клиенту.", 403)
 
+    if record.get("deleted") or record.get("attendance") == -1 or record.get("visit_attendance") == -1:
+        raise ClientRecordError("record_cancelled", "Эта запись уже отменена.", 409)
+
     starts_at = _record_datetime(record)
     current = now or datetime.now(MOSCOW_TZ)
     if current.tzinfo is None:
@@ -109,6 +112,12 @@ def _owned_upcoming_record(
     if not starts_at:
         raise ClientRecordError("not_found", "У записи не найдено время.", 404)
     if starts_at <= current:
+        if action == "atmosphere":
+            raise ClientRecordError(
+                "too_late_to_change",
+                "Визит уже начался, изменить атмосферу через приложение нельзя.",
+                400,
+            )
         code = "too_late_to_cancel" if action == "cancel" else "too_late_to_reschedule"
         message = (
             "Запись уже началась, отменить её через приложение нельзя."

@@ -36,17 +36,30 @@ API_URL = "https://api.yookassa.ru/v3"
 DEFAULT_VAT_CODE = 1
 
 
+def _gift_key():
+    from pathlib import Path
+    path = Path(__file__).resolve().with_name(".gift-yookassa")
+    try:
+        return path.read_text().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def gifts_enabled():
+    return bool(_gift_key() and is_configured())
+
+
 def is_configured() -> bool:
     """Проверяет, заданы ли реквизиты магазина ЮKassa на сервере."""
     shop = getattr(config, "YUKASSA_SHOP_ID", None) or YUKASSA_SHOP_ID
-    secret = getattr(config, "YUKASSA_SECRET_KEY", None) or YUKASSA_SECRET_KEY
+    secret = _gift_key() or getattr(config, "YUKASSA_SECRET_KEY", None) or YUKASSA_SECRET_KEY
     return bool(str(shop or "").strip() and str(secret or "").strip())
 
 
-def _auth_header() -> str:
+def _auth_header(use_gift=True) -> str:
     """Basic auth: shop_id:secret_key в base64."""
     shop = getattr(config, "YUKASSA_SHOP_ID", None) or YUKASSA_SHOP_ID
-    secret = getattr(config, "YUKASSA_SECRET_KEY", None) or YUKASSA_SECRET_KEY
+    secret = (_gift_key() if use_gift else "") or getattr(config, "YUKASSA_SECRET_KEY", None) or YUKASSA_SECRET_KEY
     raw = f"{shop}:{secret}".encode()
     return "Basic " + base64.b64encode(raw).decode()
 
@@ -130,13 +143,13 @@ async def create_payment(
             f"{API_URL}/payments",
             json=payload,
             headers={
-                "Authorization": _auth_header(),
+                "Authorization": _auth_header(use_gift=bool(metadata.get("gift_id"))),
                 "Idempotence-Key": idempotence_key,
                 "Content-Type": "application/json",
             },
         )
     if r.status_code >= 400:
-        logger.error(f"ЮKassa create_payment {r.status_code}: {r.text}")
+        logger.error(f"ЮKassa create_payment {r.status_code}")
     r.raise_for_status()
     data = r.json()
     return {
@@ -157,6 +170,6 @@ async def get_payment_status(payment_id: str) -> dict:
             headers={"Authorization": _auth_header()},
         )
     if r.status_code >= 400:
-        logger.error(f"ЮKassa get_payment {payment_id} → {r.status_code}: {r.text}")
+        logger.error(f"ЮKassa get_payment {payment_id} → {r.status_code}")
     r.raise_for_status()
     return r.json()

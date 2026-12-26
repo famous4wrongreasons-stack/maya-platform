@@ -1,0 +1,7 @@
+[Unit]
+Description=Malesthetic status refresh
+[Timer]
+OnBootSec=120s
+OnUnitActiveSec=10min
+[Install]
+WantedBy=timers.target

@@ -159,7 +159,7 @@ def find_candidates(staff_id: int, slot_dt: datetime) -> list[dict]:
             continue
 
         # 152-ФЗ + Закон о рекламе: только клиенты с маркетинговым согласием
-        if not database.has_marketing_consent(client_id):
+        if not database.may_promote(client_id):
             continue
 
         # Персональные настройки: «освободилось окно» выключаем только при явном False
@@ -350,7 +350,7 @@ async def alert_admins_new_waitlist(app: Application) -> dict:
     return {"pending": len(pending), "alerted": alerted}
 
 
-async def offer_freed_slot(app: Application, staff_id: int, slot_dt: datetime) -> dict:
+async def offer_freed_slot(app: Application, staff_id: int, slot_dt: datetime, *, waitlist_only=True) -> dict:
     """
     Главная функция. Вызывается webhook'ом отмены.
     Находит кандидатов и шлёт им предложение.
@@ -426,7 +426,7 @@ async def offer_freed_slot(app: Application, staff_id: int, slot_dt: datetime) -
             logger.error(f"freed_slot: admin freed-slot notify: {e}")
 
     # 2) Скоринг по циклу — добиваем оставшихся (тот же мастер + «пора стричься»)
-    candidates = find_candidates(staff_id, slot_dt)
+    candidates = [] if waitlist_only else find_candidates(staff_id, slot_dt)
     cyc_sent = 0
     for c in candidates:
         if c["chat_id"] in notified_chats:

@@ -34,6 +34,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -241,7 +242,7 @@ class FakeYClients:
         self._check_fail()
         return list(self.services_by_staff.get(int(staff_id or 1460233), self.services_by_staff[1460233]))
 
-    def get_staff_schedule(self, staff_id: int, date_from: str, date_to: str) -> list[dict]:
+    def get_staff_schedule(self, staff_id: int, date_from: str, date_to: str, *, fresh: bool = False) -> list[dict]:
         if self.fail_crm:
             return [{"error": "YClients timeout"}]
         from datetime import date as _d, timedelta as _td
@@ -258,6 +259,15 @@ class FakeYClients:
 
     def _get(self, path: str, params=None):
         self._check_fail()
+        if path == "records/503759":
+            data = self.get_company_records(params["start_date"],params["end_date"])
+            return {"success":True, "data":data, "meta":{"total_count":len(data)}}
+        if path == "book_staff/503759":
+            return {"success": True, "data": [
+                {"id": 1461615, "rating": 4.95, "show_rating": 1, "comments_count": 20},
+                {"id": 1461618, "rating": 5, "show_rating": 0, "comments_count": 1},
+                {"id": 1460233, "rating": 5, "show_rating": 1, "comments_count": 0},
+            ]}
         if path.startswith("book_dates/"):
             p_dict = dict(params or []) if isinstance(params, list) else (params or {})
             sid = int(p_dict.get("staff_id") or 0)
@@ -374,6 +384,12 @@ class FakeYClients:
 
         bound = real_yc_mod.YClientsAPI.reschedule_booking
         return bound(self, record_id, new_datetime_str, service_ids, staff_id)
+
+    def set_record_atmosphere(self, record_id: int, atmosphere: str) -> dict:
+        import yclients as real_yc_mod
+
+        self.apply_atmosphere_to_comment = real_yc_mod.YClientsAPI.apply_atmosphere_to_comment
+        return real_yc_mod.YClientsAPI.set_record_atmosphere(self, record_id, atmosphere)
 
     def cancel_booking(self, record_id: int) -> dict:
         self._check_fail()
@@ -617,11 +633,13 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         web_ns = self.club_api.web
         self.web_app = web_ns.Application()
         self.web_app["bot_app"] = types.SimpleNamespace(bot=DummyBot())
+        self.send_push = AsyncMock(return_value=1)
         self.club_api.register_club_routes(
             self.web_app,
             yc=self.yc,
             vapid_private_key=self.vapid_pem,
             push_db_fn=self.open_push_db,
+            send_push_fn=self.send_push,
             now_fn=lambda: self.current_now,
         )
         if hasattr(self.web_app.router, "routes") and isinstance(self.web_app.router.routes, dict):
@@ -632,6 +650,22 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
             self.client = TestClient(self.server)
             await self.client.start_server()
 
+        from cryptography.hazmat.primitives.asymmetric import ec
+        self.fixture_key = ec.generate_private_key(ec.SECP256R1())
+        self.proofs = {}
+        raw_post, raw_get = self.client.post, self.client.get
+
+        async def post(path, *, headers=None, json=None):
+            token = (headers or {}).get("X-Session-Token") or (json or {}).get("session_token")
+            return await raw_post(path, headers=headers, json={**self.proofs.get(token,{}), **(json or {})})
+
+        async def get(path, *, headers=None):
+            if (headers or {}).get("X-Session-Token") in self.proofs:
+                return await post(path,headers=headers)
+            return await raw_get(path,headers=headers)
+        self.client.post = post
+        self.client.get = get
+
     async def asyncTearDown(self):
         self.yukassa_api.create_payment = self._orig_yk_create
         self.yukassa_api.get_payment_status = self._orig_yk_status
@@ -639,7 +673,227 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         self.tmp_dir.cleanup()
 
-    async def _login_via_telegram_bot(self, tg_user_id: int, name: str) -> str:
+    async def _unlock_op(self, token, **op):
+        return await self.client.post("/api/club/me", headers={"X-Session-Token":token},
+                                      json={"unlock_ui":1, "unlock":op})
+
+    def _sign_answer(self, challenge, purpose, key=None):
+        import base64
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        key = key or self.fixture_key
+        message = ("malesthetic.pro/unlock/v1/" + purpose + "/" + challenge["nonce"]).encode()
+        public = key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+        return {"key":base64.b64encode(public).decode(),
+                "signature":base64.b64encode(key.sign(message, ec.ECDSA(hashes.SHA256()))).decode()}
+
+    async def _prove(self, token, purpose):
+        start = await self._unlock_op(token, op="start", purpose=purpose, method="native")
+        self.assertEqual(start.status, 200)
+        ch = await start.json()
+        op = dict(op="finish", purpose=purpose, nonce=ch["nonce"], answer=self._sign_answer(ch,purpose))
+        finish = await self._unlock_op(token, **op)
+        self.assertEqual(finish.status, 200)
+        result = await finish.json()
+        if purpose == "disable":
+            self.proofs.pop(token, None)
+        else:
+            key = "finance_grant" if purpose=="finance" else "unlock_grant"
+            self.proofs.setdefault(token,{})[key] = result[key]
+        return op
+
+    async def test_unlock_entry_finance_lock(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
+        t = await self._login_via_telegram_bot(OWNER_TG_ID, "Demo")
+        h = {"X-Session-Token":t}
+        original = self.proofs.pop(t)
+        async def post(action, **kw):
+            return await self.client.post("/api/club/"+action,headers=h,json=kw)
+        info = await (await post("me", unlock_ui=1)).json()
+        self.assertTrue(info["device_lock"]["locked"])
+        self.assertNotIn("display_name",info)
+        for action in ("card","book","my_salary","report","schedule","dossier","shift","push"):
+            self.assertEqual((await post(action)).status,423)
+        ch = await (await self._unlock_op(t,op="start",purpose="entry",method="web")).json()
+        self.assertEqual(ch["method"],"native")
+        wrong = self._sign_answer(ch,"entry",ec.generate_private_key(ec.SECP256R1()))
+        self.assertEqual((await self._unlock_op(t,op="finish",purpose="entry",nonce=ch["nonce"],answer=wrong)).status,409)
+        op = await self._prove(t,"entry")
+        self.assertEqual((await self._unlock_op(t,**op)).status,409)
+        self.assertEqual((await post("report")).status,423)
+        self.assertEqual((await post("my_salary")).status,423)
+        self.assertEqual((await post("report",mode="security")).status,200)
+        self.assertEqual((await self._unlock_op(t,op="start",purpose="disable",method="native")).status,409)
+        await self._prove(t,"finance")
+        self.assertEqual((await post("report")).status,200)
+        self.assertEqual((await self._unlock_op(t,op="lock")).status,200)
+        self.assertEqual((await post("card")).status,423)
+        self.proofs[t] = original
+        self.assertEqual((await post("report")).status,423)
+
+    async def test_unlock_guest_optional(self):
+        a = await self._login_via_telegram_bot(GUEST_1_TG_ID,"А")
+        b = await self._login_via_telegram_bot(GUEST_2_TG_ID,"Б")
+        async def read(t):
+            return await self.client.post("/api/club/card",headers={"X-Session-Token":t},json={})
+        self.assertEqual((await read(a)).status,200)
+        await self._prove(a,"enable")
+        await self._prove(b,"enable")
+        self.proofs[a] = self.proofs[b]
+        self.assertEqual((await read(a)).status,423)
+        self.assertEqual((await read(b)).status,200)
+        await self._prove(a,"entry")
+        await self._prove(a,"disable")
+        self.assertEqual((await read(a)).status,200)
+        self.assertEqual((await self._unlock_op(b,op="start",purpose="finance",method="web")).status,409)
+
+    async def _entry(self, token, **kw):
+        return await self.client.post("/api/club/me", headers={"X-Session-Token":token},
+                                      json={"consent_ui":1,"only_consents":True,**kw})
+
+    def _decision(self, status, kind, yes):
+        d = {"purpose":kind, "version":status["versions"][kind],
+             "revision":status["revision"], "accept":yes}
+        if kind=="ads":
+            d.update(promotion=yes, promotion_version=status["versions"]["promotion"])
+        return d
+
+    async def _open_app(self, token):
+        view=await self._entry(token)
+        self.assertEqual(view.status,200)
+        status=(await view.json())["consents"]
+        for kind in ("account","ads"):
+            if (kind=="account" and status["account"]) or (kind=="ads" and status["ads"] is not None):
+                continue
+            response=await self._entry(token,decision=self._decision(status,kind,kind=="account"))
+            self.assertEqual(response.status,200)
+            status=(await response.json())["consents"]
+        self.assertTrue(status["ready"])
+        h={"X-Session-Token":token}
+        r=await self.client.post("/api/club/me",headers=h,json={"unlock_ui":1})
+        if (await r.json()).get("device_lock",{}).get("locked"):
+            await self._prove(token,"entry")
+            profile=await (await self.client.post("/api/club/me",headers=h,json={})).json()
+            if profile.get("role")=="owner":
+                await self._prove(token,"finance")
+        return status
+
+    async def test_consent_entry_separate_decisions(self):
+        import app_consent
+        tok=await self._login_via_telegram_bot(GUEST_1_TG_ID,"Гость",enroll=False)
+        cid=self.database.get_or_create_client(GUEST_1_TG_ID)
+        self.database.save_consent(cid,True,source="club_phone_login")
+        self.database.set_marketing_consent(cid,True)
+        hdr={"X-Session-Token":tok}
+        self.assertEqual((await self._entry("")).status,401)
+        for legacy in ({"accept_pdn":True},{"accept_marketing":"false"}):
+            self.assertEqual((await self._entry(tok,**legacy)).status,428)
+        view=await (await self._entry(tok)).json()
+        self.assertEqual(set(view),{"ok","consents"})
+        status=view["consents"]
+        self.assertFalse(status["account"])
+        self.assertIsNone(status["ads"])
+        self.assertFalse(app_consent.may_send(self.database,cid,"app_push"))
+        for route in ("card","book","schedule","wishes","report","subscription"):
+            self.assertEqual((await self.client.post("/api/club/"+route,headers=hdr,json={})).status,428)
+        ad=self._decision(status,"ads",True)
+        self.assertEqual((await self._entry(tok,decision=ad)).status,409)
+        decision=self._decision(status,"account",True)
+        for values in ({"version":"stale"},{"accept":"false"},{"accept":1},{"accept":None},
+                       {"purpose":"ads"},{"client_id":cid+1},{"revision":True}):
+            self.assertEqual((await self._entry(tok,decision={**decision,**values})).status,409)
+        res=await self._entry(tok,decision=decision)
+        state=(await res.json())["consents"]
+        self.assertTrue(state["account"])
+        self.assertFalse(state["ready"])
+        self.assertEqual((await self.client.post("/api/club/card",headers=hdr,json={})).status,428)
+        self.assertEqual((await self._entry(tok,decision=decision)).status,409)
+        self.assertEqual((await self._entry(tok,decision={**self._decision(state,"ads",True),"promotion":False})).status,409)
+        current=await self._open_app(tok)
+        self.assertFalse(current["ads"])
+        self.assertEqual((await self.client.post("/api/club/card",headers=hdr,json={})).status,200)
+        self.assertTrue(self.database.has_marketing_consent(cid))
+        new=await self._login_via_telegram_bot(GUEST_1_TG_ID,"Гость",enroll=False)
+        self.assertEqual((await (await self._entry(new)).json())["consents"],current)
+        with self.database._db() as c:
+            rows=c.execute("""SELECT e.purpose,e.decision,e.session_ref,d.content FROM app_consent_events e
+             JOIN app_consent_documents d USING(version) WHERE e.client_id=? ORDER BY e.id""",(cid,)).fetchall()
+        self.assertEqual([(r[0],r[1]) for r in rows],[("account",1),("promotion",0),("ads",0)])
+        self.assertTrue(all(r[2]!=tok and r[3] for r in rows))
+
+    async def test_app_marketing_channels_and_withdrawal(self):
+        import app_consent
+        a=await self._login_via_telegram_bot(GUEST_1_TG_ID,"Тест")
+        b=await self._login_via_telegram_bot(GUEST_2_TG_ID,"Другой")
+        cid=self.database.get_or_create_client(GUEST_1_TG_ID)
+        current=await self._open_app(a)
+        yes=self._decision(current,"ads",True)
+        accepted=(await (await self._entry(a,decision=yes)).json())["consents"]
+        self.assertTrue(accepted["ads"])
+        self.assertFalse(self.database.has_marketing_consent(cid))
+        for channel in ("app","app_push","sms","telegram","email","push"):
+            self.assertEqual(app_consent.may_send(self.database,cid,channel),channel in ("app","app_push"))
+        self.assertFalse((await (await self._entry(b)).json())["consents"]["ads"])
+        declined=(await (await self._entry(a,decision=self._decision(accepted,"ads",False))).json())["consents"]
+        self.assertTrue(declined["ready"])
+        self.assertFalse(app_consent.may_send(self.database,cid,"app_push"))
+        self.assertEqual((await self._entry(a,decision=yes)).status,409)
+        self.assertTrue(self.database.has_valid_consent(cid))
+        again=(await (await self._entry(a,decision=self._decision(declined,"ads",True))).json())["consents"]
+        other=await self._login_via_telegram_bot(GUEST_1_TG_ID,"Другой телефон")
+        withdrawn=(await (await self._entry(a,decision=self._decision(again,"account",False))).json())["consents"]
+        self.assertFalse(withdrawn["account"])
+        self.assertFalse(app_consent.may_send(self.database,cid,"app"))
+        self.assertEqual((await self._entry(a)).status,401)
+        self.assertEqual((await self._entry(other)).status,401)
+        self.assertEqual((await self._entry(b)).status,200)
+
+    async def test_app_consent_legacy_phone_and_versioning(self):
+        import app_consent
+        from unittest.mock import patch
+        guest = self.database.get_client(GUEST_1_TG_ID)
+        cid = guest["id"]
+        a = "only_phone_session_for_qa"
+        b = "other_phone_session_for_qa"
+        self.database.create_web_session(a, phone_hash=guest["phone_hash"])
+        self.database.create_web_session(b, phone_hash=guest["phone_hash"])
+        current = await self._open_app(a)
+        opt_in = self._decision(current, "ads", True)
+        accepted = (await (await self._entry(a, decision=opt_in)).json())["consents"]
+        self.assertTrue(accepted["ads"])
+        with patch.dict(app_consent.VERSIONS, promotion="new-doc"):
+            self.assertFalse(app_consent.may_send(self.database, cid, "app_push"))
+            waiting = (await (await self._entry(a)).json())["consents"]
+            self.assertTrue(waiting["account"])
+            self.assertIsNone(waiting["ads"])
+            self.assertFalse(waiting["ready"])
+            stale = self._decision(accepted, "ads", True)
+            self.assertEqual((await self._entry(a, decision=stale)).status, 409)
+        result = await self._entry(a, decision=self._decision(accepted, "account", False))
+        self.assertEqual(result.status, 200)
+        self.assertEqual((await self._entry(b)).status, 401)
+        self.assertTrue(self.database.has_valid_consent(cid))
+        self.assertFalse(app_consent.may_send(self.database, cid, "app"))
+
+    async def test_app_consent_new_user_exit_and_no_implicit_grant(self):
+        import app_consent
+        uid = 805004002
+        token = await self._login_via_telegram_bot(uid, "Тест", enroll=False)
+        hdr = {"X-Session-Token":token}
+        self.assertEqual((await self.client.post("/api/club/me", headers=hdr, json={})).status, 428)
+        self.assertFalse(self.database.has_valid_consent_by_chat_id(uid))
+        self.assertEqual((await self.client.post("/api/club/logout", headers=hdr, json={})).status, 200)
+        self.assertFalse(self.database.has_valid_consent_by_chat_id(uid))
+        token = await self._login_via_telegram_bot(uid, "Тест", enroll=False)
+        status = await self._open_app(token)
+        self.assertTrue(self.database.has_valid_consent_by_chat_id(uid))
+        self.assertFalse(self.database.has_made_marketing_decision_by_chat_id(uid))
+        response = await self._entry(token, decision=self._decision(status, "account", False))
+        self.assertEqual(response.status, 200)
+        self.assertFalse(self.database.has_valid_consent_by_chat_id(uid))
+        self.assertFalse(self.database.has_made_marketing_decision_by_chat_id(uid))
+
+    async def _login_via_telegram_bot(self, tg_user_id: int, name: str, enroll=True) -> str:
         resp = await self.client.post("/api/club/login", json={})
         self.assertEqual(resp.status, 200)
         login_data = await resp.json()
@@ -663,6 +917,7 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         # Повторное использование одноразового nonce — expired
         p3 = await (await self.client.post("/api/club/poll", json={"nonce": nonce})).json()
         self.assertEqual(p3["status"], "expired")
+        if enroll:await self._open_app(tok)
         return tok
 
     # ─── СЦЕНАРИЙ 1: Скрытая установка, манифест, SW, QR и роли ───────────────
@@ -774,6 +1029,404 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("16:00", c_json["available_slots"])
 
     # ─── СЦЕНАРИЙ 3: Неразрушающий перенос с мультиуслугой и скидками + отмена ─
+
+    async def test_grid_exact_phone_lookup_is_private_and_read_only(self):
+        owner = await self._login_via_telegram_bot(OWNER_TG_ID, "Руководитель")
+        master = await self._login_via_telegram_bot(MASTER_ILYA_TG_ID, "Мастер")
+        guest = await self._login_via_telegram_bot(GUEST_1_TG_ID, "Гость")
+        phone = "70000000001"
+        calls = []
+        cards = [{"id": 11, "name": "Антон", "phone": "+7 (000) 000-00-01"},
+                 {"id": 12, "name": "Другой", "phone": "+70000000002"}]
+
+        def search(path, payload):
+            self.assertEqual(path, f"company/{self.yc.company_id}/clients/search")
+            self.assertEqual(payload["fields"], ["id", "name", "phone"])
+            calls.append(payload["filters"][0]["state"]["value"])
+            return {"success": True, "data": cards}
+
+        self.yc._post = search
+        async def lookup(token, raw=phone, **kw):
+            return await self.client.post("/api/club/schedule", headers={"X-Session-Token": token},
+                json={"mode": "staff_client_lookup", "client_phone": raw, **kw})
+        for token, expected in (("", 401), (master, 403), (guest, 403)):
+            self.assertEqual((await lookup(token, role="owner")).status, expected)
+        self.assertEqual((await lookup(owner, company_id=1)).status, 403)
+        for partial in ("7000", "+7000000000", "8000000000"):
+            self.assertEqual((await lookup(owner, partial)).status, 400)
+        self.assertEqual(calls, [])
+        for raw in ("+7 (000) 000-00-01", "80000000001", "0000000001"):
+            result = await lookup(owner, raw, staff_id=1460233)
+            self.assertEqual(await result.json(), {"ok": True, "client_name": "Антон"})
+        self.assertEqual(calls, ["0000000001"] * 3)
+        cards.append({"id": 13, "name": "Дубль", "phone": phone})
+        self.assertEqual((await (await lookup(owner)).json())["client_name"], "")
+        cards.pop()
+        self.assertEqual((await (await lookup(owner, "70000000003")).json())["client_name"], "")
+        self.yc._post = lambda *_: {"success": False}
+        self.assertEqual((await lookup(owner)).status, 502)
+        self.assertFalse(self.sent_admin_messages)
+
+    async def test_owner_session_management(self):
+        from datetime import datetime, timedelta
+        owner = await self._login_via_telegram_bot(OWNER_TG_ID, "Руководитель")
+        staff = await self._login_via_telegram_bot(MASTER_ILYA_TG_ID, "Мастер")
+        guest = await self._login_via_telegram_bot(GUEST_1_TG_ID, "Гость")
+        async def security(token, op="view", **extra):
+            return await self.client.post("/api/club/report", headers={"X-Session-Token":token},
+                json={"mode":"security","operation":op,"device_class":"Android",**extra})
+        for tok, code in [("",401),(staff,403),(guest,403)]:
+            self.assertEqual((await security(tok,role="owner")).status,code)
+        view = await security(owner)
+        self.assertEqual(view.status,200)
+        data = await view.json()
+        self.assertFalse(any(t in str(data) for t in (owner,staff,guest)))
+        me = next(d for d in data["devices"] if d["current"])
+        other = next(d for d in data["devices"] if d["role"]=="master")
+        import club_security
+        self.assertTrue(club_security.live_push(self.database,staff,other["sid"]))
+        self.assertFalse(club_security.live_push(self.database,staff,me["sid"]))
+        self.assertLessEqual(datetime.fromisoformat(other["expires"]),datetime.now()+timedelta(days=7))
+        for op, target, confirm, status in [("revoke",me["ref"],True,409),("block",me["actor"],True,409),
+                    ("revoke",other["ref"],False,400),("revoke",other["ref"],True,200)]:
+            self.assertEqual((await security(owner,op,target=target,confirm=confirm)).status,status)
+        self.assertFalse(club_security.live_push(self.database,staff,other["sid"]))
+        self.assertIsNone(self.database.get_web_session(staff))
+        self.assertEqual((await security(owner,"block",target=other["actor"],confirm=True)).status,200)
+        fresh = await self._login_via_telegram_bot(MASTER_ILYA_TG_ID, "Мастер",enroll=False)
+        self.assertIsNone(self.database.get_web_session(fresh))
+        self.assertEqual((await security(fresh)).status,401)
+        self.assertEqual((await security(owner,"unblock",target=other["actor"],confirm=True)).status,200)
+        self.assertIsNone(self.database.get_web_session(fresh))
+        fresh = await self._login_via_telegram_bot(MASTER_ILYA_TG_ID, "Мастер",enroll=False)
+        self.assertEqual((await security(fresh)).status,423)
+        await self._open_app(fresh)
+        self.assertEqual((await security(fresh)).status,403)
+        with self.database._db() as db:
+            db.execute("UPDATE web_sessions SET last_seen_at=? WHERE token IN (?,?)",
+                       ((datetime.now()-timedelta(hours=49)).isoformat(),fresh,guest))
+        self.assertIsNone(self.database.get_web_session(fresh))
+        self.assertTrue(self.database.get_web_session(guest))
+
+    async def test_native_security_privacy(self):
+        import native_fcm
+        token = "a"*90
+        bound = native_fcm.subscription(token, "11111111-1111-4111-8111-111111111111", 10)
+        msg = native_fcm.message(bound,10,"security.login","security")
+        self.assertEqual(msg["data"]["event"],"security.login")
+        self.assertEqual(set(msg["data"]),{"binding","tag","event"})
+
+    async def test_private_note_at_rest(self):
+        db = self.database
+        db.save_client_wishes("Проверка пожеланий",yc_client_id=7001)
+        db.save_master_client_note(42,"Проверка заметок",yc_client_id=7001)
+        with db._db() as c:
+            for sql in ("SELECT wishes FROM client_wishes","SELECT note FROM master_client_notes"):
+                raw = c.execute(sql).fetchone()[0]
+                self.assertTrue(raw.startswith("me1:") and "Проверка" not in raw)
+        self.assertEqual(db.get_client_wishes(yc_client_id=7001)["wishes"],"Проверка пожеланий")
+        self.assertEqual(db.get_master_client_note(42,yc_client_id=7001)["note"],"Проверка заметок")
+
+    async def test_club_directory_permissions_and_dates(self):
+        import club_insights as ci
+        from datetime import timedelta
+        from pathlib import Path
+        owner = await self._login_via_telegram_bot(OWNER_TG_ID, "Руководитель")
+        staff = await self._login_via_telegram_bot(MASTER_ILYA_TG_ID, "Мастер")
+        guest = await self._login_via_telegram_bot(GUEST_1_TG_ID, "Гость")
+        async def report(token, mode, **kw):
+            return await self.client.post("/api/club/report", headers={"X-Session-Token": token},
+                                          json={"mode":mode, **kw})
+        for mode in ("clients", "maya_clients", "today_brief", "client_limit"):
+            for token, status in (("",401),(staff,403),(guest,403)):
+                self.assertEqual((await report(token,mode,days=90,role="owner")).status, status)
+            self.assertEqual((await report(owner,mode,company_id=123)).status,403)
+        day = self.current_now.date()
+        def event(i,who,sid,age):
+            return [i,who,sid,(day-timedelta(days=age)).isoformat()+" 10:00",int(age>=0),60,2000]
+        a,b=1461615,1460233
+        rows = [event(1,1,a,120),event(2,2,a,60),event(3,3,a,59),event(4,4,a,130),
+                event(5,4,b,-2),event(6,5,a,150),event(7,5,b,1),event(8,6,a,119),
+                event(9,7,b,150),event(10,7,b,90),event(11,7,b,5),event(12,8,b,100)]
+        contacts={str(i):["Гость "+str(i), "", ""] for i in range(1,10)}
+        contacts["1"]=ci._contact({"name":"Иван","phone":"79001239876"})
+        contacts["6"]=ci._contact({"name":"Михаил","phone":"79001239876"})
+        snap={"schema":1,"branch":503759,"updated":self.current_now.timestamp(),"full":self.current_now.timestamp(),
+              "contacts":contacts,"events":rows}
+        ci.store_file(Path(self.db_path).with_name(".club-insights-503759.enc"),snap)
+        value=await (await report(owner,"today_brief")).json()
+        self.assertEqual((value["count"],value["lost"],value["risk"],value["booked"]),(9,1,3,1))
+        bar=next(m for m in value["masters"] if m["staff_id"]==b)
+        self.assertEqual((bar["prev"]["pct"],bar["now"]["pct"],bar["change"]),(100,50,-50))
+        answer=await (await report(owner,"maya_clients",question="Каких клиентов потерял Стас?")).json()
+        self.assertEqual((answer["staff_id"],answer["total"]),(a,1))
+        self.assertIn("Иван",answer["reply"])
+        self.assertNotIn("79001239876",answer["reply"])
+        for query in ["Когда был Иван?", "Когда у Стаса был Иван?", "Найди 9876"]:
+            found=await (await report(owner,"maya_clients",question=query)).json()
+            self.assertIn("Иван",found["reply"])
+        res=await (await report(owner,"clients",staff_id=a,status="other")).json()
+        self.assertEqual(res["total"],1)
+        self.assertEqual(res["items"][0]["status"],"active")
+        risk=await (await report(owner,"clients",staff_id=a,status="risk")).json()
+        self.assertEqual([i["days"] for i in risk["items"]],[60,119])
+        booked=await (await report(owner,"clients",staff_id=a,status="booked")).json()
+        self.assertEqual(booked["items"][0]["next_master"],"Илья Третьяков")
+        self.assertEqual((await report(owner,"client_limit",days=1)).status,400)
+        self.assertEqual((await report(owner,"client_limit",days=90)).status,200)
+        self.assertEqual((await (await report(owner,"clients",status="lost")).json())["total"],3)
+
+    async def test_automatic_maya_offer_before_visit(self):
+        import asyncio
+        import master_maya as mm
+        import native_fcm
+        from datetime import timedelta
+        sid, other = 1460233,1461618
+        now = self.current_now
+        self.addCleanup(mm.observe, [], set(), now)
+        token = "test-personal-schedule"
+        self.database.create_web_session(token,chat_id=-200202,staff_id=sid)
+        headers = {"X-Session-Token":token}
+        self.yc.schedules[(sid,"2027-01-04")] = [{"from":"10:00","to":"18:00"}]
+        self.yc.services_by_staff[sid] = [{"title":"Массаж","price_min":400,"id":401,"duration":300}]
+        visit = {"id":20,"client":{"id":7,"name":"ЛичныйГость","phone":"+79995550000"},
+                 "datetime":"2027-01-04 12:15:00","staff_id":sid,"length":3600,
+                 "services":[{"id":101,"title":"Мужская стрижка"}],"attendance":0}
+        self.yc.records={20:visit}
+        sent=[]
+        async def sender(master, **data):
+            self.assertEqual(master,{"staff_id":sid})
+            self.assertEqual(data["data"],{"event":"maya.offer"})
+            self.assertEqual(data["url"],"/app/?tab=chat")
+            self.assertNotIn("ЛичныйГость",str(data))
+            self.assertNotIn("79995550000",str(data))
+            self.assertNotIn("Массаж",str(data))
+            sent.append(data)
+            return 1
+        async def run(at=now, push=sender):
+            mm.observe(self.yc.records.values(),{sid,other},at)
+            await mm.deliver(self.yc,self.open_push_db,push,lambda:at)
+        async def automatic(**kw):
+            resp=await self.client.post("/api/club/schedule",headers=headers,json={
+                "mode":"master_chat","automatic":True,**kw})
+            self.assertEqual(resp.status,200)
+            return await resp.json()
+        data={"fcm_token":"a"*150,"binding":"d8b04564-cef4-4dd9-8eaf-c0db8fad7546"}
+        self.assertEqual((await self.client.post("/api/club/push",headers=headers,json={
+            "mode":"native_bind",**data})).status,428)
+        await run()
+        self.assertFalse(sent)
+        await self._open_app(token)
+        self.assertEqual((await self.client.post("/api/club/push",headers=headers,json={
+            "mode":"native_bind",**data})).status,200)
+        await run(now-timedelta(seconds=1))
+        self.assertFalse(sent)
+        self.assertFalse((await automatic()).get("reply"))
+        self.yc.records[21]=dict(visit,id=21,client=None,services=[],datetime="2027-01-04 13:15:00")
+        await run()
+        self.assertFalse(sent)
+        self.assertFalse((await automatic()).get("reply"))
+        del self.yc.records[21]
+        self.database.save_client_wishes("Не предлагать допуслуги",yc_client_id=7)
+        await run()
+        self.assertFalse(sent)
+        self.database.save_client_wishes("Оставить длину",yc_client_id=7)
+        await run(push=lambda *args,**kwargs: asyncio.sleep(0,result=0))
+        await run()
+        self.assertEqual(len(sent),1)
+        auto = await automatic()
+        self.assertIn("массаж",auto["reply"].lower())
+        self.assertNotIn("79995550000",auto["reply"])
+        self.assertFalse((await automatic(seen=auto["advice_key"])).get("reply"))
+        self.assertEqual(mm.automatic_reply(self.yc,other,now),{})
+        await run()
+        self.assertEqual(len(sent),1)
+        sub=native_fcm.subscription(data["fcm_token"],data["binding"],sid)
+        msg=native_fcm.message(sub,sid,"maya.offer","tag")
+        self.assertEqual(msg["data"]["event"],"team_chat")
+        self.assertEqual(msg["android"]["ttl"],"60s")
+        self.assertEqual(set(msg["data"]),{"event","binding","tag"})
+        visit["staff_id"]=other
+        self.assertNotIn("reply",await automatic())
+        await run()
+        self.assertEqual(len(sent),1)
+        visit["staff_id"]=sid
+        visit["datetime"]="2027-01-04 12:13:00"
+        visit["attendance"]=-1
+        await run()
+        self.assertFalse(mm.has_due())
+        visit["attendance"]=0
+        await run()
+        self.assertEqual(len(sent),2)
+        self.assertNotEqual(sent[0]["tag"],sent[1]["tag"])
+        visit["datetime"]="2027-01-04 12:01:00"
+        await run()
+        self.assertEqual(len(sent),2)
+        visit["datetime"]="2027-01-04 12:12:00"
+        with self.database._db() as conn:
+            conn.execute("UPDATE web_sessions SET revoked=1 WHERE token=?",(token,))
+        await run()
+        self.assertEqual(len(sent),2)
+        await run(now+timedelta(minutes=15))
+        self.assertFalse(mm.has_due())
+
+    async def test_maya_master_only_own_shift(self):
+        sid, other = 1460233, 1461618
+        # Web sessions without a Telegram staff binding, like the phone-login flow.
+        for i, staff in enumerate((sid, other)):
+            self.database.create_web_session(f"staff{i}", chat_id=-202000-i, staff_id=staff)
+        h = {"X-Session-Token":"staff0"}
+        peer = {"X-Session-Token":"staff1"}
+        owner = {"X-Session-Token":await self._login_via_telegram_bot(OWNER_TG_ID,"Стас")}
+        guest = {"X-Session-Token":await self._login_via_telegram_bot(GUEST_1_TG_ID,"Гость")}
+
+        async def post(headers=h, **payload):
+            return await self.client.post("/api/club/schedule", headers=headers, json={"mode":"master_chat", **payload})
+
+        async def ask(q="", headers=h, **data):
+            resp = await post(headers, question=q, **data)
+            self.assertEqual(resp.status,200)
+            return await resp.json()
+
+        self.assertEqual((await post({})).status,401)
+        for headers in (guest,owner):
+            self.assertEqual((await post(headers)).status,403)
+        self.assertEqual((await (await post()).json())["error"], "consent_required")
+        for headers in (h,peer,owner,guest):
+            await self._open_app(headers["X-Session-Token"])
+            me = await (await self.client.post("/api/club/me", headers=headers, json={})).json()
+            self.assertEqual(me["maya_work"],headers==owner)
+        for field in ({"staff_id":other},{"client_id":1},{"target_staff_id":other},{"chat_id":OWNER_TG_ID}):
+            self.assertEqual((await post(**field)).status,403)
+        self.assertEqual((await post(date="2025-01-01")).status,400)
+        self.assertEqual((await post(question="*"*501)).status,400)
+        self.assertEqual((await self.client.post("/api/club/report",headers=h,json={"mode":"maya_clients"})).status,403)
+
+        self.yc.schedules[(sid,"2027-01-04")] = [{"from":"10:00","to":"16:00"}]
+        massage={"id":401,"title":"Массаж","price_min":400,"duration":300,"cost":380}
+        haircut={"id":101,"title":"Стрижка","cost":1700}
+        rec={"id":100, "client":{"id":1,"name":"Егор","phone":"+79999990000"}, "datetime":"2027-01-04 13:00:00",
+             "staff_id":sid,"company_id":503759,"services":[haircut],"length":3600,"attendance":0}
+        old=dict(rec,id=99,datetime="2026-12-10 12:00:00",services=[massage],attendance=1)
+        hidden=dict(old,id=98,datetime="2026-12-15 13:00:00",services=[{"title":"Чужой визит"}],staff_id=other)
+        foreign=dict(rec,id=101,staff_id=other,client={"id":7,"name":"Секрет"})
+        future=dict(rec,id=102,datetime="2027-01-05 14:00:00")
+        cancelled=dict(rec,id=103,datetime="2027-01-04 14:00:00",attendance=-1,client={"id":3,"name":"Отмена"})
+        self.yc.records={r["id"]:r for r in (rec,old,hidden,foreign,future,cancelled)}
+        self.yc.services_by_staff[sid]=[haircut,massage]
+        self.database.save_client_wishes("Тише, пожалуйста",yc_client_id=1)
+        self.database.save_master_client_note(sid,"Ножницы",yc_client_id=1)
+        self.database.save_master_client_note(other,"Секрет",yc_client_id=1)
+        brief=await ask()
+        self.assertEqual(brief["record_id"],100)
+        for t in ("Егор","Тише","Ножницы","Массаж","400","05.01","10.12.2026"):
+            self.assertIn(t,brief["reply"])
+        for t in ("Секрет","Чужой","Отмена","7999999"):
+            self.assertNotIn(t,str(brief))
+        self.assertIn("Секрет",(await ask(headers=peer))["reply"])
+        self.assertEqual(len((await ask("Мои записи"))["choices"]),1)
+        self.assertEqual((await ask("Записи завтра"))["choices"][0]["record_id"],102)
+        self.assertIn("записи у вас сейчас нет",(await ask("Карточка",record_id=101))["reply"])
+        self.assertIn("Егор",(await ask("Кто в 13:00?"))["reply"])
+        self.assertIn("только ваши",(await ask("Выручка салона"))["reply"])
+        self.assertIn("14:00–16:00",(await ask("Окна"))["reply"])
+        self.yc.records[104]=dict(rec,id=104,datetime="2027-01-04 14:00:00",services=[],client=None)
+        self.assertIn("15:00–16:00",(await ask("Окна"))["reply"])
+        self.assertNotIn("400",(await ask("Апсейл"))["reply"])
+        del self.yc.records[104]
+        self.database.save_client_wishes("Без допуслуг",yc_client_id=1)
+        self.assertNotIn("400",(await ask("Что предложить?"))["reply"])
+        self.yc.records[100]["staff_id"]=other
+        self.assertNotIn("Егор",str(await ask("Пожелания",record_id=100)))
+        self.yc.fail_crm=True
+        self.assertEqual((await post(question="Окна")).status,502)
+        self.assertEqual(self.yc.create_calls,0)
+
+    async def test_club_windows_and_advice(self):
+        import club_insights as ci
+        self.assertEqual(ci.gaps([(600,780),(840,900)],[(590,640),(620,660),(710,830)]),[(660,710),(840,900)])
+        m = 1460233
+        self.yc.schedules[(m,"2027-01-05")] = [{"from":"10:00","to":"14:00"}]
+        massage={"id":401,"title":"Массаж","price_min":400,"duration":300,"cost":380}
+        haircut={"id":101,"title":"Мужская стрижка","cost":1700}
+        rec={"id":100,"client":{"id":1,"name":"Гость"},"datetime":"2027-01-05 10:00:00",
+             "staff_id":m,"services":[haircut],"length":3600,"attendance":0}
+        old=dict(rec,id=99,datetime="2026-12-10 12:00:00",services=[massage],attendance=1)
+        self.yc.records={99:old,100:rec}
+        self.yc.services_by_staff[m]=[haircut,massage]
+        def extra(**opts):
+            args=dict(rec=rec,history=[old],catalog=[massage],slots=[(600,840)],day_records=[rec],now=self.current_now)
+            return ci.offer(**{**args,**opts})
+        self.assertTrue(extra()["history"])
+        self.assertFalse(extra(history=[dict(old,attendance=-1)])["history"])
+        self.assertIsNone(extra(wishes="Не предлагать дополнительные услуги"))
+        self.assertIsNone(extra(rec=dict(rec,services=[haircut,massage])))
+        self.assertIsNone(extra(day_records=[rec,dict(rec,id=201,datetime="2027-01-05 11:00:00")]))
+        self.assertIsNone(extra(rec=old))
+        tok=await self._login_via_telegram_bot(MASTER_ILYA_TG_ID,"Мастер")
+        hdr={"X-Session-Token":tok}
+        result=await (await self.client.post("/api/club/schedule",headers=hdr,json={"date":"2027-01-05"})).json()
+        self.assertEqual(result["records"][0]["advice"]["price"],400)
+        details=await (await self.client.post("/api/club/dossier",headers=hdr,json={"record_id":100})).json()
+        self.assertEqual(details["advice"]["title"],"Массаж")
+        self.assertEqual((await self.client.post("/api/club/schedule",headers=hdr,json={"staff_id":1461615})).status,403)
+        self.assertEqual(self.yc.create_calls,0)
+
+    async def test_master_reviews_privacy_scope_and_pages(self):
+        route = "/api/club/masters"
+        body = {"reviews_staff_id": 1461615}
+        self.assertEqual((await self.client.post(route, json=body)).status, 401)
+        token = await self._login_via_telegram_bot(GUEST_1_TG_ID, "Тест")
+        headers = {"X-Session-Token": token}
+
+        async def post(payload):
+            return await self.client.post(route, headers=headers, json=payload)
+
+        self.assertEqual((await post(dict(body, company_id=999))).status, 403)
+        self.assertEqual((await post(dict(body, page=0))).status, 400)
+        self.assertEqual((await post({"reviews_staff_id": 999})).status, 400)
+        self.assertEqual((await post({"reviews_staff_id": 1461618})).status, 404)
+        self.assertEqual((await (await post({"reviews_staff_id": 1460233})).json())["reviews"], [])
+        catalog = (await (await post({})).json())["masters"]
+        self.assertEqual(catalog[0]["rating"], 4.95)
+        self.assertFalse(catalog[1]["reviews_enabled"])
+
+        example = {"master_id": "1461615", "salon_id": 503759, "type": "1",
+                   "rating": "4", "date": "2026-12-12 14:30:00", "text": "Отзыв",
+                   "user_phone": "private", "user_name": "private", "record_id": 111}
+        calls = []
+
+        def comments(path, params):
+            calls.append((path, params))
+            invalid = [{"master_id": 1461618}, {"type": 0}, {"salon_id": 999},
+                       {"is_published": 0}, {"text": "   "}, {"is_deleted": True}]
+            rows = [dict(example, id=i+1, **change) for i, change in enumerate(invalid)]
+            rows.extend(dict(example, id=i+10, text=str(i)) for i in range(11))
+            rows.append(dict(example, id=21, text="Тест +7 (900) 000-00-00 a@example.org @hidden"))
+            return {"success": True, "data": rows}
+
+        self.yc._get = comments
+        first = await (await post(body)).json()
+        second = await (await post(dict(body, page=2))).json()
+        self.assertEqual(calls, [("comments/503759/", {"staff_id": 1461615, "page": 1, "count": 100})])
+        self.assertEqual(first["total"], 12)
+        self.assertTrue(first["has_more"])
+        self.assertFalse(second["has_more"])
+        self.assertEqual([r["text"] for r in first["reviews"]], list(map(str, range(10))))
+        self.assertEqual(second["reviews"][-1], {"rating": 4, "date": "2026-12-12",
+                         "text": "Тест [телефон скрыт] [контакт скрыт] [контакт скрыт]"})
+        self.assertNotIn("private", str(first))
+        self.assertEqual(self.yc.create_calls, 0)
+
+    async def test_master_reviews_outage_preserves_catalog(self):
+        token = await self._login_via_telegram_bot(GUEST_1_TG_ID, "Тест")
+        headers = {"X-Session-Token": token}
+        self.yc.fail_crm = True
+        catalog = await (await self.client.post("/api/club/masters", headers=headers, json={})).json()
+        self.assertEqual(len(catalog["masters"]), 5)
+        self.assertNotIn("rating", catalog["masters"][0])
+        res = await self.client.post("/api/club/masters", headers=headers, json={"reviews_staff_id": 1461615})
+        self.assertEqual(res.status, 502)
 
     async def test_03_non_destructive_move_preserves_discounts_and_ownership_guard(self):
         guest1_tok = await self._login_via_telegram_bot(GUEST_1_TG_ID, "Дмитрий Тестов")
@@ -1049,6 +1702,91 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
             cnt = conn.execute("SELECT COUNT(*) FROM master_push_subscriptions WHERE endpoint = ?", (endpoint,)).fetchone()[0]
         self.assertEqual(cnt, 0)
 
+    async def test_06_android_native(self):
+        tok = await self._login_via_telegram_bot(MASTER_ILYA_TG_ID, "Илья")
+        second = await self._login_via_telegram_bot(MASTER_ILYA_TG_ID, "Илья")
+        guest = await self._login_via_telegram_bot(GUEST_1_TG_ID, "Гость")
+        async def call(mode, token="", status=200, **payload):
+            res = await self.client.post("/api/club/push",
+                headers={"X-Session-Token": token} if token else {},
+                json={"mode": mode, **payload})
+            self.assertEqual(res.status, status, mode)
+            return await res.json()
+        import native_fcm
+        data = {"fcm_token": "a" * 150, "binding": "d8b04564-cef4-4dd9-8eaf-c0db8fad7546"}
+        await call("native_bind", status=401, **data)
+        await call("native_bind", guest, 403, **data)
+        await call("native_bind", tok, 400, **dict(data, fcm_token="malformed"))
+        await call("native_bind", tok, 400, **dict(data, binding="malformed"))
+        await call("subscribe", tok, 400, subscription={"endpoint":"fcm:forged","keys":{"p256dh":"a","auth":"a"}})
+        ticket = (await call("android_start", tok))["ticket"]
+        await call("native_bind", tok, **data)
+        await call("android_key", status=403, ticket=ticket)
+        self.assertTrue((await call("status", tok, android=True))["native"])
+        self.assertFalse((await call("status", second, android=True))["native"])
+        await call("test", second, 409, android=True)
+        await call("native_bind", tok, **dict(data, fcm_token="b" * 150))
+        self.assertEqual((await call("status", tok, android=True))["devices_count"], 1)
+        await call("test", tok, android=True)
+        new = native_fcm.subscription("b" * 150, data["binding"], 1)
+        self.assertEqual(self.send_push.await_args.kwargs["only_endpoint"], new["endpoint"])
+        self.assertEqual(set(native_fcm.message(new, 1, "record.create", "name")["data"]), {"event","tag","binding"})
+        with self.assertRaises(ValueError):
+            native_fcm.message(new, 2, "record.create", "name")
+        await call("native_bind", second, **data)
+        await call("unsubscribe", tok, android=True)
+        self.assertTrue((await call("status", second, android=True))["native"])
+        await self.client.post("/api/club/logout", headers={"X-Session-Token": second}, json={})
+        self.assertEqual((await call("status", tok, android=True))["devices_count"], 0)
+
+    async def test_06_android_push_handoff(self):
+        tok = await self._login_via_telegram_bot(MASTER_ILYA_TG_ID, "Илья")
+        second = await self._login_via_telegram_bot(MASTER_ILYA_TG_ID, "Илья")
+        guest = await self._login_via_telegram_bot(GUEST_1_TG_ID, "Гость")
+        async def call(mode, token="", status=200, **payload):
+            res = await self.client.post("/api/club/push",
+                headers={"X-Session-Token": token} if token else {},
+                json={"mode": mode, **payload})
+            self.assertEqual(res.status, status, mode)
+            return await res.json()
+        async def start():
+            return (await call("android_start", tok))["ticket"]
+        endpoint = "https://fcm.googleapis.com/fcm/send/fixture:1234567890"
+        sub = {"endpoint": endpoint, "keys": {"p256dh": "B"*87, "auth": "A"*22}}
+        await call("android_start", status=401)
+        await call("android_start", guest, 403)
+        await call("android_bind", status=403, ticket="unknown", subscription=sub)
+        first = await start()
+        ticket = await start()
+        self.assertNotEqual(ticket, first)
+        self.assertNotIn(tok, ticket)
+        await call("android_key", status=403, ticket=first)
+        await call("android_bind", second, 403, ticket=ticket, subscription=sub)
+        self.assertIn("public_key", await call("android_key", ticket=ticket))
+        await call("android_bind", status=400, ticket=ticket, subscription={**sub, "endpoint": "https://invalid.test/"})
+        self.assertEqual(await call("android_bind", ticket=ticket, subscription=sub), {"ok": True, "subscribed": True})
+        await call("android_bind", status=403, ticket=ticket, subscription=sub)
+        self.assertTrue((await call("status", tok, android=True))["subscribed"])
+        other = await call("status", second, android=True)
+        self.assertEqual(other["devices_count"], 1)
+        self.assertFalse(other["subscribed"])
+        await call("test", second, 409, android=True)
+        self.send_push.assert_not_awaited()
+        await call("test", tok, android=True)
+        self.assertEqual(self.send_push.await_args.kwargs["only_endpoint"], endpoint)
+        await call("unsubscribe", second, android=True)
+        self.assertTrue((await call("status", tok, android=True))["subscribed"])
+        await call("unsubscribe", tok, android=True)
+        self.assertFalse((await call("status", tok, android=True))["subscribed"])
+        ticket = await start()
+        with patch.object(self.club_api, "time", types.SimpleNamespace(monotonic=lambda: float("inf"))):
+            await call("android_bind", status=403, ticket=ticket, subscription=sub)
+        await call("android_bind", ticket=await start(), subscription=sub)
+        ticket = await start()
+        await self.client.post("/api/club/logout", headers={"X-Session-Token": tok}, json={})
+        await call("android_bind", status=403, ticket=ticket, subscription=sub)
+        self.assertEqual((await call("status", second, android=True))["devices_count"], 0)
+
     # ─── СЦЕНАРИЙ 7: Четверговые зарплаты (Ср 23:59, Чт 00:00, Новый год) ───
 
     async def test_07_thursday_salaries_new_year_crm_failure_and_owner_reconciliation(self):
@@ -1209,6 +1947,23 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("19:00", applied_json["available_guest_slots"])
         self.assertIn("17:00", applied_json["available_guest_slots"])
 
+        # Changing the start and immediately reverting must agree with the saved hours.
+        for start in ("10:30", "10:00"):
+            for mode in ("preview", "apply"):
+                resp = await self.client.post(
+                    "/api/club/shift", headers={"X-Session-Token": owner_tok},
+                    json={"mode": mode, "staff_id": 1460233, "date": "2027-01-05",
+                          "shift_action": "set_hours", "work_start": start, "work_end": "21:00"},
+                )
+                self.assertEqual(resp.status, 200)
+                payload = await resp.json()
+                key = "slots" if mode == "apply" else "proposed_slots"
+                self.assertEqual(payload[key], [{"from": start, "to": "21:00"}])
+                if mode == "apply":
+                    self.assertTrue(payload["verified"])
+                    self.assertEqual(self.yc.schedules[(1460233, "2027-01-05")], payload[key])
+                    self.assertIn(9101, self.yc.records)
+
     # ─── СЦЕНАРИЙ 9: Идентификация клиента в YClients при входе через бота ───
 
     async def test_09_bot_login_yclients_client_identification_and_duplicate_cards(self):
@@ -1229,6 +1984,7 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(polled["status"], "ready")
         hdr = {"X-Session-Token": polled["token"]}
 
+        await self._open_app(tok)
         me_unlinked = await (await self.client.get("/api/club/me", headers=hdr)).json()
         self.assertEqual(me_unlinked["role"], "guest")
         self.assertFalse(me_unlinked["phone_linked"])
@@ -1303,6 +2059,7 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(poll_ready["status"], "ready")
         self.assertEqual(poll_ready["token"], pending_tok)
 
+        await self._open_app(pending_tok)
         me_tg = await (await self.client.get("/api/club/me", headers={"X-Session-Token": pending_tok})).json()
         self.assertTrue(me_tg["phone_linked"])
         self.assertEqual(me_tg["display_name"], "Дмитрий Тестов")
@@ -1328,6 +2085,7 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ph_ver["phone_linked"])
         ph_hdr = {"X-Session-Token": ph_ver["token"]}
 
+        await self._open_app(ph_ver["token"])
         me_ph = await (await self.client.get("/api/club/me", headers=ph_hdr)).json()
         self.assertTrue(me_ph["ok"])
         self.assertTrue(me_ph["phone_linked"])
@@ -1336,6 +2094,7 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         # C) Привязка номера к существующей сессии руководителя/сотрудника (mode: phone_link)
         owner_unlinked_tok = "tok_owner_no_phone"
         self.database.create_web_session(owner_unlinked_tok, chat_id=OWNER_TG_ID, display_name="Стас Мосин", subject_kind="staff")
+        await self._open_app(owner_unlinked_tok)
         link_res = await (await self.client.post(
             "/api/club/login",
             headers={"X-Session-Token": owner_unlinked_tok},
@@ -1371,6 +2130,7 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
             display_name="Максим Чурсинов",
             subject_kind="client",
         )
+        await self._open_app(ya_master_tok)
         me_maxim = await (await self.client.get("/api/club/me", headers={"X-Session-Token": ya_master_tok})).json()
         self.assertTrue(me_maxim["ok"])
         self.assertEqual(me_maxim["role"], "master")
@@ -1379,6 +2139,7 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         # 2. Интерактивная сетка YClients: руководитель создаёт запись, переносит её (неразрушающий PUT) и отменяет
         owner_tok = "tok_owner_grid_1"
         self.database.create_web_session(owner_tok, chat_id=OWNER_TG_ID, display_name="Стас Мосин", subject_kind="staff")
+        await self._open_app(owner_tok)
         owner_hdr = {"X-Session-Token": owner_tok}
 
         b_res = await (await self.client.post(
@@ -1435,6 +2196,7 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         # 3. Покупка электронного сертификата ЮKassa с выбором доставки (Email / WhatsApp / Telegram) даже без привязанного к боту номера
         new_guest_tok = "tok_cert_guest_email"
         self.database.create_web_session(new_guest_tok, chat_id=-8000999888777, display_name="Покупатель Подарка")
+        await self._open_app(new_guest_tok)
         g_hdr = {"X-Session-Token": new_guest_tok}
 
         cert_em = await (await self.client.post(
@@ -1477,6 +2239,7 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.database.update_client(cid, name="Администратор Салона", phone="79280144356")
         admin_tok = "tok_admin_79280144356"
         self.database.create_web_session(admin_tok, chat_id=admin_chat_id, display_name="Администратор Салона")
+        await self._open_app(admin_tok)
         adm_hdr = {"X-Session-Token": admin_tok}
 
         # 1. /api/club/me определяет роль "admin" по номеру +79280144356 без выдачи роли руководителя (owner)
@@ -1484,6 +2247,12 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(me_adm["ok"], me_adm)
         self.assertEqual(me_adm["role"], "admin")
         self.assertIsNone(me_adm["staff_id"])
+
+        self.yc._post = lambda *_: {"data": [{"id": 42, "name": "Тест", "phone": "70000000000"}]}
+        lookup = await self.client.post("/api/club/schedule", headers=adm_hdr,
+            json={"mode": "staff_client_lookup", "staff_id": 1461615, "client_phone": "80000000000"})
+        self.assertEqual(await lookup.json(), {"ok": True, "client_name": "Тест"})
+        del self.yc._post
 
         # 2. Админ видит расписание всех 5 мастеров филиала для сетки YClients
         for sid in (1461615, 1460233, 1461618, 1461621, 3278920):
@@ -1663,6 +2432,91 @@ class ClubAcceptanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(forb_pay_report.status, 403)
         forb_access_list = await self.client.post("/api/club/shift", headers=adm_hdr, json={"mode": "staff_access_list"})
         self.assertEqual(forb_access_list.status, 403)
+
+    # ─── СЦЕНАРИЙ 10: Атмосфера визита (гость → YClients PUT → график и досье мастера) ─
+
+    async def test_10_visit_atmosphere_guest_to_master_flow(self):
+        guest1_tok = await self._login_via_telegram_bot(GUEST_1_TG_ID, "Дмитрий Тестов")
+        guest2_tok = await self._login_via_telegram_bot(GUEST_2_TG_ID, "Второй Гость", "+79990001122")
+        ilya_tok = await self._login_via_telegram_bot(MASTER_ILYA_TG_ID, "Илья Третьяков", "+79991112233")
+        g1_hdr = {"X-Session-Token": guest1_tok}
+        g2_hdr = {"X-Session-Token": guest2_tok}
+        ilya_hdr = {"X-Session-Token": ilya_tok}
+
+        # Оформляем запись гостя 1 на две услуги к Илье
+        book_resp = await self.client.post(
+            "/api/club/book",
+            headers=g1_hdr,
+            json={
+                "staff_id": 1460233,
+                "service_ids": [101, 102],
+                "date": "2027-01-05",
+                "time": "14:00",
+                "request_id": "req_atmo_book_1",
+            },
+        )
+        self.assertEqual(book_resp.status, 200)
+        book_json = await book_resp.json()
+        rid = int(book_json["record_id"])
+        self.assertEqual(book_json["atmosphere"], "normal")
+
+        # Проставляем скидку и ручной комментарий в YClients, чтобы проверить их 100% сохранность при PUT
+        self.yc.records[rid]["comment"] = "Средний фейд"
+        self.yc.records[rid]["services"][0]["cost"] = 1700
+        self.yc.records[rid]["services"][0]["first_cost"] = 2000
+        self.yc.records[rid]["services"][0]["discount"] = 15
+
+        # Чужой гость НЕ может поменять атмосферу чужой записи (403)
+        forb = await self.client.post(
+            "/api/club/wishes",
+            headers=g2_hdr,
+            json={"mode": "visit_atmosphere", "record_id": rid, "atmosphere": "quiet"},
+        )
+        self.assertEqual(forb.status, 403)
+
+        # Владелец записи выбирает «В тишине»
+        set_q = await self.client.post(
+            "/api/club/wishes",
+            headers=g1_hdr,
+            json={"mode": "visit_atmosphere", "record_id": rid, "atmosphere": "quiet", "request_id": "req_atmo_q1"},
+        )
+        self.assertEqual(set_q.status, 200)
+        set_q_json = await set_q.json()
+        self.assertEqual(set_q_json["atmosphere"], "quiet")
+        self.assertTrue(set_q_json["yc_synced"])
+
+        # В YClients комментарий дополнен тегом без удаления текста и без потери скидочного cost
+        self.assertEqual(self.yc.records[rid]["comment"], "[Атмосфера: в тишине] Средний фейд")
+        self.assertEqual(self.yc.records[rid]["services"][0]["cost"], 1700)
+        self.assertEqual(self.yc.records[rid]["services"][0]["discount"], 15)
+
+        # В карте гостя предстоящий визит отдаёт atmosphere == "quiet"
+        card_json = await (await self.client.post("/api/club/card", headers=g1_hdr, json={})).json()
+        up_item = next(u for u in card_json["upcoming"] if int(u["record_id"]) == rid)
+        self.assertEqual(up_item["atmosphere"], "quiet")
+
+        # Мастер видит atmosphere == "quiet" и в расписании, и в досье, а допродажа отключена (advice is None)
+        sched_json = await (
+            await self.client.post("/api/club/schedule", headers=ilya_hdr, json={"date": "2027-01-05"})
+        ).json()
+        s_rec = next(r for r in sched_json["records"] if int(r["record_id"]) == rid)
+        self.assertEqual(s_rec["atmosphere"], "quiet")
+        self.assertIsNone(s_rec["advice"])
+
+        dos_json = await (
+            await self.client.post("/api/club/dossier", headers=ilya_hdr, json={"record_id": rid})
+        ).json()
+        self.assertEqual(dos_json["record"]["atmosphere"], "quiet")
+        self.assertIsNone(dos_json["advice"])
+
+        # Возврат к «По настроению» аккуратно убирает тег из YClients, оставляя комментарий нетронутым
+        set_n = await self.client.post(
+            "/api/club/wishes",
+            headers=g1_hdr,
+            json={"mode": "visit_atmosphere", "record_id": rid, "atmosphere": "normal"},
+        )
+        self.assertEqual(set_n.status, 200)
+        self.assertEqual(self.yc.records[rid]["comment"], "Средний фейд")
 
 
 if __name__ == "__main__":

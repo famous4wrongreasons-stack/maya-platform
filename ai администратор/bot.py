@@ -463,21 +463,8 @@ async def _gate_show_consent_screen(update: Update, status: str):
             "_Согласие можно отозвать в любой момент: 8-962-447-67-47, "
             "malehaircut@gmail.com._"
         )
-    else:  # need_marketing
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔔 Да, хочу получать",         callback_data="mkt_accept")],
-            [InlineKeyboardButton("✖️ Только запись, без рассылок", callback_data="mkt_decline")],
-        ])
-        text = (
-            "Остался ещё один шаг — определись по рассылкам.\n\n"
-            "🎁 *Хотите получать промокоды, акции и напоминания?*\n"
-            "• День рождения — промокод −20%\n"
-            "• «Не были давно? Соскучились» — раз в 1-2 месяца\n"
-            "• «У вашего мастера освободилось окно» — точечно\n"
-            "• Сезонные акции и скидки\n\n"
-            "_Согласие можно отозвать в любой момент командой /unsubscribe._\n"
-            "_На напоминания о ваших записях согласие не нужно — они придут в любом случае._"
-        )
+    else:
+        return
 
     try:
         if update.callback_query:
@@ -558,9 +545,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await update.message.reply_text(
             "📱 *Подтвердите номер в 1 касание*\n\n"
-            "Нажмите кнопку *«📱 Поделиться номером»* внизу экрана — я сразу определю ваш номер, "
-            "подтяну историю визитов и баллы из YClients и верну вас в приложение.\n\n"
-            "_Нажимая кнопку, вы даёте согласие на обработку данных для записи в барбершоп._",
+            "Нажмите *«📱 Поделиться номером»*, чтобы связать телефон с кабинетом. "
+            "Согласия на обработку данных и рекламу оформляются отдельно в приложении.",
             parse_mode="Markdown",
             reply_markup=kb,
         )
@@ -625,8 +611,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ttl_days=30,
             )
             if _has_phone:
-                if not database.has_valid_consent(_client_id):
-                    database.save_consent(_client_id, True, source="telegram_app_login")
                 ok = database.applogin_authorize(nonce, user.id, token)
             else:
                 ok = database.applogin_set_awaiting_phone(nonce, user.id, token)
@@ -657,9 +641,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await update.message.reply_text(
             "📱 *Осталось одно касание — подтвердите номер*\n\n"
-            "Нажмите кнопку *«📱 Поделиться номером»* внизу экрана, чтобы приложение сразу определило вас, "
-            "подтянуло ваши записи и бонусы YClients и открыло кабинет.\n\n"
-            "_Нажимая кнопку, вы подтверждаете вход и согласие на обработку данных для записи._",
+            "Нажмите *«📱 Поделиться номером»*, чтобы подтвердить свой телефон и вернуться в приложение. "
+            "В приложении вы отдельно выберете согласия для кабинета и рекламы.",
             parse_mode="Markdown",
             reply_markup=kb,
         )
@@ -842,10 +825,9 @@ async def cmd_subscribe(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "можно настраивать. Для записи жми «✂️ Записаться».",
         )
         return
-    database.set_marketing_consent(client["id"], True)
     await update.message.reply_text(
-        "🔔 Промокоды и акции снова приходят. Спасибо ✨",
-    )
+        "Выберите предложения в личном кабинете. Подписка добровольная. "
+        "Бот не рассылает рекламу. https://malesthetic.pro/app/?offers=1")
 
 
 async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2233,56 +2215,18 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text(PRIVACY_TEXT, parse_mode="Markdown")
         return
 
-    # Согласие на обработку ПД дано — спрашиваем второй шаг (маркетинг)
-    if data == "pdn_accept":
+    # Accepting data processing never creates an advertising subscription.
+    if data in ("pdn_accept","mkt_accept","mkt_decline"):
+        flow = booking_flow.get(chat_id)
         client_id = database.get_or_create_client(chat_id)
-        database.save_consent(client_id, True, source="telegram")
-        # Если было оформление записи — двигаем флоу на следующий этап
-        flow = booking_flow.get(chat_id)
-        if flow:
-            flow["client_id"] = client_id
-            flow["stage"] = "marketing_consent"
-        await query.edit_message_text("Согласие на обработку ПД принято ✅")
-
-        # Второй шаг — маркетинговое согласие. По 152-ФЗ и Закону о рекламе
-        # рекламные рассылки требуют отдельного согласия.
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔔 Да, хочу получать", callback_data="mkt_accept")],
-            [InlineKeyboardButton("✖️ Только запись, без рассылок", callback_data="mkt_decline")],
-        ])
-        await context.bot.send_message(
-            chat_id,
-            "🎁 *Хотите получать промокоды, акции и напоминания?*\n\n"
-            "Это:\n"
-            "• День рождения — промокод −20%\n"
-            "• «Не были давно? Соскучились» — раз в 1-2 месяца\n"
-            "• «У вашего мастера освободилось окно» — точечно\n"
-            "• Сезонные акции и скидки\n\n"
-            "_Согласие можно отозвать в любой момент командой /unsubscribe._\n"
-            "_На напоминания о ваших записях согласие не нужно — они придут в любом случае._",
-            parse_mode="Markdown",
-            reply_markup=kb,
-        )
-        return
-
-    # Маркетинговое согласие
-    if data in ("mkt_accept", "mkt_decline"):
-        agreed = data == "mkt_accept"
-        flow = booking_flow.get(chat_id)
-        client_id = (
-            (flow or {}).get("client_id") or database.get_or_create_client(chat_id)
-        )
-        database.set_marketing_consent(client_id, agreed)
-
-        if agreed:
-            await query.edit_message_text(
-                "Спасибо ✨ Промокоды и напоминания включены.",
-            )
+        if data=="pdn_accept":
+            database.save_consent(client_id, True, source="telegram")
+            if flow:flow["client_id"]=client_id
+            await query.edit_message_text("Согласие на обработку данных принято.")
         else:
-            await query.edit_message_text(
-                "Окей, только запись 👌 Если передумаешь — команда /subscribe.",
-            )
-
+            if data=="mkt_decline":database.set_marketing_consent(client_id,False)
+            await query.edit_message_text("Подписку можно выбрать в кабинете. https://malesthetic.pro/app/?offers=1")
+            if not database.has_valid_consent(client_id):return
         if flow:
             # Согласия дошли из флоу записи — двигаем дальше: спросить имя
             flow["stage"] = "name"
@@ -3025,8 +2969,6 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
         name = existing.get("name") or (update.effective_user.first_name or "").strip()
         try:
             database.update_client(client_id, name=name or None, phone=phone)
-            if not database.has_valid_consent(client_id):
-                database.save_consent(client_id, True, source="telegram_contact")
             database.applogin_complete_pending_for_chat(chat_id)
         except Exception as e:
             logger.error(f"handle_contact (запрос MAYA) update_client: {e}")
@@ -3063,6 +3005,19 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     phone = contact.phone_number
     client_id = database.get_or_create_client(chat_id)
+    # A phone shared to complete app authentication is not a grant for CRM history or marketing.
+    if not database.has_valid_consent(client_id):
+        existing = database.get_client(chat_id) or {}
+        database.update_client(client_id, name=existing.get("name") or None, phone=phone)
+        if database.applogin_complete_pending_for_chat(chat_id) or chat_id in pending_app_return:
+            pending_app_return.discard(chat_id)
+            await update.message.reply_text(
+                "Телефон подтверждён. Вернитесь в приложение, чтобы выбрать согласия и открыть кабинет.",
+                reply_markup=_app_return_inline_kb(),
+            )
+        else:
+            await _gate_show_consent_screen(update, "need_pdn")
+        return
     # Подтягиваем реальное имя клиента из карточки YClients (если клиент уже был в салоне)
     existing = database.get_client(chat_id) or {}
     yc_name = ""
@@ -3076,8 +3031,6 @@ async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
     name = yc_name if (yc_name and (not prev_name or prev_name == tg_first)) else (prev_name or yc_name or tg_first)
     try:
         database.update_client(client_id, name=name or None, phone=phone)
-        if not database.has_valid_consent(client_id):
-            database.save_consent(client_id, True, source="telegram_contact")
     except Exception as e:
         logger.error(f"handle_contact update_client: {e}")
 
@@ -3557,7 +3510,7 @@ CLIENT_COMMANDS_TEXT = (
     "`/clear` — начать диалог заново\n"
     "`/whats_new` — что нового в боте\n"
     "`/unsubscribe` — отписаться от акций и промокодов\n"
-    "`/subscribe` — вернуть рассылки\n"
+    "`/subscribe` — настройки предложений\n"
     "`/privacy` — политика конфиденциальности\n\n"
     "А ещё можно просто написать или сказать голосом, что нужно — я пойму 💬"
 )
@@ -5366,7 +5319,7 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def _broadcast_show_preview_from_callback(query, admin_id: int, text: str):
     """Тот же превью, что и _broadcast_show_preview, но из callback-контекста."""
     all_clients = [c for c in database.list_telegram_clients() if c.get("telegram_chat_id")]
-    recipients = [c for c in all_clients if database.has_marketing_consent(c["id"])]
+    recipients = [c for c in all_clients if database.may_promote(c["id"])]
     n = len(recipients)
     total = len(all_clients)
     excluded = total - n
@@ -5400,7 +5353,7 @@ async def _broadcast_show_preview(update: Update, admin_id: int, text: str):
     """Показывает превью рассылки + аудиторию + кнопку подтверждения."""
     # Только клиенты с маркетинговым согласием — иначе Закон о рекламе ст.18
     all_clients = [c for c in database.list_telegram_clients() if c.get("telegram_chat_id")]
-    recipients = [c for c in all_clients if database.has_marketing_consent(c["id"])]
+    recipients = [c for c in all_clients if database.may_promote(c["id"])]
     n = len(recipients)
     total = len(all_clients)
     excluded = total - n
@@ -6289,6 +6242,17 @@ async def post_init(app: Application):
         args=[app],
     )
 
+    # Поздравления с ДР сотрудников в 10:00 МСК (пуш в приложение с анимацией)
+    scheduler.add_job(
+        _staff_birthday_push_job,
+        trigger="cron",
+        hour=10,
+        minute=0,
+        id="staff_birthday_push",
+        replace_existing=True,
+        args=[app],
+    )
+
     # Поздравления с ДР в 10:30 МСК — на полчаса позже реактивации, чтобы
     # не было пиковой нагрузки на YClients API.
     scheduler.add_job(
@@ -6368,6 +6332,29 @@ async def post_init(app: Application):
         trigger="cron",
         minute="*/5",
         id="lead_alerts",
+        replace_existing=True,
+        args=[app],
+    )
+
+    # Предвизитные Push-подсказки мастерам (включая владельца) с рекомендацией апсейла за 10-15 мин до гостя.
+    scheduler.add_job(
+        _master_previsit_upsell_job,
+        trigger="cron",
+        hour="9-21",
+        minute="*/2",
+        id="master_previsit_upsell",
+        replace_existing=True,
+        args=[app],
+    )
+
+    # Полуавтоматический Радар заботы (ежедневно в 11:05 МСК): находит постоянных гостей 3+ без записи
+    # с учётом их настроек напоминаний в приложении и присылает сводку владельцу (клиентам сам не шлёт).
+    scheduler.add_job(
+        _owner_retention_radar_job,
+        trigger="cron",
+        hour=11,
+        minute=5,
+        id="owner_retention_radar",
         replace_existing=True,
         args=[app],
     )
@@ -6455,6 +6442,48 @@ async def _reactivation_job(app: Application):
         await reactivation.run_reactivation_job(app)
     except Exception as e:
         logger.error(f"Ошибка реактивации: {e}")
+
+
+_STAFF_BIRTHDAYS_MMDD = {
+    1461621: ("02-10", "Максим Чурсинов"),
+    1461615: ("03-03", "Стас Мосин"),
+    1461618: ("05-18", "Алексей Дарма"),
+    3278920: ("06-10", "Александр Киянский"),
+    6047940: ("08-16", "Виктория"),
+    1460233: ("12-25", "Илья Третьяков"),
+}
+
+
+async def _staff_birthday_push_job(app: Application):
+    """Ежедневная проверка ДР сотрудников команды в 10:00 МСК и отправка пуша."""
+    try:
+        today_msk = datetime.now(ZoneInfo("Europe/Moscow")).date()
+        mmdd = today_msk.strftime("%m-%d")
+        today_iso = today_msk.isoformat()
+        for sid, (b_mmdd, full_name) in _STAFF_BIRTHDAYS_MMDD.items():
+            if b_mmdd != mmdd:
+                continue
+            key = f"staff_bday_push_sent:{sid}:{today_iso}"
+            if database.get_setting(key):
+                continue
+            staff_obj = database.get_master_by_staff_id(sid) or {
+                "yclients_staff_id": sid,
+                "staff_id": sid,
+                "full_name": full_name,
+            }
+            sent = await webhook_server._send_master_push(
+                staff_obj,
+                title="Мужская Эстетика",
+                body="Вам пришло поздравление с днём рождения",
+                url="/app/?tab=schedule",
+                tag=f"staff-birthday-{sid}-{today_iso}",
+                data={"event": "staff.birthday"},
+            )
+            if sent:
+                database.set_setting(key, "1")
+                logger.info("Отправлен ДР-пуш сотруднику %s (%s): %s устр.", full_name, sid, sent)
+    except Exception as e:
+        logger.error(f"Ошибка _staff_birthday_push_job: {e}")
 
 
 async def _birthday_job(app: Application):
@@ -7224,6 +7253,24 @@ async def _lead_alerts_job(app: Application):
         await lead_alerts.scan_and_alert(app)
     except Exception as e:
         logger.error(f"Ошибка lead_alerts job: {e}")
+
+
+async def _master_previsit_upsell_job(app: Application):
+    """За 10-15 минут до визита шлёт мастеру (и владельцу) Push с рекомендацией допродажи в ₽."""
+    try:
+        import master_upsell_push
+        await master_upsell_push.run_previsit_upsell_tick(yc)
+    except Exception as e:
+        logger.error(f"Ошибка master_previsit_upsell job: {e}")
+
+
+async def _owner_retention_radar_job(app: Application):
+    """Полуавтоматический радар заботы: раз в день в 11:05 МСК присылает сводку владельцу."""
+    try:
+        import owner_retention_radar
+        await owner_retention_radar.run_daily_owner_radar_job(yc, webhook_server._send_master_push)
+    except Exception as e:
+        logger.error(f"Ошибка owner_retention_radar job: {e}")
 
 
 def _telegram_reachable(timeout: float = 8.0, attempts: int = 3) -> bool:

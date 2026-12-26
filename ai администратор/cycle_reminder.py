@@ -133,7 +133,7 @@ def find_due_clients() -> list[dict]:
             continue
 
         # 152-ФЗ + Закон о рекламе: только клиенты с маркетинговым согласием
-        if not database.has_marketing_consent(client["id"]):
+        if not database.may_promote(client["id"]):
             continue
 
         # Спам-защита: не чаще 1 раза в 10 дней
@@ -495,6 +495,9 @@ async def run_cycle_reminder_job(app: Application) -> dict:
             pass
         text, kb = _build_message(c)
         try:
+            if not database.may_promote(c["client_id"]):
+                skipped+=1
+                continue
             await app.bot.send_message(c["chat_id"], text, reply_markup=kb)
             try:
                 # Lazy import avoids a module cycle during bot startup. Chat history

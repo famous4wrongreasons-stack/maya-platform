@@ -1,0 +1,17 @@
+[Unit]
+Description=Malesthetic aggregate backup and SSH status
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/malesthetic-snapshots/health.py
+RuntimeDirectory=malesthetic-health
+RuntimeDirectoryMode=0755
+StateDirectory=malesthetic-health
+StateDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+PrivateNetwork=true
+ProtectSystem=strict
+ReadWritePaths=/run/malesthetic-health
+TimeoutStartSec=60

@@ -25,6 +25,7 @@ AI-совет по апсейлу будет добавлен в Этапе 3 (�
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import hashlib
 import hmac
 import json as _json
@@ -35,6 +36,7 @@ import sqlite3
 import time
 import uuid
 from datetime import datetime, date, timedelta
+from zoneinfo import ZoneInfo
 from typing import Any
 from urllib.parse import parse_qsl
 
@@ -430,15 +432,17 @@ def _list_master_push_subscriptions_sqlite(staff_id: int | None, chat_id: int | 
     if not where:
         return []
     sql = (
-        "SELECT subscription_json FROM master_push_subscriptions "
-        "WHERE " + " OR ".join(where)
+        "SELECT subscription_json,session_token,staff_id FROM master_push_subscriptions "
+        "WHERE staff_id>0 AND (" + " OR ".join(where) + ")"
     )
     with _push_db() as conn:
         rows = conn.execute(sql, params).fetchall()
     out = []
     for row in rows:
         try:
-            out.append(_json.loads(row["subscription_json"]))
+            from club_security import live_push
+            if live_push(database, row["session_token"], row["staff_id"]):
+                out.append(_json.loads(row["subscription_json"]))
         except Exception:
             pass
     return out
@@ -525,6 +529,11 @@ def _push_subscriptions_for_master(master: dict) -> list[dict]:
         return []
 
 
+def _fresh_push_claims() -> dict:
+    # pywebpush adds aud and exp in place. An APNs audience cannot be reused for FCM.
+    return {k: v for k, v in WEBPUSH_VAPID_CLAIMS.items() if k not in ("aud", "exp")}
+
+
 async def _send_master_push(
     master: dict | None,
     title: str,
@@ -532,23 +541,37 @@ async def _send_master_push(
     url: str = "/app/?tab=schedule",
     tag: str = "",
     data: dict | None = None,
+    only_endpoint: str = "",
 ) -> int:
-    if not master or not WEBPUSH_VAPID_PRIVATE_KEY:
+    if not master:
         return 0
+    try:
+        import notification_inbox
+        notification_inbox.record_staff(
+            _master_staff_id(master), title, body, url=url,
+            event_type=str((data or {}).get("event") or tag or ""),
+        )
+    except Exception:
+        pass
     rows = _push_subscriptions_for_master(master)
+    return await _deliver_staff_push(rows, _master_staff_id(master), title, body, url, tag, data, only_endpoint)
+
+
+async def _deliver_staff_push(rows, staff_id, title, body, url="/app/?tab=schedule",
+                              tag="", data=None, only_endpoint=""):
     if not rows:
         return 0
     try:
         from pywebpush import WebPushException, webpush
     except Exception as e:
-        logger.error(f"Web Push отключён: установите pywebpush ({e})")
-        return 0
+        logger.error("Web Push отключён: %s", type(e).__name__)
+        webpush = None
 
     payload = _json.dumps({
         "title": title,
         "body": body,
         "url": url,
-        "tag": tag or f"master-{_master_staff_id(master) or 'notice'}",
+        "tag": tag or f"master-{staff_id or 'notice'}",
         **(data or {}),
     }, ensure_ascii=False)
 
@@ -564,25 +587,71 @@ async def _send_master_push(
                 endpoint = sub.get("endpoint") if isinstance(sub, dict) else endpoint
             except Exception:
                 continue
+        if only_endpoint and endpoint != only_endpoint:
+            continue
+        if str(endpoint).startswith("fcm:"):
+            try:
+                import native_fcm
+                result = await asyncio.to_thread(
+                    native_fcm.send,
+                    sub,
+                    staff_id,
+                    (data or {}).get("event"),
+                    tag,
+                    (data or {}).get("date", ""),
+                    title=title,
+                    body=body,
+                )
+                if result == "sent":
+                    sent += 1
+                elif result == "unregistered":
+                    _delete_master_push_subscription_sqlite(endpoint)
+                else:
+                    logger.warning("Native push failed: %s", result)
+            except Exception as exc:
+                logger.warning("Native push failed: %s", type(exc).__name__)
+            continue
+        if not webpush or not WEBPUSH_VAPID_PRIVATE_KEY:
+            continue
         try:
             await asyncio.to_thread(
                 webpush,
                 subscription_info=sub,
                 data=payload,
                 vapid_private_key=WEBPUSH_VAPID_PRIVATE_KEY,
-                vapid_claims=WEBPUSH_VAPID_CLAIMS,
+                vapid_claims=_fresh_push_claims(),
+                headers={"Urgency": "high"},
+                ttl=60 if only_endpoint else {
+                    "shift.reminder": 120, "master.day_plan": 600,
+                }.get((data or {}).get("event"), 3600),
+                timeout=10,
             )
             sent += 1
         except WebPushException as e:
             status = getattr(getattr(e, "response", None), "status_code", None)
-            if status in (403, 404, 410):
+            if status in (404, 410):
                 _delete_master_push_subscription_sqlite(endpoint)
                 logger.info(f"master push stale subscription removed status={status}")
                 continue
-            logger.error(f"master push failed: {e}")
+            logger.error("master push failed: status=%s", status)
         except Exception as e:
-            logger.error(f"master push failed: {e}")
+            logger.error("master push failed: %s", type(e).__name__)
     return sent
+
+
+def _is_app_offer(tag, data, persist):
+    event = str((data or {}).get("event") or "")
+    if event.startswith(("marketing.", "promo.")) or event in {
+        "loyalty_care_offer", "cycle_reminder", "subscription.renew_offer",
+    }:
+        return True
+    tag = str(tag or "")
+    if tag.startswith(("marketing-", "promo-", "loyalty-care-", "cycle-reminder-", "sub-renew-")):
+        return True
+    # An unclassified message mirrored to a client must have permission.
+    return persist and not tag.startswith((
+        "client-rec-", "appointment-reminder-", "review-request-", "tip-offer-",
+    ))
 
 
 async def _send_client_push(chat_id, title: str, body: str,
@@ -595,9 +664,28 @@ async def _send_client_push(chat_id, title: str, body: str,
                             chat_widget_data: dict | None = None,
                             chat_link=None,
                             chat_mode: str = "client",
-                            chat_dedupe_key: str = "") -> int:
+                            chat_dedupe_key: str = "", *, only_endpoint="", only_session="") -> int:
     """Push конкретному КЛИЕНТУ (по telegram_chat_id) — напр. предложение оставить чай
     после визита. Подписки клиента лежат в той же таблице (staff_id NULL)."""
+    try:
+        import notification_inbox
+        notification_inbox.record_guest(
+            chat_id=chat_id, title=title, body=body, url=url,
+            event_type=str((data or {}).get("event") or tag or ""),
+        )
+    except Exception:
+        pass
+    offer = _is_app_offer(tag, data, persist_in_chat)
+    requested = (data or {}).get("event") == "haircut.requested"
+    if requested:
+        import club_api
+        import haircut_reminders as haircuts
+        if (not only_session or not only_endpoint or not tag or persist_in_chat or
+                data != {"event": haircuts.EVENT} or title != haircuts.TITLE or body != haircuts.NOTICE or
+                url != "/app/?tab=card" or not haircuts.allowed(database, chat_id, only_session, tag, club_api.now_moscow())):
+            return 0
+    if offer and not _may_offer_in_app(chat_id):
+        return 0
     if persist_in_chat and chat_id:
         try:
             text_for_chat = (chat_text or "").strip()
@@ -615,19 +703,22 @@ async def _send_client_push(chat_id, title: str, body: str,
             )
         except Exception as e:
             logger.error(f"client push chat mirror {chat_id}: {e}")
-    if not chat_id or not WEBPUSH_VAPID_PRIVATE_KEY:
+    if offer and not _may_offer_in_app(chat_id, "app_push"):
         return 0
+    if not chat_id:
+        return 0
+    import guest_push
+    # Only known client events can reach guest devices. Staff alerts stay on staff devices.
+    guest_event = requested or offer or str(tag or "").startswith(("client-rec-", "appointment-reminder-",
+                                     "review-request-", "tip-offer-")) or (
+            only_endpoint and only_session and (data or {}).get("event")=="push.test")
     try:
-        rows = _list_master_push_subscriptions_sqlite(None, int(chat_id))
-    except Exception as e:
-        logger.error(f"client push list: {e}")
-        return 0
-    if not rows:
-        return 0
-    try:
-        from pywebpush import WebPushException, webpush
-    except Exception as e:
-        logger.error(f"Web Push отключён: {e}")
+        if guest_event:
+            rows = guest_push.bound(_push_db, database, int(chat_id), only_endpoint, only_session)
+        else:
+            rows = [(sub,None) for sub in _list_master_push_subscriptions_sqlite(None,int(chat_id))]
+    except Exception as exc:
+        logger.warning("Cannot load push devices: %s",type(exc).__name__)
         return 0
     push_data = dict(data or {})
     widget = normalize_chat_widget(chat_widget)
@@ -642,29 +733,40 @@ async def _send_client_push(chat_id, title: str, body: str,
         "tag": tag or f"client-{chat_id}", **push_data,
     }, ensure_ascii=False)
     sent = 0
-    for row in rows:
-        sub = row.get("subscription") or row.get("subscription_json") or row if isinstance(row, dict) else row
-        endpoint = sub.get("endpoint") if isinstance(sub, dict) else ""
-        if isinstance(sub, str):
+    try:
+        for sub,session in rows:
+            endpoint = sub["endpoint"]
+            if requested and not haircuts.allowed(database, chat_id, session, tag, club_api.now_moscow()):
+                break
+            if offer and not _may_offer_in_app(chat_id, "app_push"):
+                break
+            def stale():
+                if session:
+                    guest_push.remove(_push_db,chat_id,session,endpoint)
+                else:
+                    _delete_master_push_subscription_sqlite(endpoint)
             try:
-                sub = _json.loads(sub)
-                endpoint = sub.get("endpoint") if isinstance(sub, dict) else endpoint
-            except Exception:
-                continue
-        try:
-            await asyncio.to_thread(
-                webpush, subscription_info=sub, data=payload,
-                vapid_private_key=WEBPUSH_VAPID_PRIVATE_KEY, vapid_claims=WEBPUSH_VAPID_CLAIMS)
-            sent += 1
-        except WebPushException as e:
-            status = getattr(getattr(e, "response", None), "status_code", None)
-            if status in (403, 404, 410):
-                _delete_master_push_subscription_sqlite(endpoint)
-                logger.info(f"client push stale subscription removed status={status}")
-                continue
-            logger.error(f"client push failed: {e}")
-        except Exception as e:
-            logger.error(f"client push failed: {e}")
+                if endpoint.startswith("fcm:"):
+                    if not session:
+                        continue
+                    import native_fcm
+                    event = "team_chat" if requested else ("push.test" if only_endpoint else "maya.offer")
+                    result = await asyncio.to_thread(native_fcm.send,sub,0,event,tag)
+                    if result=="unregistered":
+                        stale()
+                    sent += int(result=="sent")
+                elif WEBPUSH_VAPID_PRIVATE_KEY:
+                    from pywebpush import webpush
+                    await asyncio.to_thread(webpush,subscription_info=sub,data=payload,
+                        vapid_private_key=WEBPUSH_VAPID_PRIVATE_KEY,vapid_claims=_fresh_push_claims(),
+                        ttl=60 if only_endpoint or offer else 3600,timeout=10)
+                    sent += 1
+            except Exception as exc:
+                if getattr(getattr(exc,"response",None),"status_code",None) in (404,410):
+                    stale()
+                logger.warning("Client push failed: %s",type(exc).__name__)
+    except Exception as exc:
+        logger.warning("Device check failed: %s",type(exc).__name__)
     return sent
 
 
@@ -782,8 +884,8 @@ async def _notify_client_record(record: dict, record_id: int, kind: str) -> None
             return
         n = await _send_client_push(
             int(cc), title=title, body=body,
-            url="/app/", tag=f"client-rec-{kind}-{record_id}",
-            data={"record_id": record_id, "event": kind},
+            url="/app/?tab=chat&mode=client", tag=f"client-rec-{kind}-{record_id}",
+            data={"record_id": record_id, "event": kind, "chat_mode": "client"},
             persist_in_chat=True,
             chat_text=f"{title}\n\n{body}",
             chat_action={
@@ -1029,6 +1131,31 @@ def _booking_failure_reply(result: dict) -> str:
     )
 
 
+def _admin_record_alert(kind, record_id, staff_id, record):
+    try:
+        import admin_push
+        import club_api
+        if int(staff_id) not in club_api.CLUB_MASTER_IDS:
+            return
+        if (kind != "record.delete" or record.get("services")) and _is_gift_cert_record(record):
+            return
+        raw = record.get("datetime") or record.get("date")
+        if raw and kind == "record.delete":
+            # Record observed cancellations separately; the notification path must
+            # still work when the owner monitoring database is unavailable.
+            try:
+                import owner_watch_metrics
+                asyncio.get_running_loop().run_in_executor(
+                    None, owner_watch_metrics.capture_cancel, record_id, int(staff_id), club_api.now_moscow())
+            except Exception as exc:
+                logger.warning("CEO cancel monitor unavailable (%s)",type(exc).__name__)
+        if raw:
+            admin_push.enqueue(database, _push_db, _deliver_staff_push, kind, record_id,
+                               int(staff_id), str(raw), _services_signature(record), club_api.now_moscow())
+    except Exception as exc:
+        logger.warning("Admin schedule notification skipped: %s", type(exc).__name__)
+
+
 async def _process_record_create(app: Application, record_id: int) -> dict:
     """
     Главная бизнес-логика обработки события «новая запись».
@@ -1068,6 +1195,7 @@ async def _process_record_create(app: Application, record_id: int) -> dict:
         logger.error(f"Webhook: у записи {record_id} нет staff_id")
         return {"status": "no_staff", "record_id": record_id}
 
+    _admin_record_alert("record.create", record_id, staff_id, record)
     master = database.get_master_by_staff_id(int(staff_id))
     if not master:
         logger.info(f"Webhook: мастер {staff_id} не в системе — пропускаем")
@@ -1274,6 +1402,8 @@ async def _process_record_update(app: Application, record_id: int) -> dict:
         _persist()
         return {"status": "no_meaningful_change", "record_id": record_id}
 
+    _admin_record_alert("record.transfer" if transferred else "record.update", record_id, new_staff_id, record)
+
     # Обогащаем клиента для карточки
     client = record.get("client") or {}
     client_id = client.get("id")
@@ -1451,6 +1581,8 @@ async def _process_record_delete(app: Application, record_id: int, payload: dict
         )
         return {"status": "no_slot_data", "record_id": record_id}
 
+    _admin_record_alert("record.delete", record_id, staff_id, data)
+
     try:
         # YClients шлёт время с таймзоной типа '+03:00' или 'Z', и иногда с пробелом
         # вместо 'T' ('2026-05-31 15:00:00'). Нормализуем устойчиво.
@@ -1554,7 +1686,13 @@ async def _process_record_delete(app: Application, record_id: int, payload: dict
             "master_notified": master_notified,
         }
 
-    freed_result = await freed_slot.offer_freed_slot(app, int(staff_id), slot_dt)
+    # Only explicitly requested time alerts. Proactive invitations need owner approval.
+    import owner_growth
+    try:
+        owner_growth.note_vacancy(int(staff_id),slot_dt)
+    except Exception as exc:
+        logger.warning("Vacancy not cached (%s)",type(exc).__name__)
+    freed_result = await freed_slot.offer_freed_slot(app, int(staff_id), slot_dt, waitlist_only=True)
     if isinstance(freed_result, dict):
         freed_result["master_notified"] = master_notified
     return freed_result
@@ -1908,6 +2046,11 @@ async def cabinet_me_via_login_handler(request: web.Request) -> web.Response:
         )
 
     chat_id = tg_user.get("id")
+    try:
+        import maya_live_tts
+        maya_live_tts.schedule_warmup()
+    except Exception:
+        pass
     if not chat_id:
         return _cabinet_response({"error": "no_user_id"}, status=400)
 
@@ -2256,7 +2399,7 @@ async def _promo_gift_notify(app, chat_id: int, code: str, pct: int, until_str: 
         "Назовите код мастеру при оплате. Хорошей стрижки! 💈"
     )
     try:
-        await app["bot_app"].bot.send_message(chat_id=chat_id, text=text, parse_mode="Markdown")
+        await _send_telegram_campaign(app["bot_app"].bot, chat_id=chat_id, text=text, parse_mode="Markdown")
     except Exception as e:
         logger.error(f"promo_gift tg send {chat_id}: {e}")
     try:
@@ -4031,6 +4174,22 @@ async def panel_reputation_refresh_handler(request: web.Request) -> web.Response
     })
 
 
+_telegram_campaign = ContextVar("maya_telegram_campaign", default=False)
+
+
+async def _send_telegram_campaign(bot, *args, **kwargs):
+    # The staff mirror must not copy a campaign to another channel before consent.
+    chat_id=args[0] if args else kwargs.get("chat_id")
+    client=database.get_client(chat_id) if chat_id else None
+    if not client or not database.may_promote(client["id"]):
+        return
+    marker = _telegram_campaign.set(True)
+    try:
+        return await bot.send_message(*args, **kwargs)
+    finally:
+        _telegram_campaign.reset(marker)
+
+
 async def broadcast_send_to_base(bot, text: str) -> dict:
     """Единый цикл рассылки по клиентам с маркетинговым согласием (152-ФЗ + ст.18
     Закона о рекламе). Источник истины и для бота (/broadcast), и для панели.
@@ -4043,7 +4202,7 @@ async def broadcast_send_to_base(bot, text: str) -> dict:
         chat_id = c.get("telegram_chat_id")
         if not chat_id:
             continue
-        if not database.has_marketing_consent(c["id"]):
+        if not database.may_promote(c["id"]):
             skipped_no_consent += 1
             continue
         # Персональные настройки клиента: (1) явный opt-out от акций; (2) частотный
@@ -4061,7 +4220,7 @@ async def broadcast_send_to_base(bot, text: str) -> dict:
         personalized = _bt.render(text, client_name=c.get("name")) if has_placeholder else text
         push_body = _push_preview_body(personalized) or "Откройте MAYA — внутри новое сообщение."
         try:
-            await bot.send_message(chat_id, personalized, parse_mode="Markdown")
+            await _send_telegram_campaign(bot, chat_id, personalized, parse_mode="Markdown")
             sent += 1
             database.set_marketing_last_sent(c["id"])
             await asyncio.sleep(0.035)
@@ -4069,7 +4228,7 @@ async def broadcast_send_to_base(bot, text: str) -> dict:
             blocked += 1
         except BadRequest:
             try:
-                await bot.send_message(chat_id, personalized)
+                await _send_telegram_campaign(bot, chat_id, personalized)
                 sent += 1
                 database.set_marketing_last_sent(c["id"])
                 await asyncio.sleep(0.035)
@@ -4104,7 +4263,7 @@ def _panel_broadcast_recipients():
             if not c.get("telegram_chat_id"):
                 continue
             total += 1
-            if database.has_marketing_consent(c["id"]):
+            if database.may_promote(c["id"]):
                 consented += 1
     except Exception as e:
         logger.error(f"panel broadcast recipients: {e}")
@@ -6274,7 +6433,7 @@ def _transcribe_audio_b64(audio_b64: str) -> str | None:
 
 
 # ════════════════════════════════════════════════════════════════════════
-# Согласия (152-ФЗ + ст.18 ФЗ «О рекламе») для приложения.
+# Старое согласие Telegram и Mini App. У кабинета /app/ отдельные решения в app_consent.
 # Логика и тексты — те же, что у бота: общая БД (`consents`,
 # `marketing_consent_at`), общие версии. Источник записи — "app".
 # Клиент, подписавший согласие в Telegram-боте, в приложении подписывать
@@ -6824,8 +6983,10 @@ async def consent_submit_handler(request: web.Request) -> web.Response:
     if not chat_id:
         return _cabinet_response({"error": "unauthorized"}, status=401)
 
-    accept_pdn = bool(body.get("accept_pdn"))
-    accept_marketing = bool(body.get("accept_marketing"))
+    accept_pdn = body.get("accept_pdn") is True
+    accept_marketing = body.get("accept_marketing")
+    if accept_marketing is not None and type(accept_marketing) is not bool:
+        return _cabinet_response({"error": "bad_choice"}, status=400)
 
     # ПДн обязателен — без него отказ
     if not accept_pdn:
@@ -6840,15 +7001,17 @@ async def consent_submit_handler(request: web.Request) -> web.Response:
         # одну запись с source='app'; журнал согласий по 152-ФЗ хранит всю историю)
         if not database.has_valid_consent_by_chat_id(chat_id):
             database.save_consent(client_id, True, source="app")
-        # Маркетинг — явный выбор клиента (Да/Нет)
-        database.set_marketing_consent(client_id, accept_marketing)
+        # Legacy clients can opt out but cannot prove a grant for a named channel.
+        if accept_marketing is False:
+            database.set_marketing_consent(client_id,False,source="legacy_app_stop")
     except Exception as e:
         logger.error(f"consent_submit chat_id={chat_id}: {e}")
         return _cabinet_response({"error": "save_failed"}, status=500)
 
     return _cabinet_response({
         "status": database.consent_gate_status(chat_id),
-        "marketing": accept_marketing,
+        "marketing": False,
+        "manage_offers": "https://malesthetic.pro/app/?offers=1",
     })
 
 
@@ -7194,44 +7357,7 @@ async def sub_create_handler(request: web.Request) -> web.Response:
     })
 
 
-# Временный буфер номера телефона, если авторизованный пользователь без привязанного номера
-# написал свой номер прямо в чат MAYA для оформления записи (хранится только в памяти 30 мин,
-# не открывает доступ к чужой истории YClients / баллам).
-_chat_transient_phones: dict[int, tuple[str, float]] = {}
-_CHAT_PHONE_RE = re.compile(r"(?:\+7|8|7)?[\s\-\(]*9\d{2}[\s\-\)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}")
 _NEED_PHONE_SENTINEL = "__NEED_PHONE__"
-
-
-def _remember_transient_chat_phone(chat_id: int | None, raw_text: str | None) -> None:
-    if not chat_id or not raw_text:
-        return
-    m = _CHAT_PHONE_RE.search(str(raw_text))
-    if not m:
-        return
-    digits = "".join(ch for ch in m.group(0) if ch.isdigit())
-    if len(digits) < 10:
-        return
-    norm = "7" + digits[-10:]
-    if norm == "79624476747":
-        return
-    _chat_transient_phones[int(chat_id)] = (norm, time.time())
-    if len(_chat_transient_phones) > 2048:
-        cutoff = time.time() - 1800
-        for k in [k for k, (_, ts) in _chat_transient_phones.items() if ts < cutoff]:
-            _chat_transient_phones.pop(k, None)
-
-
-def _get_transient_chat_phone(chat_id: int | None) -> str:
-    if not chat_id:
-        return ""
-    entry = _chat_transient_phones.get(int(chat_id))
-    if not entry:
-        return ""
-    norm, ts = entry
-    if time.time() - ts > 1800:
-        _chat_transient_phones.pop(int(chat_id), None)
-        return ""
-    return norm
 
 
 def _finalize_booking_for_chat(chat_id: int, cr: dict) -> str | None:
@@ -7244,7 +7370,10 @@ def _finalize_booking_for_chat(chat_id: int, cr: dict) -> str | None:
     try:
         client = database.get_client(chat_id)
         name = (client or {}).get("name") or "Клиент"
-        phone = (client or {}).get("phone") or _get_transient_chat_phone(chat_id) or ""
+        import client_agent
+        if str(_yc.company_id) != "503759" or not client_agent.consume_app_selection(chat_id, client or {}, cr):
+            return "Подтверждение устарело. Запись не оформлена. Запросите время ещё раз."
+        phone = (client or {}).get("phone") or ""
         if not phone:
             return _NEED_PHONE_SENTINEL
         loyalty_quote = None
@@ -7271,6 +7400,12 @@ def _finalize_booking_for_chat(chat_id: int, cr: dict) -> str | None:
                     loyalty_quote = max(candidates, key=lambda care: int(care["price"]))
             except Exception as exc:
                 logger.error("chat loyalty validation client_id=%s: %s", client.get("id"), exc)
+        if requested_points:
+            expected = cr.get("pay_with_points_quotes") or []
+            if not loyalty_quote or expected != [
+                {"title": loyalty_quote["title"], "price": int(loyalty_quote["price"])}
+            ]:
+                return "Условия оплаты баллами изменились. Запись не оформлена. Проверьте баланс."
         # YClients SMS/WhatsApp-напоминание — по персональной настройке клиента:
         # выключил напоминание → notify_by_sms=0 (YClients молчит); иначе за reminder_hours.
         try:
@@ -7333,8 +7468,8 @@ def _finalize_booking_for_chat(chat_id: int, cr: dict) -> str | None:
             )
         return reply + "\n\nЖдём вас в «Мужской Эстетике»! 💈"
     except Exception as e:
-        logger.error(f"_finalize_booking_for_chat chat_id={chat_id}: {e}")
-        return None
+        logger.error("Ошибка оформления записи (%s)", type(e).__name__)
+        return "Не удалось подтвердить результат. Проверьте «Мои записи» перед повтором."
 
 
 async def chat_options_handler(request: web.Request) -> web.Response:
@@ -7686,10 +7821,6 @@ _ADDRESS_INTENT_RE = re.compile(
     r"яндекс\.?карт|лермонтова)\b",
     re.IGNORECASE,
 )
-_DISCOUNT_INTENT_RE = re.compile(
-    r"\b(скидк|акци|балл|бонус|лояльн|промокод|реферал|день\s+рожд|др)\w*",
-    re.IGNORECASE,
-)
 _MASTERS_INTENT_RE = re.compile(
     r"\b(мастер\w*|барбер\w*|сотрудник\w*|команд\w*|кто\s+стрижет|кто\s+стриж[её]т|к\s+кому|посоветуй|"
     r"топ-мастер|старш(?:ий|ие)|кто\s+лучше)\b",
@@ -7730,13 +7861,8 @@ def _chat_effective_mode(body: dict | None, chat_id: int) -> str:
     """Resolve app surface mode after auth; staff mode is never trusted from payload alone."""
     if _chat_request_mode(body) != "staff":
         return "client"
-    try:
-        info = _panel_resolve_role(int(chat_id))
-    except Exception:
-        info = {}
-    if info.get("is_master") or info.get("role") in ("owner", "manager", "master"):
-        return "staff"
-    return "client"
+    from master_maya import is_stas
+    return "staff" if is_stas(chat_id) else "client"
 
 
 def _chat_history_key(chat_id: int, mode: str) -> str:
@@ -7800,10 +7926,12 @@ def _analytics_period_from_text(message: str) -> tuple[str, str | None, str | No
     low = (message or "").strip().lower().replace("ё", "е")
     if "вчера" in low:
         return "yesterday", None, None
-    if "прошл" in low and "недел" in low:
+    if ("прошл" in low or "предыдущ" in low) and "недел" in low:
         return "last_week", None, None
     if "недел" in low:
         return "week", None, None
+    if ("прошл" in low or "предыдущ" in low) and "месяц" in low:
+        return "last_month", None, None
     if "месяц" in low or "июл" in low or "июн" in low or "январ" in low or "феврал" in low:
         return "month", None, None
     if "сегодня" in low:
@@ -7826,9 +7954,17 @@ _STAFF_FACT_ANALYTICS_METRIC_RE = re.compile(
     re.IGNORECASE,
 )
 _STAFF_FACT_ANALYTICS_REQUEST_RE = re.compile(
-    r"(?:\b(?:сколько|какая|какой|покажи|показать|дай|посчитай|сводка)\b|"
-    r"\bза\s+(?:сегодня|вчера|недел\w*|месяц\w*|\d+\s+дн\w*)\b|"
+    r"(?:\b(?:сколько|насколько|на\s+сколько|какая|какой|покажи|показать|дай|посчитай|сводка)\b|"
+    r"\bза\s+(?:сегодня|вчера|(?:прошл\w*\s+)?недел\w*|(?:прошл\w*\s+)?месяц\w*|\d+\s+дн\w*)\b|"
     r"\b(?:моя|мой|мои|наша|наш|общая|общий|личная|личный)\b)",
+    re.IGNORECASE,
+)
+_STAFF_PERIOD_COMPARISON_RE = re.compile(
+    r"(?:\b(?:отста\w*|опереж\w*|сравн\w*|динамик\w*)\b|"
+    r"\b(?:по\s+сравнению|в\s+сравнении)\s+с\b|"
+    r"\b(?:от|к|против|чем\s+в|относительно)\s+(?:прошл|предыдущ)\w*\s+(?:месяц|недел)\w*|"
+    r"\bлучше\s+или\s+хуже\b|\bраст[её]м\s+или\s+падаем\b|"
+    r"\bбольше\s+или\s+меньше\b.{0,30}\b(?:прошл|предыдущ)\w*)",
     re.IGNORECASE,
 )
 _STAFF_FACT_ANALYTICS_PLANNING_RE = re.compile(
@@ -7934,6 +8070,8 @@ def _staff_fact_analytics_intent(message: str) -> bool:
         return False
     if _staff_financial_metric(low):
         return True
+    if _STAFF_PERIOD_COMPARISON_RE.search(low):
+        return True
     if _STAFF_FACT_ANALYTICS_REQUEST_RE.search(low):
         return True
     return bool(re.fullmatch(
@@ -7951,6 +8089,126 @@ def _analytics_range_caption(date_from: str, date_to: str) -> str:
     if start.year == end.year:
         return f"{start:%d.%m}–{end:%d.%m.%Y}"
     return f"{start:%d.%m.%Y}–{end:%d.%m.%Y}"
+
+
+def _lag_lead_text(cur_val: int, prev_val: int, fmt_fn) -> str:
+    diff = int(cur_val) - int(prev_val)
+    pct_str = ""
+    if prev_val > 0:
+        pct = round(abs(diff) / prev_val * 100, 1)
+        sign = "−" if diff < 0 else "+"
+        pct_str = f" ({sign}{pct:g}%)"
+    if diff < 0:
+        return f"отстаём на {fmt_fn(abs(diff))}{pct_str}"
+    if diff > 0:
+        return f"опережаем на +{fmt_fn(diff)}{pct_str}"
+    return "идём вровень (0%)"
+
+
+def _format_staff_period_comparison_reply(
+    intent_message: str,
+    info: dict,
+    financial_metric: str | None,
+) -> str:
+    low = (intent_message or "").strip().lower().replace("ё", "е")
+    is_owner_role = info.get("role") == "owner" or bool(info.get("is_founder"))
+    if not (info.get("permissions") or {}).get("analytics"):
+        return (
+            "Сравнение показателей бизнеса я показываю только владельцу или "
+            "администратору. Вашу личную статистику могу показать отдельно."
+        )
+    if financial_metric and not is_owner_role:
+        return (
+            "Валовую прибыль и маржу после зарплат я показываю только владельцу. "
+            "Сравнение по выручке и визитам могу показать отдельно."
+        )
+
+    base_period = "week" if "недел" in low else "month"
+    try:
+        import analytics
+        frm, to, label = analytics.resolve_period(base_period)
+        pulse = analytics.business_pulse(frm, to, base_period, label)
+    except Exception as e:
+        logger.error("staff period comparison shortcut: %s", e)
+        return "Не смогла получить проверенное сравнение периодов из YClients. Попробуйте ещё раз через минуту."
+
+    cur = pulse.get("current") or {}
+    prev = pulse.get("previous") or {}
+    if (
+        (cur.get("source_status") or {}).get("transactions") == "unavailable"
+        or (prev.get("source_status") or {}).get("transactions") == "unavailable"
+    ):
+        return "YClients сейчас не отдал финансовые операции за один из периодов. Я не буду показывать неподтверждённые цифры."
+
+    prev_period = pulse.get("previous_period") or {}
+    pf = prev_period.get("from") or ""
+    pt = prev_period.get("to") or ""
+
+    cur_clients = int(cur.get("unique_clients") or 0)
+    prev_clients = int(prev.get("unique_clients") or 0)
+    cur_visits = int(cur.get("visits") or 0)
+    prev_visits = int(prev.get("visits") or 0)
+    cur_gross = int(round(float(cur.get("total_gross") or 0)))
+    prev_gross = int(round(float(prev.get("total_gross") or 0)))
+    cur_salary = int(round(float(cur.get("salary_total") or 0)))
+    prev_salary = int(round(float(prev.get("salary_total") or 0)))
+    cur_margin = cur_gross - cur_salary
+    prev_margin = prev_gross - prev_salary
+
+    period_word = "прошлой неделей" if base_period == "week" else "прошлым месяцем"
+    lines = [
+        f"Сравнение с {period_word} за те же дни ({_analytics_range_caption(frm, to)} против {_analytics_range_caption(pf, pt)}):",
+        f"• Клиенты: {cur_clients} чел. против {prev_clients} чел. — {_lag_lead_text(cur_clients, prev_clients, lambda n: f'{n} чел.')} "
+        f"(оплаченных визитов: {cur_visits} против {prev_visits}).",
+        f"• Выручка по услугам: {_rub(cur_gross)} против {_rub(prev_gross)} — {_lag_lead_text(cur_gross, prev_gross, _rub)}.",
+    ]
+    if is_owner_role:
+        lines.append(
+            f"• Маржа после ЗП мастеров: {_rub(cur_margin)} (выручка {_rub(cur_gross)} − ФОТ мастеров {_rub(cur_salary)}) "
+            f"против {_rub(prev_margin)} (выручка {_rub(prev_gross)} − ФОТ {_rub(prev_salary)}) — "
+            f"{_lag_lead_text(cur_margin, prev_margin, _rub)}."
+        )
+
+    prev_full = pulse.get("previous_full")
+    prev_full_p = pulse.get("previous_full_period") or {}
+    full_pf = prev_full_p.get("from") or ""
+    full_pt = prev_full_p.get("to") or ""
+    if isinstance(prev_full, dict) and full_pt and full_pt != pt:
+        f_clients = int(prev_full.get("unique_clients") or 0)
+        f_visits = int(prev_full.get("visits") or 0)
+        f_gross = int(round(float(prev_full.get("total_gross") or 0)))
+        f_salary = int(round(float(prev_full.get("salary_total") or 0)))
+        f_margin = f_gross - f_salary
+        full_word = "всей прошлой недели" if base_period == "week" else "всего прошлого месяца"
+        lines.append("")
+        lines.append(f"До полного итога {full_word} ({_analytics_range_caption(full_pf, full_pt)}):")
+        if is_owner_role:
+            lines.append(
+                f"• Итог полного периода: {f_clients} чел. ({f_visits} визитов), выручка {_rub(f_gross)}, "
+                f"маржа после ЗП мастеров {_rub(f_margin)}."
+            )
+        else:
+            lines.append(f"• Итог полного периода: {f_clients} чел. ({f_visits} визитов), выручка {_rub(f_gross)}.")
+        rem_clients = max(0, f_clients - cur_clients)
+        rem_gross = max(0, f_gross - cur_gross)
+        rem_margin = max(0, f_margin - cur_margin)
+        if rem_clients > 0 or rem_gross > 0 or (is_owner_role and rem_margin > 0):
+            rem_parts = [f"{rem_clients} чел.", f"по выручке {_rub(rem_gross)}"]
+            if is_owner_role:
+                rem_parts.append(f"по марже после ЗП {_rub(rem_margin)}")
+            lines.append("• Остаётся добрать до полного итога: " + ", ".join(rem_parts) + ".")
+        else:
+            lines.append("• Полный итог прошлого периода уже перекрыт.")
+
+    if financial_metric in ("gross_profit", "net_profit", "unspecified_profit") and is_owner_role:
+        lines.append("")
+        lines.append(
+            "Примечание: себестоимость расходников и прочие расходы в YClients отдельно не ведутся, "
+            "поэтому вместо бухгалтерской прибыли сравнение посчитано по проверенной выручке услуг и марже после зарплаты мастеров."
+        )
+    else:
+        lines.append("Источник: живые финансовые операции и визиты YClients на момент запроса.")
+    return "\n".join(lines)
 
 
 def _staff_financial_analytics_reply(
@@ -7978,6 +8236,9 @@ def _staff_financial_analytics_reply(
         info = _panel_resolve_role(int(chat_id))
     except Exception:
         info = {}
+
+    if _STAFF_PERIOD_COMPARISON_RE.search(intent_message or ""):
+        return _format_staff_period_comparison_reply(intent_message, info, financial_metric)
 
     explicit_business = bool(
         _STAFF_BUSINESS_SCOPE_RE.search(intent_message or "")
@@ -8069,8 +8330,10 @@ def _staff_financial_analytics_reply(
             f"Наличные: {_rub((summary.get('cash') or {}).get('sum'))}",
             f"Карта: {_rub((summary.get('card') or {}).get('sum'))}",
             f"Оплаченных визитов: {int(summary.get('visits') or 0)}",
-            f"Средний чек: {_rub(summary.get('avg_check'))}",
         ]
+        if summary.get("unique_clients") is not None:
+            lines.append(f"Уникальных клиентов: {int(summary.get('unique_clients') or 0)}")
+        lines.append(f"Средний чек: {_rub(summary.get('avg_check'))}")
         top_services = summary.get("top_services") or []
         if wants_top and top_services:
             lines.append("Топ услуг:")
@@ -8677,64 +8940,8 @@ def _owner_master_profit_reply(chat_id: int, message: str, mode: str = "staff") 
     )
 
 
-def _client_chat_shortcut(message: str) -> tuple[str, dict | None] | None:
-    """Fast deterministic answers for the client-facing MAYA cabinet."""
-    text = (message or "").strip()
-    low = text.lower().replace("ё", "е")
-    if not low:
-        return None
-
-    if _CLIENT_GREETING_ONLY_RE.fullmatch(low):
-        return (
-            "Здравствуйте! Рада вас видеть. Помочь с записью или подсказать по услугам?",
-            None,
-        )
-
-    if _BOOKING_START_ONLY_RE.fullmatch(low):
-        return (
-            "Конечно. На какую услугу вас записать?",
-            None,
-        )
-
-    if _ADDRESS_INTENT_RE.search(low):
-        return (
-            "Мы находимся в Ставрополе: ул. Лермонтова, 343. Работаем каждый день с 10:00 до 21:00.",
-            None,
-        )
-
-    if _FOUNDED_INTENT_RE.search(low):
-        return (
-            f"«Мужская Эстетика» работает с {SALON_FOUNDED_YEAR} года. "
-            "Сейчас это премиальный барбершоп в Ставрополе с сильной командой мастеров.",
-            None,
-        )
-
-    if _DISCOUNT_INTENT_RE.search(low):
-        return (
-            "По скидкам: в кабинете видны ваши баллы и бонусы, есть реферальная программа, "
-            "подарочные сертификаты и абонементы для более выгодных регулярных визитов.",
-            {"type": "open_cabinet", "label": "Открыть кабинет", "screen": "cabinet"},
-        )
-
-    if _MASTERS_INTENT_RE.search(low) and not _business_master_analytics_intent(low):
-        return (
-            "Команда мужских мастеров: Стас Мосин, Илья Третьяков, "
-            "Алексей Дарма, Максим Чурсинов и Александр Киянский. "
-            "Под задачу и удобное время могу подобрать мастера и сразу проверить свободные окна.",
-            {"type": "open_team", "label": "Посмотреть мастеров", "screen": "team"},
-        )
-
-    if (
-        _BOOKING_INTENT_RE.search(low)
-        and _BOOKING_SERVICE_RE.search(low)
-        and not _BOOKING_SPECIFIC_RE.search(low)
-        and len(low) <= 120
-    ):
-        return (
-            "Конечно. Запишу вас. Подскажите, к какому мастеру хотите и на какой день или время?",
-            {"type": "open_booking", "label": "Открыть запись", "screen": "book"},
-        )
-
+def _client_chat_shortcut(message: str) -> None:
+    """Compatibility hook. Native tools handle all free-form client questions."""
     return None
 
 
@@ -8900,7 +9107,7 @@ def _client_repeat_booking_decision(
 def _plain_maya_delta(text: str) -> str:
     if not text:
         return ""
-    return re.sub(r"[*_`]+", "", str(text))
+    return re.sub(r"https?://\S+|[*_`]+", lambda m: m[0] if m[0].startswith("http") else "", str(text))
 
 
 def _plain_maya_text(text: str) -> str:
@@ -8946,6 +9153,39 @@ async def knowledge_image_handler(request: web.Request) -> web.Response:
         "Cache-Control": "public, max-age=86400",
         "Access-Control-Allow-Origin": "*",
     })
+
+
+def _may_offer_in_app(chat_id, channel="app"):
+    import app_consent
+    # Unavailable preferences must not enable advertising or interrupt service chat.
+    try:
+        client = database.get_client(chat_id)
+        return bool(client and app_consent.may_send(database, client["id"], channel))
+    except Exception:
+        logger.warning("Cannot confirm in-app marketing permission")
+        return False
+
+
+def _club_chat_locked(request, body, chat_id, mode):
+    token = str(body.get("session_token") or request.headers.get("X-Session-Token") or "").strip()
+    if not token:
+        return False
+    import app_unlock
+    import club_security
+    with database._db() as conn:
+        staff = conn.execute("SELECT role FROM me_staff_devices WHERE ref=?",
+                             (club_security.digest(token),)).fetchone()
+    ident = {"session_token":token, "chat_id":chat_id, "role":"owner" if mode == "staff" else
+             (staff[0] if staff else "master" if _is_staff_chat_recipient(chat_id) else "guest")}
+    return app_unlock.inspect(database, ident, body, finance=mode == "staff")["locked"]
+
+
+def _pending_club_consent(request, body, chat_id):
+    if not (body.get("session_token") or request.headers.get("X-Session-Token")):
+        return False
+    import app_consent
+    client = database.get_client(chat_id)
+    return not app_consent.status(database, client["id"] if client else None)["ready"]
 
 
 def _resolve_chat_tg_user(request: web.Request, body: dict) -> dict | None:
@@ -9152,6 +9392,8 @@ def _store_assistant_message_in_chat(
 
 def _ensure_client_loyalty_chat_offer(chat_id: int) -> bool:
     """Invite a client into the slot-aware loyalty booking flow once per balance."""
+    if not _may_offer_in_app(chat_id):
+        return False
     try:
         client = database.get_client(int(chat_id))
     except Exception:
@@ -9183,6 +9425,8 @@ def _ensure_client_loyalty_chat_offer(chat_id: int) -> bool:
         f'{item.get("id") or item.get("title")}:{item.get("price")}'
         for item in affordable
     )
+    if not _may_offer_in_app(chat_id):
+        return False
     return _store_assistant_message_in_chat(
         int(chat_id),
         text,
@@ -9199,6 +9443,8 @@ def _ensure_client_loyalty_chat_offer(chat_id: int) -> bool:
 
 def _ensure_client_repeat_booking_offer(chat_id: int) -> bool:
     """Offer one-click repeat booking from confirmed visit history."""
+    if not _may_offer_in_app(chat_id):
+        return False
     try:
         client = database.get_client(int(chat_id))
     except Exception:
@@ -9253,6 +9499,8 @@ def _ensure_client_repeat_booking_offer(chat_id: int) -> bool:
         f"Вам как в прошлый раз: к {usual['master_name']}"
         f"{f' на {service_text}' if service_text else ''}?"
     )
+    if not _may_offer_in_app(chat_id):
+        return False
     return _store_assistant_message_in_chat(
         int(chat_id),
         text,
@@ -9315,7 +9563,7 @@ def install_staff_telegram_chat_mirror(bot) -> bool:
 
         async def _send_message_with_app_mirror(self, *args, **kwargs):
             sent_message = await original(self, *args, **kwargs)
-            if id(self) not in _TELEGRAM_CHAT_MIRROR_BOT_IDS:
+            if _telegram_campaign.get() or id(self) not in _TELEGRAM_CHAT_MIRROR_BOT_IDS:
                 return sent_message
             try:
                 chat_id = kwargs.get("chat_id", args[0] if args else None)
@@ -9357,10 +9605,23 @@ async def chat_history_handler(request: web.Request) -> web.Response:
         )
 
     chat_id = tg_user.get("id")
+    try:
+        import maya_live_tts
+        maya_live_tts.schedule_warmup()
+    except Exception:
+        pass
     if not chat_id:
         return _cabinet_response({"error": "no_user_id"}, status=400)
     chat_id = int(chat_id)
 
+    chat_mode = _chat_effective_mode(body, chat_id)
+    if _chat_request_mode(body) == "staff" and chat_mode != "staff":
+        return _cabinet_response({"error": "forbidden", "message": "Чат «По работе» доступен только Стасу. Обновите приложение и откройте «Моя смена»."}, status=403)
+    if _club_chat_locked(request, body, chat_id, chat_mode):
+        return _cabinet_response({"error":"unlock_required","message":"Подтвердите доступ."},status=423)
+    if _pending_club_consent(request, body, chat_id):
+        return _cabinet_response({"error": "consent_required",
+            "message": "Сначала выберите согласия в приложении."}, status=428)
     if not database.has_valid_consent_by_chat_id(chat_id):
         return _cabinet_response({
             "error": "needs_consent",
@@ -9368,7 +9629,6 @@ async def chat_history_handler(request: web.Request) -> web.Response:
                         "персональных данных: откройте @malesthetic_bot и нажмите /start."),
         }, status=403)
 
-    chat_mode = _chat_effective_mode(body, chat_id)
     history_key = _chat_history_key(chat_id, chat_mode)
     if chat_mode == "client":
         await asyncio.to_thread(_ensure_client_loyalty_chat_offer, chat_id)
@@ -9404,11 +9664,23 @@ async def chat_delete_handler(request: web.Request) -> web.Response:
         )
 
     chat_id = tg_user.get("id")
+    try:
+        import maya_live_tts
+        maya_live_tts.schedule_warmup()
+    except Exception:
+        pass
     if not chat_id:
         return _cabinet_response({"error": "no_user_id"}, status=400)
     chat_id = int(chat_id)
 
     chat_mode = _chat_effective_mode(body, chat_id)
+    if _chat_request_mode(body) == "staff" and chat_mode != "staff":
+        return _cabinet_response({"error": "forbidden", "message": "Чат «По работе» доступен только Стасу. Обновите приложение и откройте «Моя смена»."}, status=403)
+    if _club_chat_locked(request, body, chat_id, chat_mode):
+        return _cabinet_response({"error":"unlock_required","message":"Подтвердите доступ."},status=423)
+    if _pending_club_consent(request, body, chat_id):
+        return _cabinet_response({"error": "consent_required",
+            "message": "Сначала выберите согласия в приложении."}, status=428)
     history_key = _chat_history_key(chat_id, chat_mode)
     conversations = load_conversations()
     history = list(conversations.get(history_key) or [])
@@ -9484,6 +9756,16 @@ async def chat_delete_handler(request: web.Request) -> web.Response:
     })
 
 
+def _save_new_chat_turn(history_key, history):
+    """Refresh after awaiting the model. Never roll back a different chat or a user deletion."""
+    from memory import load_conversations, save_conversations
+    latest = load_conversations()
+    if list(latest.get(history_key) or []) != history[:-2]:
+        return
+    latest[history_key] = history
+    save_conversations(latest)
+
+
 async def chat_handler(request: web.Request) -> web.Response:
     """
     POST /api/chat — чат с ассистентом прямо в приложении.
@@ -9517,18 +9799,45 @@ async def chat_handler(request: web.Request) -> web.Response:
         )
 
     chat_id = tg_user.get("id")
+    try:
+        import maya_live_tts
+        maya_live_tts.schedule_warmup()
+    except Exception:
+        pass
     if not chat_id:
         return _cabinet_response({"error": "no_user_id"}, status=400)
     chat_id = int(chat_id)
     chat_mode = _chat_effective_mode(body, chat_id)
+    if _chat_request_mode(body) == "staff" and chat_mode != "staff":
+        return _cabinet_response({"error": "forbidden", "message": "Чат «По работе» доступен только Стасу. Обновите приложение и откройте «Моя смена»."}, status=403)
 
     # 152-ФЗ: без согласия диалог с ассистентом недоступен (как и кабинет)
+    if _club_chat_locked(request, body, chat_id, chat_mode):
+        return _cabinet_response({"error":"unlock_required","message":"Подтвердите доступ."},status=423)
+    if _pending_club_consent(request, body, chat_id):
+        return _cabinet_response({"error": "consent_required",
+            "message": "Сначала выберите согласия в приложении."}, status=428)
     if not database.has_valid_consent_by_chat_id(chat_id):
         return _cabinet_response({
             "error": "needs_consent",
             "message": ("Чтобы общаться с ассистентом, подпишите согласие на обработку "
                         "персональных данных: откройте @malesthetic_bot и нажмите /start."),
         }, status=403)
+
+    if message == "__maya_dictate_v1__":
+        try:
+            import maya_live_tts
+            maya_live_tts.schedule_warmup()
+        except Exception:
+            pass
+        from maya_asr import recognize
+        result = await recognize(body.get("audio"), chat_id)
+        return _cabinet_response(result, status=200 if "transcript" in result else 422)
+
+    if message == "__maya_live_tts_v1__":
+        import maya_live_tts
+        tts_res = await maya_live_tts.synthesize_mp3_b64(body.get("tts_text"))
+        return _cabinet_response(tts_res, status=200 if tts_res.get("ok") else 502)
 
     # Голосовой помощник (hands-free): фронт шлёт сентинел "__vg__" при входе в
     # голосовой режим → MAYA здоровается ГОЛОСОМ (TTS без LLM и без записи в историю).
@@ -9559,9 +9868,9 @@ async def chat_handler(request: web.Request) -> web.Response:
             logger.error(f"chat_handler greeting tts: {e}")
         return _cabinet_response(out)
 
-    # Hands-free голосовой режим (фронт шлёт message="__vm__" вместе с аудио):
+    # Hands-free голосовой режим (фронт шлёт message="__vm__" вместе с аудио или voice_live=True в MAYA Live):
     # ответ делаем КОРОЧЕ — быстрее генерится и быстрее озвучивается.
-    voice_mode = (message == "__vm__")
+    voice_mode = (message == "__vm__") or bool(body.get("voice_live"))
 
     # Голосовое: если пришло аудио — расшифровываем его в текст и дальше как обычное сообщение
     transcript = None
@@ -9606,9 +9915,6 @@ async def chat_handler(request: web.Request) -> web.Response:
 
     def _saved_chat_response(payload: dict) -> web.Response:
         return _cabinet_response(_with_chat_turn_ids(payload, history))
-
-    if chat_mode == "client":
-        _remember_transient_chat_phone(chat_id, message)
 
     pending_decision, pending_job = _pending_owner_job_decision(chat_id, message, chat_mode)
     if pending_decision == "confirm" and pending_job:
@@ -9762,27 +10068,11 @@ async def chat_handler(request: web.Request) -> web.Response:
             logger.error(f"chat_handler unclear voice tts: {e}")
         return _cabinet_response(out)
 
-    direct_shop = _direct_shop_action(message) if chat_mode == "client" else None
-    if direct_shop:
-        direct_text, direct_action = direct_shop
-        direct_widget = widget_for_action(direct_action) or "shop"
-        safe_message = anonymizer.redact_pii(message)
-        history.append(_user_history_item(safe_message))
-        history.append(_assistant_history_item(
-            direct_text, action=direct_action, widget=direct_widget,
-        ))
-        conversations[history_key] = history
-        save_conversations(conversations)
-        return _saved_chat_response({
-            "reply": direct_text,
-            "action": direct_action,
-            "widget": direct_widget,
-            "contact_request": False,
-            "transcript": transcript or "",
-        })
-
     repeat_shortcut = None
-    if _allow_client_chat_shortcuts(body, chat_id, message):
+    if chat_mode == "client" and _latest_repeat_booking_offer(history) and (
+        _REPEAT_BOOKING_YES_RE.fullmatch(message.strip().lower())
+        or _REPEAT_BOOKING_NO_RE.fullmatch(message.strip().lower())
+    ):
         repeat_shortcut = _client_repeat_booking_decision(chat_id, message, history)
     if repeat_shortcut:
         safe_message = anonymizer.redact_pii(message)
@@ -9805,56 +10095,6 @@ async def chat_handler(request: web.Request) -> web.Response:
                 out[key] = repeat_shortcut[key]
         return _saved_chat_response(out)
 
-    client_shortcut = None
-    if _allow_client_chat_shortcuts(body, chat_id, message):
-        client_shortcut = (
-            _client_usual_booking_shortcut(chat_id, message)
-            or _client_chat_shortcut(message)
-        )
-    if client_shortcut:
-        direct_text, direct_action = client_shortcut
-        direct_widget = widget_for_action(direct_action)
-        safe_message = anonymizer.redact_pii(message)
-        history.append(_user_history_item(safe_message))
-        history.append(_assistant_history_item(
-            direct_text, action=direct_action, widget=direct_widget,
-        ))
-        conversations[history_key] = history
-        save_conversations(conversations)
-        out = {
-            "reply": direct_text,
-            "contact_request": False,
-            "transcript": transcript or "",
-        }
-        if direct_action:
-            out["action"] = direct_action
-        if direct_widget:
-            out["widget"] = direct_widget
-        if transcript:
-            try:
-                import voice
-                import base64 as _b64
-                _audio = await voice.synthesize(direct_text, fmt="mp3")
-                if _audio:
-                    out["audio_reply"] = _b64.b64encode(_audio).decode("ascii")
-            except Exception as e:
-                logger.error(f"chat_handler shortcut tts: {e}")
-        return _saved_chat_response(out)
-
-    deterministic_reply = _deterministic_upsell_reply(message, history)
-    if deterministic_reply:
-        safe_message = anonymizer.redact_pii(message)
-        history.append(_user_history_item(safe_message))
-        history.append(_assistant_history_item(deterministic_reply))
-        conversations[history_key] = history
-        save_conversations(conversations)
-        return _saved_chat_response({
-            "reply": deterministic_reply,
-            "contact_request": False,
-            "transcript": transcript or "",
-        })
-
-    # PWA-история разделена по поверхности кабинета, формат тот же: {role, content}
     # 152-ФЗ: обезличиваем сообщение клиента ДО отправки в LLM и ДО сохранения —
     # так же, как в Telegram-боте (bot.py: anonymizer.redact_pii). Веб-чат раньше слал сырьё.
     safe_message = anonymizer.redact_pii(message)
@@ -9866,16 +10106,16 @@ async def chat_handler(request: web.Request) -> web.Response:
     model_history = history[-30:]
     llm_history = model_history[:-1] + [{
         "role": "user",
-        "content": _chat_llm_message(safe_message, mode=chat_mode, voice_mode=voice_mode),
+        "content": safe_message if chat_mode == "client" else _chat_llm_message(safe_message, mode=chat_mode, voice_mode=voice_mode),
+        **({"voice": True} if chat_mode == "client" and voice_mode else {}),
     }]
-    # Модель голоса: для консультаций и записи клиентов используем максимальную GPT-модель.
-    _vmodel = OPENAI_PWA_CHAT_MODEL if chat_mode == "client" else None
+    _vmodel = None
     if voice_mode and chat_mode != "client":
         from claude_ai import _resolve_role
         _vmodel = None if _resolve_role(chat_id) == "founder" else VOICE_CLAUDE_MODEL
     try:
-        response_text, contact_request, gift_cert_action = get_ai_response(
-            llm_history,
+        response_text, contact_request, gift_cert_action = await asyncio.to_thread(
+            get_ai_response, llm_history,
             user_id=chat_id,
             model=_vmodel,
             disabled_tools=_chat_disabled_tools(chat_mode),
@@ -9885,8 +10125,7 @@ async def chat_handler(request: web.Request) -> web.Response:
         logger.error(f"chat_handler: ошибка AI: {e}")
         fallback_text, fallback_action = _chat_temporary_error(chat_mode)
         history.append(_assistant_history_item(fallback_text, action=fallback_action))
-        conversations[history_key] = history
-        save_conversations(conversations)
+        _save_new_chat_turn(history_key, history)
         payload = {
             "reply": fallback_text,
             "contact_request": False,
@@ -9907,11 +10146,10 @@ async def chat_handler(request: web.Request) -> web.Response:
             response_text = STAFF_BOOKING_SCOPE_REPLY
             contact_request = None
         else:
-            booking_msg = _finalize_booking_for_chat(chat_id, contact_request)
+            booking_msg = await asyncio.to_thread(_finalize_booking_for_chat, chat_id, contact_request)
             if booking_msg == _NEED_PHONE_SENTINEL:
                 response_text = (
-                    "Почти готово! Подтвердите ваш номер телефона кнопкой ниже в 1 касание — "
-                    "и сразу завершим запись."
+                    "Подтвердите телефон в профиле, затем повторите запрос на запись."
                 )
                 need_phone_action = {"type": "link_phone", "label": "📱 Подтвердить номер в 1 касание"}
             elif booking_msg:
@@ -9929,16 +10167,13 @@ async def chat_handler(request: web.Request) -> web.Response:
         elif gift_cert_action.get("kind") == "subscription":
             response_text = (
                 "Абонементы 🎟 Нажмите кнопку ниже — откроется раздел «Абонементы»: "
-                "выберите тариф и уровень (Старший / Топ) и оплатите картой. "
+                "выберите подходящий тариф и оплатите картой. "
                 "Абонемент активируется сразу после оплаты 👇"
             )
             cert_action = {"type": "open_subs", "label": "Оформить абонемент"}
         elif gift_cert_action.get("kind") == "contact":
-            # В приложении клиент уже авторизован (телефон известен по сессии),
-            # так что request_client_contact тут практически не срабатывает. На
-            # всякий случай НЕ превращаем сигнал в (ошибочное) действие с
-            # сертификатом — оставляем текст Антона как есть.
-            pass
+            response_text = "Подтвердите телефон кнопкой ниже, затем повторите запрос."
+            cert_action = {"type": "link_phone", "label": "Подтвердить телефон"}
         elif gift_cert_action.get("kind") == "run_job":
             # AI-директор предложил запустить рассылку — отдаём карточку с кнопкой.
             # Нажатие пришлёт __runjob:<job>, и задача запустится (см. _run_owner_job_from_chat).
@@ -9967,8 +10202,7 @@ async def chat_handler(request: web.Request) -> web.Response:
         images=knowledge_images,
         widget=chat_widget,
     ))
-    conversations[history_key] = history
-    save_conversations(conversations)
+    _save_new_chat_turn(history_key, history)
 
     # Чтобы числа с пробелом-разделителем («2 000 ₽») не разрывались по строкам
     # в узких пузырях чата — склеиваем пробел между цифрами и перед ₽ в NBSP.
@@ -10093,11 +10327,23 @@ async def chat_stream_handler(request: web.Request) -> web.Response:
         )
 
     chat_id = tg_user.get("id")
+    try:
+        import maya_live_tts
+        maya_live_tts.schedule_warmup()
+    except Exception:
+        pass
     if not chat_id:
         return _cabinet_response({"error": "no_user_id"}, status=400)
     chat_id = int(chat_id)
     chat_mode = _chat_effective_mode(body, chat_id)
+    if _chat_request_mode(body) == "staff" and chat_mode != "staff":
+        return _cabinet_response({"error": "forbidden", "message": "Чат «По работе» доступен только Стасу. Обновите приложение и откройте «Моя смена»."}, status=403)
 
+    if _club_chat_locked(request, body, chat_id, chat_mode):
+        return _cabinet_response({"error":"unlock_required","message":"Подтвердите доступ."},status=423)
+    if _pending_club_consent(request, body, chat_id):
+        return _cabinet_response({"error": "consent_required",
+            "message": "Сначала выберите согласия в приложении."}, status=428)
     if not database.has_valid_consent_by_chat_id(chat_id):
         return _cabinet_response({
             "error": "needs_consent",
@@ -10146,9 +10392,6 @@ async def chat_stream_handler(request: web.Request) -> web.Response:
 
     def _saved_chat_response(payload: dict) -> web.Response:
         return _cabinet_response(_with_chat_turn_ids(payload, history))
-
-    if chat_mode == "client":
-        _remember_transient_chat_phone(chat_id, message)
 
     pending_decision, pending_job = _pending_owner_job_decision(chat_id, message, chat_mode)
     if pending_decision == "confirm" and pending_job:
@@ -10286,27 +10529,11 @@ async def chat_stream_handler(request: web.Request) -> web.Response:
             "transcript": transcript or "",
         })
 
-    direct_shop = _direct_shop_action(message) if chat_mode == "client" else None
-    if direct_shop:
-        direct_text, direct_action = direct_shop
-        direct_widget = widget_for_action(direct_action) or "shop"
-        safe_message = anonymizer.redact_pii(message)
-        history.append(_user_history_item(safe_message))
-        history.append(_assistant_history_item(
-            direct_text, action=direct_action, widget=direct_widget,
-        ))
-        conversations[history_key] = history
-        save_conversations(conversations)
-        return _saved_chat_response({
-            "reply": direct_text,
-            "action": direct_action,
-            "widget": direct_widget,
-            "contact_request": False,
-            "transcript": transcript or "",
-        })
-
     repeat_shortcut = None
-    if _allow_client_chat_shortcuts(body, chat_id, message):
+    if chat_mode == "client" and _latest_repeat_booking_offer(history) and (
+        _REPEAT_BOOKING_YES_RE.fullmatch(message.strip().lower())
+        or _REPEAT_BOOKING_NO_RE.fullmatch(message.strip().lower())
+    ):
         repeat_shortcut = _client_repeat_booking_decision(chat_id, message, history)
     if repeat_shortcut:
         safe_message = anonymizer.redact_pii(message)
@@ -10329,55 +10556,6 @@ async def chat_stream_handler(request: web.Request) -> web.Response:
                 out[key] = repeat_shortcut[key]
         return _saved_chat_response(out)
 
-    client_shortcut = None
-    if _allow_client_chat_shortcuts(body, chat_id, message):
-        client_shortcut = (
-            _client_usual_booking_shortcut(chat_id, message)
-            or _client_chat_shortcut(message)
-        )
-    if client_shortcut:
-        direct_text, direct_action = client_shortcut
-        direct_widget = widget_for_action(direct_action)
-        safe_message = anonymizer.redact_pii(message)
-        history.append(_user_history_item(safe_message))
-        history.append(_assistant_history_item(
-            direct_text, action=direct_action, widget=direct_widget,
-        ))
-        conversations[history_key] = history
-        save_conversations(conversations)
-        out = {
-            "reply": direct_text,
-            "contact_request": False,
-            "transcript": transcript or "",
-        }
-        if direct_action:
-            out["action"] = direct_action
-        if direct_widget:
-            out["widget"] = direct_widget
-        if transcript and body.get("voice"):
-            try:
-                import voice
-                import base64 as _b64
-                _audio = await voice.synthesize(direct_text, fmt="mp3")
-                if _audio:
-                    out["audio_reply"] = _b64.b64encode(_audio).decode("ascii")
-            except Exception as e:
-                logger.error(f"chat_stream shortcut tts: {e}")
-        return _saved_chat_response(out)
-
-    deterministic_reply = _deterministic_upsell_reply(message, history)
-    if deterministic_reply:
-        safe_message = anonymizer.redact_pii(message)
-        history.append(_user_history_item(safe_message))
-        history.append(_assistant_history_item(deterministic_reply))
-        conversations[history_key] = history
-        save_conversations(conversations)
-        return _saved_chat_response({
-            "reply": deterministic_reply,
-            "contact_request": False,
-            "transcript": transcript or "",
-        })
-
     # 152-ФЗ: обезличиваем сообщение и в СТРИМ-пути тоже — фронт шлёт чат сюда
     # ПЕРВЫМ (фолбэк на /api/chat). Тот же redact_pii, что в не-стрим chat_handler.
     safe_message = anonymizer.redact_pii(message)
@@ -10390,15 +10568,15 @@ async def chat_stream_handler(request: web.Request) -> web.Response:
     voice_unclear = bool(transcript and should_clarify_transcript(
         message, history, _voice_known_master_names()
     ))
-    model_override = OPENAI_PWA_CHAT_MODEL if chat_mode == "client" else None
+    model_override = None
     model_history = history[-30:]
     llm_history = model_history[:-1] + [{
         "role": "user",
-        "content": _chat_llm_message(safe_message, mode=chat_mode, voice_mode=voice_mode),
+        "content": safe_message if chat_mode == "client" else _chat_llm_message(safe_message, mode=chat_mode, voice_mode=voice_mode),
+        **({"voice": True} if chat_mode == "client" and voice_mode else {}),
     }]
     if voice_mode:
         from claude_ai import VOICE_CLAUDE_MODEL, _resolve_role
-        # Голосовой консультант/запись клиентов — максимальная GPT-модель.
         if chat_mode != "client":
             model_override = None if _resolve_role(chat_id) == "founder" else VOICE_CLAUDE_MODEL
 
@@ -10618,8 +10796,7 @@ async def chat_stream_handler(request: web.Request) -> web.Response:
                 booking_msg = None
             if booking_msg == _NEED_PHONE_SENTINEL:
                 response_text = (
-                    "Почти готово! Подтвердите ваш номер телефона кнопкой ниже в 1 касание — "
-                    "и сразу завершим запись."
+                    "Подтвердите телефон в профиле, затем повторите запрос на запись."
                 )
                 fallback_action = {"type": "link_phone", "label": "📱 Подтвердить номер в 1 касание"}
             elif booking_msg:
@@ -10633,16 +10810,13 @@ async def chat_stream_handler(request: web.Request) -> web.Response:
         elif gift_cert_action.get("kind") == "subscription":
             response_text = (
                 "Абонементы 🎟 Нажмите кнопку ниже — откроется раздел «Абонементы»: "
-                "выберите тариф и уровень (Старший / Топ) и оплатите картой. "
+                "выберите подходящий тариф и оплатите картой. "
                 "Абонемент активируется сразу после оплаты 👇"
             )
             cert_action = {"type": "open_subs", "label": "Оформить абонемент"}
         elif gift_cert_action.get("kind") == "contact":
-            # В приложении клиент уже авторизован (телефон известен по сессии),
-            # так что request_client_contact тут практически не срабатывает. На
-            # всякий случай НЕ превращаем сигнал в (ошибочное) действие с
-            # сертификатом — оставляем текст Антона как есть.
-            pass
+            response_text = "Подтвердите телефон кнопкой ниже, затем повторите запрос."
+            cert_action = {"type": "link_phone", "label": "Подтвердить телефон"}
         elif gift_cert_action.get("kind") == "run_job":
             # AI-директор предложил запустить рассылку — отдаём карточку с кнопкой.
             # Нажатие пришлёт __runjob:<job>, и задача запустится (см. _run_owner_job_from_chat).
@@ -10670,8 +10844,7 @@ async def chat_stream_handler(request: web.Request) -> web.Response:
         images=knowledge_images,
         widget=chat_widget,
     ))
-    conversations[history_key] = history
-    save_conversations(conversations)
+    _save_new_chat_turn(history_key, history)
 
     display_text = re.sub(r"(?<=\d)\s(?=[\d₽])", " ", response_text)
     done = _with_chat_turn_ids({
@@ -11042,10 +11215,7 @@ async def push_subscribe_handler(request: web.Request) -> web.Response:
         staff_id = _master_staff_id(master)
         role = "master"
     else:
-        # Клиент — подписка по chat_id (staff_id NULL): напоминания + предложение чаевых после визита
-        saved = _save_master_push_subscription_sqlite(None, chat_id, subscription, ua)
-        staff_id = None
-        role = "client"
+        return _cabinet_response({"error":"club_session_required"}, status=403)
     if not saved:
         return _cabinet_response({
             "error": "push_storage_not_configured",
@@ -11133,7 +11303,56 @@ async def tip_sent_handler(request: web.Request) -> web.Response:
 
 
 _SHIFT_REMINDER_OFFSETS = (60, 30)
-_SHIFT_REMINDERS_SENT: set[tuple[int, str, int]] = set()
+_SALON_TZ = ZoneInfo("Europe/Moscow")
+
+
+def _salon_clock(now: datetime | None = None) -> datetime:
+    if now is None:
+        return datetime.now(_SALON_TZ)
+    # A date entered in the salon panel is already in salon wall time.
+    return now.astimezone(_SALON_TZ) if now.tzinfo else now.replace(tzinfo=_SALON_TZ)
+
+
+def _seconds_to_tick(period: int) -> float:
+    # Anchor to a wall clock boundary instead of accumulating network latency.
+    return period - time.time() % period
+
+
+def _claim_shift_alert(staff_id: int, start: datetime, offset: int, now: datetime | None = None) -> bool:
+    """Both countdowns must refer to the same shift, including across restarts."""
+    day = start.date().isoformat()
+    stamp = start.isoformat(timespec="seconds")
+    anchor = f"maya_shift_start:{staff_id}"
+    prefix = f"maya_shift_notice:{staff_id}:"
+    key = prefix + str(offset)
+    with database._db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        checked = _salon_clock(now)
+        if not 0 <= (checked - (start - timedelta(minutes=offset))).total_seconds() < 120:
+            return False
+        state = {k: (v, t) for k, v, t in conn.execute(
+            "SELECT key,value,updated_at FROM settings WHERE key IN (?,?,?)",
+            (anchor, prefix + "60", prefix + "30"))}
+        if key in state and state[key][0] >= day:
+            return False
+        # Never restart the countdown after the half-hour reminder.
+        if state.get(prefix + "30", ("",))[0] == day:
+            return False
+        prior = state.get(anchor)
+        if prior and prior[0][:10] >= day:
+            if prior[0] != stamp:
+                logger.info("shift reminder skipped: changed start %s -> %s", prior[0][11:16], stamp[11:16])
+                return False
+        elif state.get(prefix + "60", ("",))[0] == day:
+            # Pre-upgrade settings had only a server-local timestamp and date.
+            sent = datetime.fromisoformat(state[prefix + "60"][1]).astimezone(_SALON_TZ)
+            if not 0 <= (sent - (start - timedelta(hours=1))).total_seconds() < 120:
+                return False
+        updated = checked.isoformat(timespec="seconds")
+        conn.executemany("""INSERT INTO settings (key,value,updated_at) VALUES (?,?,?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at""",
+            [(anchor, stamp, updated), (key, day, updated)])
+        return True
 
 
 def _master_day_brief_send_hour() -> int:
@@ -11397,7 +11616,7 @@ async def _send_master_day_briefs_once(
     force: bool = False,
 ) -> dict:
     """Send each scheduled master one role-safe plan for the target workday."""
-    now = now or datetime.now()
+    now = _salon_clock(now)
     date_s = target_date or master_briefing.scheduled_brief_date(
         now,
         send_hour=_master_day_brief_send_hour(),
@@ -11634,32 +11853,23 @@ async def panel_master_day_brief_handler(request: web.Request) -> web.Response:
 
 
 def _parse_work_start(value: Any, day: date) -> datetime | None:
-    if not value:
-        return None
-    if isinstance(value, datetime):
-        return value
     if isinstance(value, dict):
-        value = (
-            value.get("start")
-            or value.get("from")
-            or value.get("start_time")
-            or value.get("work_start")
-        )
-    s = str(value or "").strip()
-    if not s:
-        return None
+        value = value.get("from") or value.get("start") or value.get("start_time") or value.get("work_start")
+    raw = str(value or "").strip()
     try:
-        if "T" in s or (len(s) >= 16 and "-" in s):
-            return datetime.fromisoformat(s.replace("Z", "+00:00").split("+")[0])
-        if re.match(r"^\d{1,2}:\d{2}", s):
-            hh, mm = s[:5].split(":")
-            return datetime(day.year, day.month, day.day, int(hh), int(mm))
-    except Exception:
+        if re.fullmatch(r"\d{1,2}:\d{2}(:\d{2})?", raw):
+            parsed = datetime(day.year, day.month, day.day, *map(int, raw.split(":")))
+        elif "T" in raw or " " in raw:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        else:
+            return None
+        start = _salon_clock(parsed)
+        return start if start.date() == day else None
+    except (TypeError, ValueError, OverflowError):
         return None
-    return None
 
 
-def _master_work_start(master: dict, day: date) -> datetime | None:
+def _master_work_start(master: dict, day: date, *, fresh: bool = False) -> datetime | None:
     staff_id = _master_staff_id(master)
     if not staff_id:
         return None
@@ -11678,80 +11888,113 @@ def _master_work_start(master: dict, day: date) -> datetime | None:
         except Exception as e:
             logger.error(f"{name}: {e}")
     try:
-        rows = _yc.get_staff_schedule(int(staff_id), day_s, day_s)
-        row = rows[0] if rows and isinstance(rows[0], dict) else {}
-        slots = row.get("slots") if row.get("is_working") else None
-        if slots:
-            return _parse_work_start(slots[0], day)
-    except Exception as e:
-        logger.error(f"shift reminders: YClients schedule failed for {staff_id}: {e}")
+        rows = _yc.get_staff_schedule(int(staff_id), day_s, day_s, fresh=fresh)
+        starts = []
+        for row in rows or []:
+            if not isinstance(row, dict) or row.get("error"):
+                logger.warning("shift schedule unavailable staff=%s", staff_id)
+                return None
+            if str(row.get("date") or day_s)[:10] != day_s or not row.get("is_working"):
+                continue
+            for slot in row.get("slots") or []:
+                start = _parse_work_start(slot, day)
+                if not start:
+                    # A missing earlier interval must not turn a later one into a new shift.
+                    return None
+                starts.append(start)
+        return min(starts, default=None)
+    except Exception as exc:
+        logger.error("shift schedule staff=%s error=%s", staff_id, type(exc).__name__)
     return None
 
 
-async def _send_shift_reminders_once(app: Application) -> int:
-    try:
-        masters = list(database.list_masters())
-    except Exception as e:
-        logger.error(f"shift reminders: list_masters failed: {e}")
+async def _send_shift_reminders_once(app: Application, *, now: datetime | None = None) -> int:
+    day = _salon_clock(now).date()
+    masters = list(database.list_masters())
+
+    async def notify(master):
+        sid = _master_staff_id(master)
+        if not sid or master.get("is_active") == 0:
+            return 0
+        try:
+            start = await asyncio.to_thread(_master_work_start, master, day)
+            if not start:
+                return 0
+            checked = _salon_clock(now)
+            for offset in _SHIFT_REMINDER_OFFSETS:
+                due = start - timedelta(minutes=offset)
+                # Never send early. Allow a missed tick, but never a stale countdown.
+                lag = (checked - due).total_seconds()
+                if not 0 <= lag < 120:
+                    continue
+                # A cached schedule can nominate a reminder, never authorize it.
+                confirmed = await asyncio.to_thread(_master_work_start, master, day, fresh=True)
+                if confirmed != start:
+                    return 0
+                if not await asyncio.to_thread(_claim_shift_alert, sid, start, offset, now):
+                    return 0
+                label = "1 час" if offset == 60 else "30 минут"
+                text = (f"⏰ *До начала рабочего дня осталось {label}*\n\n"
+                        f"Старт смены: {start:%H:%M}\n"
+                        "Открой приложение, чтобы проверить расписание.")
+
+                def still_due():
+                    return 0 <= (_salon_clock(now) - due).total_seconds() < 120
+
+                async def telegram():
+                    try:
+                        chat = master.get("telegram_chat_id")
+                        if not chat or database.is_master_muted(chat) or not still_due():
+                            return 0
+                        result = await app.bot.send_message(chat_id=chat, text=text, parse_mode="Markdown")
+                        accepted = getattr(result, "date", None)
+                        if isinstance(accepted, datetime) and accepted.tzinfo:
+                            logger.info("shift reminder telegram start_msk=%s offset=%d accepted_msk=%s",
+                                        start.strftime("%H:%M"), offset,
+                                        accepted.astimezone(_SALON_TZ).isoformat(timespec="seconds"))
+                        return 1
+                    except Exception as exc:
+                        logger.warning("shift reminder Telegram staff=%s error=%s", sid, type(exc).__name__)
+                        return 0
+
+                async def push():
+                    try:
+                        if not still_due():
+                            return 0
+                        return await _send_master_push(
+                            master, title=f"До рабочего дня {label}", body=f"Старт смены в {start:%H:%M}",
+                            url=f"/app/?tab=schedule&date={day}",
+                            tag=f"shift-{sid}-{day}-{offset}",
+                            data={"event":"shift.reminder", "minutes":offset, "date":day.isoformat()},
+                        )
+                    except Exception as exc:
+                        logger.warning("shift reminder push staff=%s error=%s", sid, type(exc).__name__)
+                        return 0
+
+                tg, devices = await asyncio.gather(telegram(), push())
+                logger.info("shift reminder staff=%s due_msk=%s attempted_msk=%s telegram=%s push=%s",
+                            sid, due.isoformat(timespec="minutes"), checked.isoformat(timespec="seconds"), tg, devices)
+                return tg + devices
+        except Exception as exc:
+            logger.error("shift reminder staff=%s error=%s", sid, type(exc).__name__)
         return 0
 
-    now = datetime.now()
-    sent = 0
-    for master in masters:
-        staff_id = _master_staff_id(master)
-        if not staff_id:
-            continue
-        start = await asyncio.to_thread(_master_work_start, master, now.date())
-        if not start:
-            continue
-        minutes_left = int((start - now).total_seconds() // 60)
-        for offset in _SHIFT_REMINDER_OFFSETS:
-            if minutes_left < offset or minutes_left > offset + 4:
-                continue
-            key = (staff_id, now.date().isoformat(), offset)
-            if key in _SHIFT_REMINDERS_SENT:
-                continue
-            _SHIFT_REMINDERS_SENT.add(key)
-            label = "1 час" if offset == 60 else "30 минут"
-            text = (
-                f"⏰ *До начала рабочего дня осталось {label}*\n\n"
-                f"Старт смены: {start.strftime('%H:%M')}\n"
-                "Открой приложение, чтобы проверить расписание."
-            )
-            if master.get("telegram_chat_id") and not database.is_master_muted(master["telegram_chat_id"]):
-                try:
-                    await app.bot.send_message(
-                        chat_id=master["telegram_chat_id"],
-                        text=text,
-                        parse_mode="Markdown",
-                    )
-                    sent += 1
-                except Exception as e:
-                    logger.error(f"shift reminder Telegram failed: {e}")
-            sent += await _send_master_push(
-                master,
-                title=f"До рабочего дня {label}",
-                body=f"Старт смены в {start.strftime('%H:%M')}",
-                url="/app/?panel=schedule",
-                tag=f"shift-{staff_id}-{now.date().isoformat()}-{offset}",
-                data={"event": "shift.reminder", "minutes": offset},
-            )
-    return sent
+    return sum(await asyncio.gather(*(notify(master) for master in masters)))
 
 
 async def master_shift_reminder_loop(app: Application):
-    """Фоновая проверка напоминаний за 60 и 30 минут до смены мастера."""
+    """Check at each salon minute, independently of the time of the last restart."""
     while True:
         try:
             await _send_shift_reminders_once(app)
-        except Exception as e:
-            logger.error(f"shift reminder loop: {e}")
-        await asyncio.sleep(300)
+        except Exception as exc:
+            logger.error("shift reminder loop: %s", type(exc).__name__)
+        await asyncio.sleep(_seconds_to_tick(60))
 
 
 async def master_day_brief_loop(app: Application):
     """Утром готовит и лично доставляет планы мастерам на текущий рабочий день."""
-    await asyncio.sleep(75)
+    await asyncio.sleep(min(75, _seconds_to_tick(600)))
     while True:
         try:
             result = await _send_master_day_briefs_once(app)
@@ -11775,7 +12018,7 @@ async def master_day_brief_loop(app: Application):
                 )
         except Exception as e:
             logger.error(f"growth role brief loop: {e}")
-        await asyncio.sleep(600)
+        await asyncio.sleep(_seconds_to_tick(600))
 
 
 async def client_retention_refresh_loop(app: Application):
@@ -13665,6 +13908,14 @@ async def start_webhook_server(bot_app: Application):
         Гарантирует доставку Web Push и Telegram-уведомлений о новой записи, переносе и отмене
         из ЛЮБОГО источника (виджет сайта, админка YClients, звонок), даже если внешний HTTP-webhook
         не дошёл или был отключён на стороне YClients."""
+        import master_maya
+        from business_rules import OWNER_STAFF_ID
+        barbers = set(club_api.CLUB_MASTER_IDS) - {OWNER_STAFF_ID}
+        offer_task = None
+        import owner_growth
+        growth_previous = {}
+        growth_check = None
+        growth_due = 0
         seeded = False
         await asyncio.sleep(4)
         while True:
@@ -13754,6 +14005,21 @@ async def start_webhook_server(bot_app: Application):
                                         },
                                     )
                     seeded = True
+                    # Keep normal booking notifications independent of recommendation lookups.
+                    try:
+                        growth_previous = await asyncio.to_thread(owner_growth.observe,raw_recs,growth_previous,now_msk)
+                        if now_msk.timestamp()>=growth_due and (growth_check is None or growth_check.done()):
+                            if growth_check is not None and growth_check.exception():
+                                logger.warning("Deferred invitation reconciliation")
+                            growth_due=now_msk.timestamp()+900
+                            growth_check=asyncio.create_task(asyncio.to_thread(owner_growth.reconcile,_yc,now_msk))
+                    except Exception as exc:
+                        logger.warning("MAYA growth watcher (%s)",type(exc).__name__)
+                    master_maya.observe(raw_recs, barbers, club_api.now_moscow())
+                    if master_maya.has_due() and (offer_task is None or offer_task.done()):
+                        offer_task = asyncio.create_task(master_maya.deliver(
+                            _yc, _push_db, _send_master_push, club_api.now_moscow,
+                        ))
             except Exception as watch_exc:
                 logger.warning(f"yclients_records_watch_loop warning: {watch_exc}")
             await asyncio.sleep(45)
@@ -13767,6 +14033,8 @@ async def start_webhook_server(bot_app: Application):
         delete_push_fn=_delete_master_push_subscription_sqlite,
         push_db_fn=_push_db,
         send_push_fn=_send_master_push,
+        send_admin_push_fn=_deliver_staff_push,
+        client_push_fn=_send_client_push,
         on_record_event_fn=_club_record_event_bridge,
         get_payment_poller_fn=lambda: _poll_payment_fn,
         get_sub_poller_fn=lambda: _poll_sub_payment_fn,

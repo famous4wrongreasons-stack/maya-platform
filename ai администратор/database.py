@@ -123,6 +123,44 @@ def _club_ensure_tables(conn):
             note         TEXT    NOT NULL DEFAULT '',
             PRIMARY KEY (staff_id, period_start, period_end)
         );
+
+        CREATE TABLE IF NOT EXISTS visit_atmosphere (
+            record_id  INTEGER PRIMARY KEY,
+            company_id INTEGER NOT NULL DEFAULT 503759,
+            mood       TEXT    NOT NULL DEFAULT 'normal',
+            updated_at TEXT    NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS repeat_visit_addons (
+            record_id         INTEGER PRIMARY KEY,
+            company_id        INTEGER NOT NULL DEFAULT 503759,
+            addon_service_ids TEXT    NOT NULL DEFAULT '[]',
+            created_at        TEXT    NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS master_weekly_goals (
+            staff_id   INTEGER PRIMARY KEY,
+            company_id INTEGER NOT NULL DEFAULT 503759,
+            target_rub INTEGER NOT NULL,
+            updated_at TEXT    NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS master_window_fill_requests (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            company_id      INTEGER NOT NULL DEFAULT 503759,
+            staff_id        INTEGER NOT NULL,
+            master_name     TEXT    NOT NULL DEFAULT '',
+            slot_date       TEXT    NOT NULL,
+            slot_window     TEXT    NOT NULL,
+            candidate_count INTEGER NOT NULL DEFAULT 0,
+            potential_rub   INTEGER NOT NULL DEFAULT 0,
+            status          TEXT    NOT NULL DEFAULT 'open',
+            created_at      TEXT    NOT NULL,
+            resolved_at     TEXT    NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_window_fill_open_uniq
+            ON master_window_fill_requests(company_id, staff_id, slot_date, slot_window)
+            WHERE status = 'open';
     """)
 
 
@@ -1167,6 +1205,10 @@ def get_web_session(token: str) -> dict | None:
         ).fetchone()
         if not row:
             return None
+        from club_security import session_allowed
+        if not session_allowed(conn, row):
+            conn.execute("UPDATE web_sessions SET revoked=1 WHERE token=?", (token,))
+            return None
         conn.execute(
             "UPDATE web_sessions SET last_seen_at = ? WHERE token = ?",
             (now_s, token),
@@ -1278,7 +1320,7 @@ def save_consent(client_id: int, consent_given: bool, source: str = "telegram",
         )
 
 
-def set_marketing_consent(client_id: int, consent_given: bool):
+def set_marketing_consent(client_id: int, consent_given: bool, source="telegram_stop"):
     """
     Помечает согласие/отказ на маркетинговые рассылки.
     consent_given=True  → пишем marketing_consent_at = сейчас, чистим _revoked_at.
@@ -1292,11 +1334,19 @@ def set_marketing_consent(client_id: int, consent_given: bool):
                 (_now(), client_id),
             )
         else:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='app_consent_events'").fetchone():
+                import app_consent
+                app_consent.withdraw_ads(conn,client_id,source,"opt_out")
             conn.execute(
                 "UPDATE clients SET marketing_consent_at = NULL, "
                 "marketing_consent_revoked_at = ? WHERE id = ?",
                 (_now(), client_id),
             )
+
+
+def may_promote(client_id,channel='telegram_bot'):
+    import sys,app_consent
+    return app_consent.may_send(sys.modules[__name__],client_id,channel)
 
 
 def has_marketing_consent(client_id: int) -> bool:
@@ -1465,7 +1515,7 @@ def get_maya_audience_stats() -> dict:
 
         identified = bool(row["phone_enc"])
         pd_consented = bool(row["pd_consent"])
-        marketing_consented = bool(row["marketing_consent_at"])
+        marketing_consented = may_promote(row["id"])
         marketing_enabled = marketing_consented and bool(prefs.get("marketing", True))
         cycle_enabled = marketing_consented and bool(prefs.get("cycle", True))
         reachable = (
@@ -1489,7 +1539,7 @@ def get_maya_audience_stats() -> dict:
         "definitions": {
             "telegram_connected": "Все аккаунты, которые когда-либо подключились к Telegram-боту MAYA.",
             "identified_clients": "Подключённые аккаунты, связанные с карточкой клиента.",
-            "marketing_consented": "Клиенты с действующим согласием на маркетинговые уведомления.",
+            "marketing_consented": "Доступны для рекламы через старого Telegram-бота.",
             "reactivation_reachable": "Идентифицированные клиенты с нужными согласиями и включёнными маркетинговыми и cycle-уведомлениями.",
         },
         "delivery_status_note": (
@@ -1611,17 +1661,9 @@ def has_made_marketing_decision_by_chat_id(telegram_chat_id: int) -> bool:
 
 
 def consent_gate_status(telegram_chat_id: int) -> str:
-    """Сводный статус «все ли документы подписаны» для глобального гейта.
-
-    Возвращает:
-      'pass'           — ПД и маркетинг (любой выбор) пройдены, бот доступен
-      'need_pdn'       — нужно подписать согласие на ПД
-      'need_marketing' — ПД подписано, но решение по рассылке ещё не сделано
-    """
+    """Never block a booking on a marketing decision."""
     if not has_valid_consent_by_chat_id(telegram_chat_id):
         return "need_pdn"
-    if not has_made_marketing_decision_by_chat_id(telegram_chat_id):
-        return "need_marketing"
     return "pass"
 
 
@@ -5767,6 +5809,26 @@ def _canonical_client_key(
     return ""
 
 
+def _seal_private_field(value):
+    if not value:
+        return ""
+    payload = pii_crypto.encrypt(value)
+    if not payload:
+        raise ValueError("Encryption unavailable")
+    return "me1:" + payload
+
+
+def _read_private_field(value):
+    if not value:
+        return ""
+    if not value.startswith("me1:"):
+        return value
+    decoded = pii_crypto.decrypt(value[4:])
+    if decoded is None:
+        raise ValueError("Unable to decrypt protected field")
+    return decoded
+
+
 def save_client_wishes(
     wishes: str,
     *,
@@ -5811,7 +5873,7 @@ def save_client_wishes(
                 int(chat_id) if chat_id else None,
                 int(yc_client_id) if yc_client_id else None,
                 ph or "",
-                clean,
+                _seal_private_field(clean),
                 ts,
             ),
         )
@@ -5864,7 +5926,7 @@ def get_client_wishes(
             conn, client_id=client_id, chat_id=chat_id, yc_client_id=yc_client_id, phone_hash=ph
         )
         if row:
-            return {"wishes": row["wishes"] or "", "updated_at": row["updated_at"]}
+            return {"wishes": _read_private_field(row["wishes"]), "updated_at": row["updated_at"]}
     return {"wishes": "", "updated_at": None}
 
 
@@ -5913,7 +5975,7 @@ def save_master_client_note(
                 key,
                 int(yc_client_id) if yc_client_id else None,
                 ph or "",
-                clean,
+                _seal_private_field(clean),
                 ts,
             ),
         )
@@ -5969,7 +6031,7 @@ def get_master_client_note(
             fallback_key=fallback_key,
         )
         if row:
-            return {"note": row["note"] or "", "updated_at": row["updated_at"]}
+            return {"note": _read_private_field(row["note"]), "updated_at": row["updated_at"]}
     return {"note": "", "updated_at": None}
 
 
@@ -6188,3 +6250,300 @@ def confirm_salary_payout(
         "confirmed_by": int(confirmed_by) if confirmed_by else None,
         "note": (note or "").strip()[:300],
     }
+
+
+VALID_VISIT_ATMOSPHERES = ("normal", "quiet", "talk")
+
+
+def set_visit_atmosphere(
+    record_id: int,
+    mood: str,
+    *,
+    company_id: int = 503759,
+    updated_at: str | None = None,
+) -> dict:
+    rid = int(record_id)
+    if rid <= 0:
+        raise ValueError("record_id must be positive")
+    clean_mood = str(mood or "").strip().lower()
+    if clean_mood not in VALID_VISIT_ATMOSPHERES:
+        raise ValueError(f"unsupported atmosphere: {mood}")
+    ts = updated_at or _now()
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO visit_atmosphere
+                (record_id, company_id, mood, updated_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (rid, int(company_id), clean_mood, ts),
+        )
+    return {
+        "record_id": rid,
+        "company_id": int(company_id),
+        "atmosphere": clean_mood,
+        "updated_at": ts,
+    }
+
+
+def get_visit_atmosphere(record_id: int, *, company_id: int = 503759) -> str | None:
+    try:
+        rid = int(record_id)
+    except (TypeError, ValueError):
+        return None
+    if rid <= 0:
+        return None
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        row = conn.execute(
+            "SELECT mood FROM visit_atmosphere WHERE record_id = ? AND company_id = ? LIMIT 1",
+            (rid, int(company_id)),
+        ).fetchone()
+        if row and row["mood"] in VALID_VISIT_ATMOSPHERES:
+            return str(row["mood"])
+    return None
+
+
+def get_visit_atmospheres(record_ids, *, company_id: int = 503759) -> dict[int, str]:
+    ids: list[int] = []
+    for raw in (record_ids or []):
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if val > 0:
+            ids.append(val)
+    if not ids:
+        return {}
+    uniq = sorted(set(ids))
+    placeholders = ",".join("?" for _ in uniq)
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        rows = conn.execute(
+            f"SELECT record_id, mood FROM visit_atmosphere "
+            f"WHERE company_id = ? AND record_id IN ({placeholders})",
+            (int(company_id), *uniq),
+        ).fetchall()
+        return {
+            int(r["record_id"]): str(r["mood"])
+            for r in rows
+            if r["mood"] in VALID_VISIT_ATMOSPHERES
+        }
+
+
+def set_repeat_visit_addons(
+    record_id: int,
+    addon_service_ids,
+    *,
+    company_id: int = 503759,
+    created_at: str | None = None,
+) -> list[int]:
+    rid = int(record_id)
+    if rid <= 0:
+        raise ValueError("record_id must be positive")
+    clean_ids: list[int] = []
+    for raw in (addon_service_ids or []):
+        try:
+            v = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if v > 0 and v not in clean_ids:
+            clean_ids.append(v)
+    if not clean_ids:
+        return []
+    ts = created_at or _now()
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO repeat_visit_addons
+                (record_id, company_id, addon_service_ids, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (rid, int(company_id), json.dumps(clean_ids), ts),
+        )
+    return clean_ids
+
+
+def get_repeat_visit_addons_map(record_ids, *, company_id: int = 503759) -> dict[int, set[int]]:
+    ids: list[int] = []
+    for raw in (record_ids or []):
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if val > 0:
+            ids.append(val)
+    if not ids:
+        return {}
+    uniq = sorted(set(ids))
+    placeholders = ",".join("?" for _ in uniq)
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        rows = conn.execute(
+            f"SELECT record_id, addon_service_ids FROM repeat_visit_addons "
+            f"WHERE company_id = ? AND record_id IN ({placeholders})",
+            (int(company_id), *uniq),
+        ).fetchall()
+    out: dict[int, set[int]] = {}
+    for r in rows:
+        try:
+            parsed = json.loads(r["addon_service_ids"] or "[]")
+            s = {int(x) for x in parsed if int(x) > 0}
+            if s:
+                out[int(r["record_id"])] = s
+        except Exception:
+            continue
+    return out
+
+
+def set_master_weekly_goal(staff_id: int, target_rub: int, *, company_id: int = 503759) -> dict:
+    sid = int(staff_id)
+    if sid <= 0:
+        raise ValueError("invalid_staff_id")
+    amt = int(target_rub)
+    ts = _now()
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        if amt <= 0:
+            conn.execute(
+                "DELETE FROM master_weekly_goals WHERE staff_id = ? AND company_id = ?",
+                (sid, int(company_id)),
+            )
+            return {"staff_id": sid, "target_rub": 0, "updated_at": ts}
+        amt = max(5000, min(500000, amt))
+        conn.execute(
+            """
+            INSERT INTO master_weekly_goals (staff_id, company_id, target_rub, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(staff_id) DO UPDATE SET
+                company_id = excluded.company_id,
+                target_rub = excluded.target_rub,
+                updated_at = excluded.updated_at
+            """,
+            (sid, int(company_id), amt, ts),
+        )
+    return {"staff_id": sid, "target_rub": amt, "updated_at": ts}
+
+
+def get_master_weekly_goal(staff_id: int, *, company_id: int = 503759) -> dict | None:
+    try:
+        sid = int(staff_id)
+    except (TypeError, ValueError):
+        return None
+    if sid <= 0:
+        return None
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        row = conn.execute(
+            "SELECT staff_id, target_rub, updated_at FROM master_weekly_goals "
+            "WHERE staff_id = ? AND company_id = ? LIMIT 1",
+            (sid, int(company_id)),
+        ).fetchone()
+        if row and int(row["target_rub"] or 0) > 0:
+            return {
+                "staff_id": int(row["staff_id"]),
+                "target_rub": int(row["target_rub"]),
+                "updated_at": str(row["updated_at"]),
+            }
+    return None
+
+
+def create_window_fill_request(
+    staff_id: int,
+    master_name: str,
+    slot_date: str,
+    slot_window: str,
+    candidate_count: int = 0,
+    potential_rub: int = 0,
+    *,
+    company_id: int = 503759,
+) -> dict:
+    sid = int(staff_id)
+    s_date = str(slot_date or "").strip()[:10]
+    s_win = str(slot_window or "").strip()[:40]
+    if sid <= 0 or not s_date or not s_win:
+        raise ValueError("invalid_window_fill_request")
+    m_name = str(master_name or "").strip()[:80]
+    cand = max(0, int(candidate_count or 0))
+    pot = max(0, int(potential_rub or 0))
+    ts = _now()
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        existing = conn.execute(
+            "SELECT id, created_at FROM master_window_fill_requests "
+            "WHERE company_id = ? AND staff_id = ? AND slot_date = ? AND slot_window = ? AND status = 'open' LIMIT 1",
+            (int(company_id), sid, s_date, s_win),
+        ).fetchone()
+        if existing:
+            req_id = int(existing["id"])
+            conn.execute(
+                "UPDATE master_window_fill_requests "
+                "SET master_name = ?, candidate_count = ?, potential_rub = ? "
+                "WHERE id = ?",
+                (m_name, cand, pot, req_id),
+            )
+            created_ts = str(existing["created_at"])
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO master_window_fill_requests
+                    (company_id, staff_id, master_name, slot_date, slot_window, candidate_count, potential_rub, status, created_at, resolved_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, '')
+                """,
+                (int(company_id), sid, m_name, s_date, s_win, cand, pot, ts),
+            )
+            req_id = int(cur.lastrowid)
+            created_ts = ts
+    return {
+        "id": req_id,
+        "staff_id": sid,
+        "master_name": m_name,
+        "slot_date": s_date,
+        "slot_window": s_win,
+        "candidate_count": cand,
+        "potential_rub": pot,
+        "status": "open",
+        "created_at": created_ts,
+    }
+
+
+def list_open_window_fill_requests(date_from: str = "", *, company_id: int = 503759) -> list[dict]:
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        if date_from:
+            rows = conn.execute(
+                "SELECT id, staff_id, master_name, slot_date, slot_window, candidate_count, potential_rub, status, created_at "
+                "FROM master_window_fill_requests "
+                "WHERE company_id = ? AND status = 'open' AND slot_date >= ? "
+                "ORDER BY slot_date ASC, slot_window ASC, id DESC LIMIT 20",
+                (int(company_id), str(date_from)[:10]),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, staff_id, master_name, slot_date, slot_window, candidate_count, potential_rub, status, created_at "
+                "FROM master_window_fill_requests "
+                "WHERE company_id = ? AND status = 'open' "
+                "ORDER BY slot_date ASC, slot_window ASC, id DESC LIMIT 20",
+                (int(company_id),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def resolve_window_fill_request(req_id: int, *, company_id: int = 503759) -> bool:
+    try:
+        rid = int(req_id)
+    except (TypeError, ValueError):
+        return False
+    if rid <= 0:
+        return False
+    ts = _now()
+    with _db() as conn:
+        _club_ensure_tables(conn)
+        cur = conn.execute(
+            "UPDATE master_window_fill_requests SET status = 'resolved', resolved_at = ? "
+            "WHERE id = ? AND company_id = ? AND status = 'open'",
+            (ts, rid, int(company_id)),
+        )
+        return cur.rowcount > 0

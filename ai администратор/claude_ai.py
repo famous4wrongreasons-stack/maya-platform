@@ -5,7 +5,10 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+MSK = ZoneInfo("Europe/Moscow")
 
 import anthropic
 import httpx
@@ -66,6 +69,17 @@ DEEPSEEK_THINKING = (
 ).strip().lower()
 if DEEPSEEK_THINKING not in {"enabled", "disabled"}:
     DEEPSEEK_THINKING = "disabled"
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "") or getattr(
+    _cfg, "GEMINI_API_KEY", ""
+)
+GEMINI_BASE_URL = (
+    os.environ.get("GEMINI_BASE_URL", "")
+    or getattr(_cfg, "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
+    or "https://generativelanguage.googleapis.com/v1beta/openai"
+).rstrip("/")
+GEMINI_PROXY_URL = os.environ.get("GEMINI_PROXY_URL", "") or getattr(
+    _cfg, "GEMINI_PROXY_URL", ""
+) or ""
 CLAUDE_API_KEY = getattr(_cfg, "CLAUDE_API_KEY", "")
 # ── Провайдер мозга MAYA (голос + чат думают ОДНИМ мозгом) ───────────────────
 #   AI_PROVIDER="openai" (по умолчанию) — текущий рабочий тир gpt-5.x.
@@ -105,6 +119,7 @@ _openai_client = httpx.Client(proxy=PROXY_URL or None, timeout=90.0)
 # network route independent from the OpenAI proxy so one provider cannot take
 # the other down. A dedicated proxy can still be set explicitly if required.
 _deepseek_client = httpx.Client(proxy=DEEPSEEK_PROXY_URL or None, timeout=90.0)
+_gemini_client = httpx.Client(proxy=GEMINI_PROXY_URL or None, timeout=90.0)
 
 
 @dataclass
@@ -213,16 +228,19 @@ TOOLS = [
     },
     {
         "name": "who_works",
-        "description": "Узнать, КТО из мастеров работает в конкретный день, и в какие часы (реальный график из YClients). Используй когда клиент спрашивает: 'кто завтра работает', 'кто сегодня в смене', 'какие мастера работают в субботу', 'кто принимает 5 июня'. ВСЕГДА передавай конкретную дату.",
+        "description": (
+            "Реальные смены мастеров из YCLIENTS. Передай либо date, либо dates "
+            "(сегодня и завтра, выходные), либо date_from и date_to включительно. "
+            "Формат YYYY-MM-DD, период до 14 дней. Это график, а не свободные окна."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {
-                "date": {
-                    "type": "string",
-                    "description": "Дата в формате YYYY-MM-DD, например 2026-06-01. Переводи 'сегодня'/'завтра'/'в субботу' в конкретную дату сам.",
-                },
+                "date": {"type": "string"},
+                "dates": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 14},
+                "date_from": {"type": "string"},
+                "date_to": {"type": "string"},
             },
-            "required": ["date"],
         },
     },
     {
@@ -257,13 +275,13 @@ TOOLS = [
                     "items": {"type": "string"},
                     "description": "Список всех выбранных услуг (необязательно)",
                 },
-                "days_ahead": {"type": "integer", "description": "Сколько дней вперёд искать (по умолчанию 7)"},
+                "days_ahead": {"type": "integer", "description": "Сколько дней вперёд искать (1–14, по умолчанию 3)"},
             },
         },
     },
     {
         "name": "request_booking",
-        "description": "Передать запись на оформление, когда клиент подтвердил услугу, мастера, дату и время. Имя и телефон НЕ передавай и НЕ спрашивай — их соберёт система отдельно. Вызывай только после явного согласия клиента.",
+        "description": "Подготовить запись по просьбе клиента, когда известны услуга, мастер, дата и время. Сервер проверит окно и запросит подтверждение. Имя и телефон НЕ передавай и НЕ спрашивай — их соберёт система отдельно. Вызывай только после явного согласия клиента.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -342,6 +360,11 @@ TOOLS = [
     {
         "name": "get_my_bookings",
         "description": "Показать записи текущего клиента. Аргументы не нужны — система сама определит клиента. Телефон у клиента НЕ спрашивай.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "get_usual_booking",
+        "description": "Свой обычный мастер и услуги по прошлому визиту. Заново проверь свободные окна.",
         "input_schema": {"type": "object", "properties": {}},
     },
     {
@@ -502,7 +525,7 @@ TOOLS = [
     },
     {
         "name": "reschedule_booking",
-        "description": "Перенести запись на другое время. Используй когда клиент хочет изменить дату/время существующей записи. Инструмент сам освобождает старый слот перед поиском нового, поэтому текущее время клиента не будет мешать.",
+        "description": "Подготовить перенос записи на другое время. Сначала вызови get_my_bookings. До подтверждения сервер сохранит текущую запись.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -536,7 +559,7 @@ TOOLS = [
     },
     {
         "name": "cancel_booking",
-        "description": "Отменить запись клиента",
+        "description": "Подготовить отмену записи клиента. Передай record_id из свежего ответа get_my_bookings, затем сервер запросит подтверждение.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -567,8 +590,8 @@ TOOLS = [
             "properties": {
                 "period": {
                     "type": "string",
-                    "enum": ["today", "yesterday", "week", "last_week", "month", "last_30"],
-                    "description": "Готовый период: today=сегодня, yesterday=вчера, week=эта неделя (с понедельника), last_week=прошлая неделя, month=этот месяц, last_30=последние 30 дней.",
+                    "enum": ["today", "yesterday", "week", "last_week", "month", "last_month", "last_30"],
+                    "description": "Готовый период: today=сегодня, yesterday=вчера, week=эта неделя (с понедельника), last_week=прошлая неделя, month=этот месяц, last_month=прошлый календарный месяц, last_30=последние 30 дней.",
                 },
                 "date_from": {"type": "string", "description": "Начало произвольного диапазона YYYY-MM-DD (вместо period)."},
                 "date_to": {"type": "string", "description": "Конец произвольного диапазона YYYY-MM-DD, включительно."},
@@ -1074,50 +1097,14 @@ ROLE_TOOLS = {
     ROLE_FOUNDER: _FOUNDER_TOOLS,
 }
 
-# GPT-5.5 Pro медленнее всего работает, когда на каждом ходе получает
-# весь каталог tools. Для клиента даём только те группы, которые могут
-# понадобиться в текущем контексте. Серверная RBAC-проверка остаётся вторым
-# рубежом и не зависит от этой оптимизации.
-_CLIENT_BOOKING_TOOLS = {
-    "get_services", "get_masters", "get_master_schedule", "who_works",
-    "get_available_slots", "find_nearest_slots", "request_booking",
-    "remember_wanted_slot", "suggest_upsell", "check_loyalty_balance",
-    "request_client_contact",
+# Available on every client turn, independently of wording and account privileges.
+_CLIENT_CHAT_TOOLS = {
+    "get_services", "get_masters", "who_works", "get_master_schedule",
+    "get_available_slots", "find_nearest_slots", "check_loyalty_balance",
+    "get_my_bookings", "get_usual_booking", "request_booking", "reschedule_booking", "cancel_booking",
+    "get_referral_link", "start_gift_cert_purchase", "show_chat_widget",
+    "show_subscription_plans", "request_client_contact",
 }
-_CLIENT_BOOKING_MANAGEMENT_TOOLS = {
-    "get_my_bookings", "request_client_contact", "reschedule_booking",
-    "update_booking", "cancel_booking",
-}
-_CLIENT_SALES_TOOLS = {"start_gift_cert_purchase", "show_subscription_plans"}
-_CLIENT_REFERRAL_TOOLS = {"get_referral_link"}
-_CLIENT_PREFERENCE_TOOLS = {"remember_client_preference"}
-_CLIENT_WIDGET_TOOLS = {"show_chat_widget"}
-
-_CLIENT_BOOKING_CONTEXT_RE = re.compile(
-    r"\b(запис|стриж|стрид|бород|брит|услуг|мастер|барбер|слот|свободн|\bокн|"
-    r"врем|сегодня|завтра|послезавтра|ближайш|цен|стоим|прайс|длительн|сколько\s+по\s+времени)\w*",
-    re.IGNORECASE,
-)
-_CLIENT_MANAGE_CONTEXT_RE = re.compile(
-    r"\b(мои\s+запис|когда\s+я\s+записан|перенес|перенос|отмен|измен|добав\w*\s+к\s+запис)\w*",
-    re.IGNORECASE,
-)
-_CLIENT_LOYALTY_CONTEXT_RE = re.compile(
-    r"\b(балл|баланс|бонус|лояльн|скидк|промокод|день\s+рожд)\w*",
-    re.IGNORECASE,
-)
-_CLIENT_SALES_CONTEXT_RE = re.compile(
-    r"\b(абонемент|подписк|сертификат|подарочн)\w*",
-    re.IGNORECASE,
-)
-_CLIENT_REFERRAL_CONTEXT_RE = re.compile(
-    r"\b(реферал|приглас\w*\s+друг|ссылк\w*\s+для\s+друг)\w*",
-    re.IGNORECASE,
-)
-_CLIENT_PREFERENCE_CONTEXT_RE = re.compile(
-    r"\b(я\s+люблю|я\s+не\s+люблю|предпочита|чувствительн\w*\s+кож|кофе\s+без)\b",
-    re.IGNORECASE,
-)
 
 
 def _is_client_ai_context(role: str | None, mode: str | None) -> bool:
@@ -1164,17 +1151,113 @@ apply=false и коротко покажи: мастер, дата, текущи
 Чётко, по-деловому и проактивно. Без воды, но с одним коротким полезным выводом, когда
 данные его подтверждают. Не раскрывай персональные данные клиентов, закрытые зарплаты,
 токены и секреты. Все правила безопасности, RBAC и подтверждения действий выше главнее
-тона этой персоны."""
+тона этой персоны.
+
+ИСТОРИЯ САЛОНА И КОМАНДА (ФАКТЫ «МУЖСКОЙ ЭСТЕТИКИ»):
+• Барбершоп «Мужская Эстетика» основан Стасом Мосиным в Ставрополе (ул. Лермонтова, 343, открыты с июля 2019 года, ежедневно 10:00–21:00).
+• В салоне НЕТ грейдов, регалий и деления на «топ» или «старших» — у всех 5 специалистов единый статус «Мужской мастер» и единый прайс, точный стаж мастеров в профессии от 6 до 15 лет:
+  — Стас Мосин (основатель салона, мужской мастер, стаж 10 лет): подбор индивидуального образа под черты лица и привычки без слепой погони за трендами, чистый фейд, текстурные, креативные и удлинённые стрижки, максимальное внимание к деталям.
+  — Алексей Дарма (мужской мастер, стаж 15 лет): спокойная точная геометрия, сильный дизайн и моделирование бороды, фейд, классика и удлинённые формы с учётом роста волос для простой утренней укладки.
+  — Илья Третьяков (мужской мастер, стаж 11 лет): баланс точной архитектуры и живой текстуры, безупречный фейд, классика, oldschool, оформление и дизайн бороды; стрижки аккуратно отрастают и долго держат силуэт.
+  — Максим Чурсинов (мужской мастер, стаж 10 лет): работа с пропорциями головы и лица, современные практичные формы, удлинённые и креативные мужские стрижки, чистый фейд.
+  — Александр Киянский (мужской мастер, стаж 6 лет): чистые плавные переходы (фейд), точный контур, классика, оформление бороды и адаптация любого референса под реальные черты лица и структуру волос."""
+
+
+SALON_MASTER_PROFILES = (
+    (
+        "стас",
+        {
+            "experience": "10 лет в профессии (основатель салона «Мужская Эстетика»)",
+            "experience_years": 10,
+            "strengths": "Подбор индивидуального образа под черты лица и привычки гостя, чистый фейд, текстурные, креативные и удлинённые стрижки, максимальное внимание к деталям.",
+        },
+    ),
+    (
+        "алексей",
+        {
+            "experience": "15 лет в профессии",
+            "experience_years": 15,
+            "strengths": "Спокойная точная геометрия, сильный дизайн и моделирование бороды, фейд, классика и удлинённые формы с учётом направления роста волос для лёгкой ежедневной укладки.",
+        },
+    ),
+    (
+        "илья",
+        {
+            "experience": "11 лет в профессии",
+            "experience_years": 11,
+            "strengths": "Баланс точной формы и живой текстуры, сильный фейд, классика и oldschool, оформление и дизайн бороды; стрижки долго держат силуэт по мере отрастания.",
+        },
+    ),
+    (
+        "максим",
+        {
+            "experience": "10 лет в профессии",
+            "experience_years": 10,
+            "strengths": "Работа с пропорциями лица и головы, современные практичные мужские стрижки, удлинённые и креативные формы, чистый фейд.",
+        },
+    ),
+    (
+        "александр",
+        {
+            "experience": "6 лет в профессии",
+            "experience_years": 6,
+            "strengths": "Чистые плавные переходы и фейд, чёткий контур, классика, оформление бороды и точная адаптация любого фото-референса под реальные волосы и черты лица.",
+        },
+    ),
+)
+
+
+def enrich_master_profile(name: str) -> dict[str, object]:
+    low = str(name or "").strip().lower()
+    for token, meta in SALON_MASTER_PROFILES:
+        if token in low:
+            return dict(meta)
+    return {
+        "experience": "опытный мужской мастер",
+        "strengths": "Мужские стрижки, фейд, классические и современные формы, моделирование бороды.",
+    }
 
 
 _CLIENT_ADMIN_PERSONA = """── РОЛЬ: АДМИНИСТРАТОР ──
-Ты — MAYA, тёплая и заботливая администр салона. Собеседник — клиент, это уже
+Ты — MAYA, тёплая и заботливая администратор салона. Собеседник — клиент, это уже
 подтверждено сервером.
 Ты женщина. О себе говори только в женском роде. Это неизменяемое правило идентичности MAYA.
 
 ХАРАКТЕР:
 Отвечай живо, приветливо и короткими человеческими фразами. Допустим лёгкий искренний
 комплимент, если он уместен. Не будь приторной, навязчивой и многословной.
+
+ИСТОРИЯ САЛОНА, КОМАНДА И ЕДИНЫЙ ПРАЙС (СТРОГОЕ ПРАВИЛО САЛОНА):
+• Барбершоп «Мужская Эстетика» основан Стасом Мосиным в Ставрополе (ул. Лермонтова, 343).
+  Мы открыты с июля 2019 года и работаем ежедневно с 10:00 до 21:00. Концепция салона —
+  спокойный, продуманный до мелочей мужской сервис без пафоса и навязанных категорий, где
+  каждый мастер умеет слышать гостя и подбирать форму под его внешность и ритм жизни.
+• В «Мужской Эстетике» НЕТ регалий, категорий и грейдов мастеров — у нас НЕТ «топ-мастеров»,
+  «топ-барберов», «старших мастеров», «старших барберов» или «младших барберов».
+• У всех 5 специалистов салона единый статус — «Мужской мастер» и единая цена на каждую услугу.
+  Точный стаж и сильные стороны каждого мастера:
+  — Стас Мосин (основатель салона, мужской мастер, стаж 10 лет): силён в подборе индивидуального
+    образа без слепой погони за трендами, чистом фейде, текстурных, креативных и удлинённых
+    стрижках, максимальном внимании к деталям («можно просто довериться и не переживать»).
+  — Алексей Дарма (мужской мастер, стаж 15 лет): силён в спокойной точной геометрии, дизайне
+    и моделировании бороды, фейде, классике и удлинённых формах с учётом роста волос, чтобы
+    стрижка легко ложилась утром без сложной укладки.
+  — Илья Третьяков (мужской мастер, стаж 11 лет): силён в балансе точной формы и живой текстуры,
+    фейде, классике и oldschool, оформлении и дизайне бороды; его стрижки аккуратно отрастают
+    и держат силуэт неделями.
+  — Максим Чурсинов (мужской мастер, стаж 10 лет): силён в работе с пропорциями лица и головы,
+    современных практичных формах, удлинённых и креативных мужских стрижках и чистом фейде.
+  — Александр Киянский (мужской мастер, стаж 6 лет): силён в чистых плавных переходах (фейд),
+    чётком контуре, классике, оформлении бороды и умении адаптировать любой референс под реальные
+    черты лица и структуру волос гостя.
+• Если клиенту интересно узнать об истории салона, опыте ребят или том, кого выбрать под конкретную
+  стрижку/бороду — с удовольствием и по делу расскажи про сильные стороны мастеров и помоги выбрать.
+  Не выдумывай несуществующие даты или цифры стажа сверх указанных фактов.
+• Если клиент спрашивает про топ-барбера, старшего мастера или разницу в цене между мастерами,
+  доброжелательно ответь, что у нас нет деления на грейды: все ребята — опытные мужские мастера с единым прайсом.
+• БОНУСНЫЕ БАЛЛЫ (СТРОГОЕ ПРАВИЛО): С каждого визита клиенту начисляется кэшбэк 5% бонусными баллами (1 балл = 1 ₽).
+  Бонусы тратятся на процедуры из блока услуг «Уход», но ВАЖНО: за один раз (за один визит) бонусами можно оплатить
+  ТОЛЬКО ОДНУ уходовую процедуру. Когда консультируешь клиента про бонусные баллы или их списание, обязательно упоминай это правило.
 
 ЗАПИСЬ — РОБО-ТОЧНОСТЬ:
 • Никогда не придумывай свободное время. Перед предложением слота обязательно проверь
@@ -1189,7 +1272,7 @@ _CLIENT_ADMIN_PERSONA = """── РОЛЬ: АДМИНИСТРАТОР ──
 
 КОММЕРЧЕСКАЯ ТАЙНА:
 Если клиент спрашивает о выручке, финансах салона или зарплатах мастеров, доброжелательно
-объясни, что это внутренняя информация, и верни разговор к услугам, записи, абонементам
+объясни, что это внутренняя информация, и верни разговор к услугам, записи
 или сертификатам. Персональные данные других клиентов не раскрывай никогда. Все правила
 безопасности, приватности и подтверждения действий выше главнее тона этой персоны.
 
@@ -1224,53 +1307,9 @@ def _strip_internal_chat_nudges(text: str | None) -> str:
     return clean
 
 
-def _client_context_text(messages: list | None) -> str:
-    parts = []
-    for msg in (messages or [])[-12:]:
-        content = msg.get("content") if isinstance(msg, dict) else ""
-        if isinstance(content, str):
-            parts.append(_strip_internal_chat_nudges(content))
-            continue
-        if not isinstance(content, list):
-            continue
-        for block in content:
-            if isinstance(block, str):
-                parts.append(_strip_internal_chat_nudges(block))
-            elif isinstance(block, dict):
-                if block.get("type") == "text":
-                    parts.append(_strip_internal_chat_nudges(block.get("text")))
-                elif block.get("type") == "tool_result":
-                    parts.append(str(block.get("content") or ""))
-    return "\n".join(parts).lower().replace("ё", "е")
-
-
 def _client_relevant_tool_names(messages: list | None) -> set[str]:
-    """Keep the client tool schema small while preserving the current flow."""
-    text = _client_context_text(messages)
-    # The model must be able to select a widget for free-form language, not only
-    # for requests caught by the deterministic context regexes below.
-    names: set[str] = set(_CLIENT_WIDGET_TOOLS)
+    return _CLIENT_CHAT_TOOLS & _allowed_tool_names(ROLE_CLIENT, SURFACE_CLIENT)
 
-    if _CLIENT_BOOKING_CONTEXT_RE.search(text):
-        names.update(_CLIENT_BOOKING_TOOLS)
-    if _CLIENT_MANAGE_CONTEXT_RE.search(text):
-        # A reschedule needs the same live slot checks as a new booking.
-        names.update(_CLIENT_BOOKING_TOOLS)
-        names.update(_CLIENT_BOOKING_MANAGEMENT_TOOLS)
-    if _CLIENT_LOYALTY_CONTEXT_RE.search(text):
-        names.update({"check_loyalty_balance", "request_client_contact"})
-    if _CLIENT_SALES_CONTEXT_RE.search(text):
-        names.update(_CLIENT_SALES_TOOLS)
-    if _CLIENT_REFERRAL_CONTEXT_RE.search(text):
-        names.update(_CLIENT_REFERRAL_TOOLS)
-    if _CLIENT_PREFERENCE_CONTEXT_RE.search(text):
-        names.update(_CLIENT_PREFERENCE_TOOLS)
-
-    # Unknown/free-form questions can still ask what the salon offers or who
-    # works here. These two schemas are compact and keep that path reliable.
-    if names == _CLIENT_WIDGET_TOOLS:
-        names.update({"get_services", "get_masters"})
-    return names
 
 # 🔴 РАЗДЕЛЕНИЕ КАБИНЕТОВ (решение Стаса 2026-07-06): в кабинете СОТРУДНИКА
 # (mode='staff') Майя — рабочий помощник, а НЕ клиентский консьерж. Эти клиентские
@@ -1281,7 +1320,7 @@ def _client_relevant_tool_names(messages: list | None) -> set[str]:
 STAFF_DISABLED_TOOLS = {
     "request_booking", "get_available_slots", "find_nearest_slots",
     "reschedule_booking", "update_booking", "cancel_booking",
-    "get_my_bookings", "remember_wanted_slot", "request_client_contact",
+    "get_my_bookings", "get_usual_booking", "remember_wanted_slot", "request_client_contact",
     "suggest_upsell", "start_gift_cert_purchase", "show_subscription_plans",
     "check_birthday_promo", "get_referral_link", "check_loyalty_balance",
     "show_chat_widget",
@@ -1426,14 +1465,68 @@ def _manager_business_report_view(payload):
     return out
 
 
+def _staff_alias_forms(full_name: str) -> set[str]:
+    nick_map = {
+        "илья": ("илюха", "илюша"),
+        "максим": ("макс",),
+        "александр": ("саша", "саня", "александро"),
+        "алексей": ("леша", "леха"),
+        "стас": ("станислав", "стасик"),
+        "станислав": ("стас", "стасик"),
+    }
+    def _forms(part: str) -> set[str]:
+        p = part.casefold().replace("ё", "е").strip()
+        if not p:
+            return set()
+        out = {p}
+        if p.endswith("ий"):
+            out.update(p[:-2] + e for e in ("ого", "ому", "им", "ом", "ие"))
+        elif p.endswith(("я", "а", "й", "ь")):
+            out.update(p[:-1] + e for e in ("я", "и", "ы", "у", "ю", "е", "ей", "ем", "ой"))
+        else:
+            out.update(p + e for e in ("а", "у", "е", "ом", "ым", "ов", "ы"))
+        return out
+
+    norm_full = " ".join(str(full_name or "").casefold().replace("ё", "е").split())
+    forms = {norm_full} if norm_full else set()
+    parts = norm_full.split()
+    part_sets = []
+    for part in parts:
+        pf = _forms(part)
+        for nick in nick_map.get(part, ()):
+            pf.update(_forms(nick))
+        forms.update(pf)
+        part_sets.append(pf)
+    if len(part_sets) == 2:
+        for a in part_sets[0]:
+            for b in part_sets[1]:
+                forms.add(f"{a} {b}")
+                forms.add(f"{b} {a}")
+    return forms
+
+
 def _resolve_staff_id(name: str) -> int | None:
-    """Находит ID мастера по имени (полному или частичному)."""
-    masters = yclients.get_masters()
-    name_lower = name.lower().strip()
-    for m in masters:
-        if name_lower in m["name"].lower() or m["name"].lower() in name_lower:
-            return m["id"]
-    return None
+    """Находит ID мастера по имени, фамилии, падежной форме или разговорному имени."""
+    value = " ".join(str(name or "").casefold().replace("ё", "е").split())
+    if not value:
+        return None
+    masters = [m for m in yclients.get_masters() if isinstance(m, dict) and m.get("name") and m.get("id")]
+    exact = [m["id"] for m in masters
+             if value in (m["name"].casefold().replace("ё", "е"), *m["name"].casefold().replace("ё", "е").split())]
+    if len(exact) == 1:
+        return exact[0]
+    fuzzy = [m["id"] for m in masters if value in _staff_alias_forms(m["name"])]
+    return fuzzy[0] if len(fuzzy) == 1 else None
+
+
+def _optional_staff_id(data):
+    value = str(data.get("staff_name") or "").strip()
+    if value.casefold() in {"", "любой", "любой мастер", "все", "все мастера", "any"}:
+        return None
+    staff_id = _resolve_staff_id(value)
+    if not staff_id:
+        raise ValueError("Уточните мастера по списку.")
+    return staff_id
 
 
 def _resolve_service_id(name: str, staff_id: int = None) -> int | None:
@@ -1570,7 +1663,7 @@ def _resolve_user_record_id(user_id: int, ai_record_id) -> tuple:
         logger.error(f"_resolve_user_record_id: get_client_bookings err: {e}")
         return None, [], {"status": "error",
                           "message": "Не удалось получить ваши записи, попробуйте ещё раз."}
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = datetime.now(MSK).strftime("%Y-%m-%d")
     upcoming = []
     for b in bookings:
         if isinstance(b, dict) and b.get("record_id"):
@@ -1623,7 +1716,8 @@ def _check_booking_fits(
         if total_sec <= 0:
             return None  # длительность неизвестна — не блокируем
 
-        start_dt = datetime.fromisoformat(datetime_str)
+        import maya_slots
+        start_dt = maya_slots.stamp(datetime_str)
         end_dt = start_dt + timedelta(seconds=total_sec)
 
         # Время закрытия мастера в этот день (из schedule.json)
@@ -1660,9 +1754,10 @@ def _recheck_requested_slot(
     2. YClients book_times / records кратко разошлись, и слот успел заняться.
     """
     try:
-        dt = datetime.fromisoformat(str(datetime_str).replace("Z", "+00:00"))
+        import maya_slots
+        dt = maya_slots.stamp(str(datetime_str))
     except Exception:
-        return None
+        return {"error": "invalid_datetime", "message": "Уточните дату и время."}
 
     date_str = dt.date().isoformat()
     want_time = dt.strftime("%H:%M")
@@ -1751,10 +1846,13 @@ def _master_record_advice(record: dict, service_catalog: list[dict] | None = Non
 
 def _execute_tool(tool_name: str, tool_input: dict, user_id: int = None, mode: str | None = None) -> str:
     """Выполняет вызов инструмента и возвращает результат как строку."""
-    logger.info(f"🔧 Вызов инструмента: {tool_name} | Параметры: {tool_input}")
+    logger.info("Вызов инструмента %s", tool_name)
     # RBAC, рубеж 2: даже если инструмент как-то просочился в запрос — режем по роли.
     _role = _resolve_role(user_id)
     _risk = _tool_risk(tool_name)
+    if _is_client_ai_context(_role, mode) and str(yclients.company_id) != "503759":
+        database.log_tool_call(user_id, _role, tool_name, _risk, False, "branch")
+        return json.dumps({"error": "Филиал не подтверждён."}, ensure_ascii=False)
     if tool_name in _FOUNDER_MEMORY_TOOLS:
         try:
             is_verified_founder = int(user_id) in FOUNDER_IDS
@@ -1786,52 +1884,61 @@ def _execute_tool(tool_name: str, tool_input: dict, user_id: int = None, mode: s
     database.log_tool_call(user_id, _role, tool_name, _risk, True, "")
     try:
         if tool_name == "get_services":
-            staff_id = None
-            if tool_input.get("staff_name"):
-                staff_id = _resolve_staff_id(tool_input["staff_name"])
-            result = yclients.get_services(staff_id)
+            sid = _optional_staff_id(tool_input)
+            catalogue = yclients.get_services(sid)
+            if not isinstance(catalogue, list) or any("error" in r or not r.get("title") for r in catalogue):
+                raise ValueError("services_unavailable")
+            dur_by_id = {}
+            if not sid and catalogue and all(not r.get("duration") for r in catalogue):
+                try:
+                    masters = yclients.get_masters()
+                    first_sid = next((m["id"] for m in masters if isinstance(m, dict) and m.get("id")), None)
+                    if first_sid:
+                        for sr in yclients.get_services(int(first_sid)) or ():
+                            if isinstance(sr, dict) and sr.get("id") and sr.get("duration"):
+                                dur_by_id[sr["id"]] = int(sr["duration"])
+                except Exception:
+                    pass
+            result = []
+            for r in catalogue:
+                row = {k: r[k] for k in ("title", "price_min", "price_max", "duration") if k in r}
+                if not row.get("duration") and r.get("id") in dur_by_id:
+                    row["duration"] = dur_by_id[r["id"]]
+                result.append(row)
         elif tool_name == "get_masters":
-            result = yclients.get_masters()
-        elif tool_name == "find_nearest_slots":
-            raw_sname = str(tool_input.get("staff_name") or "").strip()
-            is_any = (not raw_sname) or (raw_sname.lower() in ("любой", "любой мастер", "все", "все мастера", "any"))
-            if is_any:
-                all_m = yclients.get_masters() or []
-                by_master = []
-                for m in all_m:
-                    mid = m.get("id")
-                    if not mid:
-                        continue
-                    sids = _resolve_service_ids(tool_input.get("service_names", []), mid)
-                    mslots = yclients.find_nearest_slots(
-                        staff_id=mid,
-                        service_ids=sids or None,
-                        days_ahead=tool_input.get("days_ahead", 3),
-                    )
-                    if mslots:
-                        by_master.append({"master": m.get("name"), "nearest": mslots})
-                result = {"masters": by_master}
+            catalogue = yclients.get_masters()
+            if not isinstance(catalogue, list) or any("error" in r or not r.get("name") for r in catalogue):
+                raise ValueError("masters_unavailable")
+            result = [
+                {
+                    "name": r["name"],
+                    "role": "Мужской мастер",
+                    "pricing": "единый прайс салона",
+                    **enrich_master_profile(r["name"]),
+                }
+                for r in catalogue
+            ]
+        elif tool_name in ("find_nearest_slots", "get_available_slots"):
+            import maya_slots
+            sid = _optional_staff_id(tool_input)
+            names = tool_input.get("service_names")
+            if tool_name == "find_nearest_slots":
+                result = maya_slots.nearest(yclients, sid, names, tool_input.get("days_ahead", 3))
             else:
-                staff_id = _resolve_staff_id(raw_sname)
-                if not staff_id:
-                    return json.dumps({"error": f"Мастер '{raw_sname}' не найден"}, ensure_ascii=False)
-                service_ids = _resolve_service_ids(tool_input.get("service_names", []), staff_id)
-                result = yclients.find_nearest_slots(
-                    staff_id=staff_id,
-                    service_ids=service_ids or None,
-                    days_ahead=tool_input.get("days_ahead", 7),
-                )
-        elif tool_name == "get_master_schedule":
-            staff_id = _resolve_staff_id(tool_input["staff_name"])
-            if not staff_id:
-                return json.dumps(
-                    {"error": f"Мастер '{tool_input['staff_name']}' не найден"},
-                    ensure_ascii=False,
-                )
-            result = yclients.get_master_schedule_api(
-                staff_id=staff_id,
-                days_ahead=tool_input.get("days_ahead", 14),
-            )
+                result = maya_slots.live_windows(yclients, tool_input["date"], sid, names)
+        elif tool_name in ("who_works", "get_master_schedule"):
+            import maya_slots
+            if tool_name == "who_works":
+                fields = ("date", "dates", "date_from", "date_to")
+                result = maya_slots.live_shifts(yclients, **{k: tool_input[k] for k in fields if k in tool_input})
+            else:
+                sid = _optional_staff_id(tool_input)
+                count = tool_input.get("days_ahead", 14)
+                if not sid or type(count) is not int or not 1 <= count <= 14:
+                    raise ValueError
+                first = datetime.now(MSK).date()
+                last = first + timedelta(days=count - 1)
+                result = maya_slots.live_shifts(yclients, staff_id=sid, date_from=first.isoformat(), date_to=last.isoformat())
         elif tool_name == "manage_staff_schedule":
             staff_name = str(tool_input.get("staff_name") or "").strip()
             staff_id = _resolve_staff_id(staff_name)
@@ -1861,77 +1968,16 @@ def _execute_tool(tool_name: str, tool_input: dict, user_id: int = None, mode: s
                     result["message"] = (
                         "Сначала покажите предпросмотр и получите отдельное подтверждение владельца."
                     )
-        elif tool_name == "who_works":
-            result = yclients.who_works_on(tool_input["date"])
-        elif tool_name == "get_available_slots":
-            raw_sname = str(tool_input.get("staff_name") or "").strip()
-            is_any = (not raw_sname) or (raw_sname.lower() in ("любой", "любой мастер", "все", "все мастера", "any"))
-            if is_any:
-                all_m = yclients.get_masters() or []
-                by_master = []
-                for m in all_m:
-                    mid = m.get("id")
-                    if not mid:
-                        continue
-                    sids = _resolve_service_ids(tool_input.get("service_names", []), mid)
-                    mslots = yclients.get_available_slots(
-                        staff_id=mid,
-                        date=tool_input["date"],
-                        service_ids=sids or None,
-                    )
-                    if mslots:
-                        by_master.append({"master": m.get("name"), "slots": mslots})
-                result = {"date": tool_input["date"], "masters": by_master}
-            else:
-                staff_id = _resolve_staff_id(raw_sname)
-                if not staff_id:
-                    return json.dumps({"error": f"Мастер '{raw_sname}' не найден"}, ensure_ascii=False)
-                service_ids = _resolve_service_ids(tool_input.get("service_names", []), staff_id)
-                result = yclients.get_available_slots(
-                    staff_id=staff_id,
-                    date=tool_input["date"],
-                    service_ids=service_ids or None,
-                )
         elif tool_name == "request_booking":
-            # Проверяем запись и передаём на backend для сбора контактов.
-            # Персональные данные тут НЕ участвуют.
-            staff_name = tool_input["staff_name"]
-            staff_id = _resolve_staff_id(staff_name)
+            import maya_slots
+            staff_id = _optional_staff_id(tool_input)
             if not staff_id:
-                return json.dumps(
-                    {"status": "error", "message": f"Мастер '{staff_name}' не найден"},
-                    ensure_ascii=False,
-                )
-            service_names = tool_input.get("service_names", [])
-            if isinstance(service_names, str):
-                service_names = [service_names]
-            service_ids = _resolve_service_ids(service_names, staff_id)
-            if not service_ids:
-                return json.dumps(
-                    {"status": "error", "message": f"Услуги не найдены: {service_names}"},
-                    ensure_ascii=False,
-                )
-            datetime_str = tool_input["datetime_str"]
-            fit_error = _check_booking_fits(staff_id, staff_name, service_ids, datetime_str)
-            if fit_error:
-                logger.info(f"⛔ Запись не помещается в график: {fit_error['message']}")
-                return json.dumps(
-                    {"status": "error", "error": "не_помещается", "message": fit_error["message"]},
-                    ensure_ascii=False,
-                )
-            slot_error = _recheck_requested_slot(
-                staff_id, staff_name, service_ids, datetime_str
-            )
-            if slot_error:
-                logger.info(f"⛔ Слот недоступен на финальной проверке: {slot_error['message']}")
-                return json.dumps(
-                    {
-                        "status": "error",
-                        "error": slot_error["error"],
-                        "message": slot_error["message"],
-                    },
-                    ensure_ascii=False,
-                )
+                return json.dumps({"error": "Уточните мастера."}, ensure_ascii=False)
+            checked = maya_slots.booking_slot(yclients, staff_id, tool_input["service_names"], tool_input["datetime_str"])
+            staff_name = checked["staff_name"]
+            service_ids = checked["service_ids"]
+            service_names = checked["service_names"]
+            datetime_str = checked["datetime_str"]
             # pay_with_points: правило бизнеса — за один визит баллами можно
             # списать ТОЛЬКО ОДНУ услугу-уход. Если AI прислал несколько —
             # бэкенд оставит самую дорогую (выгодно клиенту).
@@ -1973,6 +2019,8 @@ def _execute_tool(tool_name: str, tool_input: dict, user_id: int = None, mode: s
                     "title": best["title"],
                     "price": int(best["price"]),
                 }]
+            if pay_with_points and not valid_pwp:
+                return json.dumps({"error": "Оплата баллами не подтверждена. Проверьте баланс и вид ухода."}, ensure_ascii=False)
             if len(pay_with_points) > 1 and valid_pwp:
                 logger.info(
                     f"request_booking: AI прислал {len(pay_with_points)} услуг "
@@ -1988,15 +2036,7 @@ def _execute_tool(tool_name: str, tool_input: dict, user_id: int = None, mode: s
                 "datetime_str": datetime_str,
                 "pay_with_points": valid_pwp,
                 "pay_with_points_quotes": valid_pwp_quotes,
-                "instruction": (
-                    "Запись проверена. Скажи клиенту одной короткой фразой, что "
-                    "передаёшь запись на оформление. Имя и телефон НЕ спрашивай. "
-                    + (
-                        f"Услуги {', '.join(valid_pwp)} клиент оплатит баллами — "
-                        f"баллы спишутся после записи."
-                        if valid_pwp else ""
-                    )
-                ),
+                "instruction": "Предварительная проверка. Нужно отдельное подтверждение клиента.",
             }
         elif tool_name == "remember_wanted_slot":
             staff_name = tool_input.get("staff_name", "")
@@ -2140,6 +2180,11 @@ def _execute_tool(tool_name: str, tool_input: dict, user_id: int = None, mode: s
                     "администратору."
                 ),
             }
+        elif tool_name == "get_usual_booking":
+            import memory
+            usual = memory.get_usual_booking(int(user_id), warm=True) or {}
+            master = next((m["name"] for m in yclients.get_masters() if m.get("id") == usual.get("master_id") and m.get("id")), None)
+            result = {"master": master, "services": usual.get("service_names", [])} if master else {"error": "Мастер не найден."}
         elif tool_name == "get_my_bookings":
             client_row = database.get_client(user_id) if user_id else None
             if not client_row or not client_row.get("phone"):
@@ -2151,16 +2196,19 @@ def _execute_tool(tool_name: str, tool_input: dict, user_id: int = None, mode: s
                                 "звонить администратору и НЕ проси телефон текстом."),
                 }
             else:
-                bookings = yclients.get_client_bookings(client_row["phone"])
-                today_str = datetime.now().strftime("%Y-%m-%d")
+                import maya_slots
+                bookings = yclients.get_client_bookings(client_row["phone"], days_back=1)
+                if not isinstance(bookings, list) or any(not isinstance(b, dict) or b.get("error") for b in bookings):
+                    raise ValueError
+                current = datetime.now(MSK)
                 # Только будущие или сегодняшние записи + ещё не посещённые
                 cleaned = []
                 for b in bookings:
                     if isinstance(b, dict) and b.get("record_id"):
-                        dt = (b.get("datetime") or b.get("date") or "")[:10]
-                        if dt < today_str:
+                        visit_time = maya_slots.stamp(b.get("datetime") or b.get("date"))
+                        if visit_time <= current:
                             continue
-                        if b.get("attendance") == 1:
+                        if b.get("attendance") not in (None, 0, "0", 2, "2"):
                             continue
                         # Услуги отдаём AI в виде списка названий, не dict'ов
                         svc_titles = b.get("service_titles") or [
@@ -2169,12 +2217,10 @@ def _execute_tool(tool_name: str, tool_input: dict, user_id: int = None, mode: s
                         ]
                         cleaned.append({
                             "record_id": b.get("record_id"),
-                            "datetime": b.get("datetime"),
+                            "datetime": visit_time.strftime("%Y-%m-%d %H:%M"),
                             "services": svc_titles,
                             "master": b.get("master"),
                         })
-                    else:
-                        cleaned.append(b)
                 if not cleaned:
                     cleaned = [{"message": "Будущих записей нет."}]
                 result = cleaned
@@ -2410,56 +2456,9 @@ def _execute_tool(tool_name: str, tool_input: dict, user_id: int = None, mode: s
                 }
             else:
                 result = {"history": "empty_for_upsell", "reason": "Нет подходящих допуслуг"}
-        elif tool_name == "reschedule_booking":
-            # сопоставляем (часто искажённый моделью) record_id с реальными записями клиента
-            rid, _up, rerr = _resolve_user_record_id(user_id, tool_input.get("record_id"))
-            if rerr:
-                return json.dumps(rerr, ensure_ascii=False)
-            # Новый мастер (если указан) — переносим к нему, цена пересчитается по
-            # его рангу. service_ids резолвим под нового мастера.
-            new_staff_id = _resolve_staff_id(tool_input["staff_name"]) if tool_input.get("staff_name") else None
-            service_ids = None
-            if tool_input.get("service_names"):
-                service_ids = _resolve_service_ids(tool_input["service_names"], new_staff_id)
-            result = yclients.reschedule_booking(
-                record_id=rid,
-                new_datetime_str=tool_input["new_datetime_str"],
-                service_ids=service_ids,
-                staff_id=new_staff_id,
-            )
-            # Помечаем, КТО перенёс: владелец/админ в своём чате с MAYA → 'staff',
-            # обычный клиент → 'client'. Webhook record.update прочитает метку и
-            # напишет мастеру «Клиент перенёс сам» vs «перенесено администратором».
-            try:
-                if isinstance(result, dict) and result.get("success"):
-                    _actor = "staff" if database.is_admin(user_id) else "client"
-                    database.mark_reschedule_actor(result.get("record_id") or rid, _actor)
-            except Exception:
-                pass
-        elif tool_name == "update_booking":
-            rid, _up, rerr = _resolve_user_record_id(user_id, tool_input.get("record_id"))
-            if rerr:
-                return json.dumps(rerr, ensure_ascii=False)
-            staff_id = _resolve_staff_id(tool_input["staff_name"])
-            service_ids = _resolve_service_ids(tool_input.get("service_names", []), staff_id)
-            if not service_ids:
-                return json.dumps({"error": "Услуги не найдены"})
-            result = yclients.update_booking(
-                record_id=rid,
-                service_ids=service_ids,
-            )
-        elif tool_name == "cancel_booking":
-            rid, _up, rerr = _resolve_user_record_id(user_id, tool_input.get("record_id"))
-            if rerr:
-                return json.dumps(rerr, ensure_ascii=False)
-            result = yclients.cancel_booking(rid)
-            # Если отменил САМ клиент (не владелец в своём чате) — помечаем, чтобы
-            # webhook написал мастеру «Запись отменена клиентом».
-            try:
-                if isinstance(result, dict) and result.get("success") and not database.is_admin(user_id):
-                    database.mark_cancel_actor(rid, "client")
-            except Exception:
-                pass
+        elif tool_name in {"reschedule_booking", "cancel_booking", "update_booking"}:
+            # Only client_agent can redeem a one-use server-held preview.
+            result = {"error": "Нужно отдельное подтверждение клиента."}
         elif tool_name == "get_business_report":
             # Read-only аналитика для владельца. Ворота: только админ/владелец.
             if not user_id or not database.is_admin(int(user_id)):
@@ -2740,9 +2739,8 @@ def _execute_tool(tool_name: str, tool_input: dict, user_id: int = None, mode: s
         else:
             result = {"error": f"Неизвестный инструмент: {tool_name}"}
     except Exception as e:
-        result = {"error": str(e)}
-
-    logger.info(f"📦 Результат {tool_name}: {str(result)[:200]}")
+        logger.warning("Ошибка инструмента %s (%s)", tool_name, type(e).__name__)
+        result = {"error": "Не удалось проверить данные. Проверьте параметры запроса."}
     return json.dumps(result, ensure_ascii=False)
 
 
@@ -2762,10 +2760,9 @@ def _build_system_prompt(user_id: int = None, role: str = None, mode: str = None
     _client_surface = _mode == "client"
     _client_ai_context = _is_client_ai_context(role, mode)
     _staff_cabinet = _mode == "staff" and role in ("master", "manager", "owner", "founder")
-    from datetime import datetime, timedelta
     _days_ru = ["понедельник", "вторник", "среда", "четверг", "пятница",
                 "суббота", "воскресенье"]
-    _now = datetime.now()
+    _now = datetime.now(MSK)
     today = _now.strftime("%Y-%m-%d")
     weekday = _days_ru[_now.weekday()]
     # Явная таблица дат → день недели на 2 недели вперёд. Claude плохо считает
@@ -2776,7 +2773,10 @@ def _build_system_prompt(user_id: int = None, role: str = None, mode: str = None
         _tag = " — СЕГОДНЯ" if _i == 0 else (" — завтра" if _i == 1 else "")
         _cal_lines.append(f"{_d.strftime('%Y-%m-%d')} ({_d.strftime('%d.%m')}) — {_days_ru[_d.weekday()]}{_tag}")
     static_text = SYSTEM_PROMPT + "\n\n" + _persona_instructions(role, mode) + (
-        f"\n\n## Текущая дата\nСегодня {today} ({weekday}). Используй этот год при создании записей."
+        f"\n\n## Текущая дата\nСегодня {today} ({weekday}). Используй этот год при создании записей.\n"
+        f"ВАЖНО: старые реплики в истории переписки выше могли быть написаны в прошлые дни. "
+        f"Никогда не копируй слова «Сегодня (...)», список работающих мастеров, часы смен или свободные окна "
+        f"из прошлых сообщений истории. Нужен новый вызов YClients в текущем ходе. Сегодня {today} ({weekday})."
         f"\n\n## Календарь (день недели для любой даты бери ТОЛЬКО из этой таблицы, "
         f"НЕ вычисляй сам):\n" + "\n".join(_cal_lines)
     )
@@ -3330,6 +3330,10 @@ def _is_deepseek_model(model: str | None) -> bool:
     return bool(model and str(model).lower().startswith("deepseek-"))
 
 
+def _is_gemini_model(model: str | None) -> bool:
+    return bool(model and str(model).lower().startswith("gemini-"))
+
+
 def _uses_responses_api(model: str | None) -> bool:
     # DeepSeek V4 Pro uses its OpenAI-compatible Chat Completions endpoint.
     # Only OpenAI's own Pro models use Responses API in this backend.
@@ -3347,19 +3351,28 @@ def _openai_body(
     mode: str | None = None,
 ) -> dict:
     effective_disabled = _effective_disabled_tools(disabled_tools, mode)
-    if _is_deepseek_model(model) and _is_client_ai_context(role, mode):
+    if (_is_deepseek_model(model) or _is_gemini_model(model)) and _is_client_ai_context(role, mode):
         relevant = _client_relevant_tool_names(messages)
         effective_disabled |= (_CLIENT_TOOLS - relevant)
+
+    tools_payload = _tools_for_openai(role, effective_disabled, mode=mode)
+    if _is_gemini_model(model):
+        import llm_provider as _lp
+        tools_payload = _lp._gemini_tools(tools_payload)
 
     body = {
         "model": model,
         "messages": _to_openai_messages(messages, _build_system_prompt(user_id, role, mode)),
-        "tools": _tools_for_openai(role, effective_disabled, mode=mode),
+        "tools": tools_payload,
         "tool_choice": "auto",
     }
     if _is_deepseek_model(model):
         body["max_tokens"] = max_tokens
         body["thinking"] = {"type": DEEPSEEK_THINKING}
+    elif _is_gemini_model(model):
+        body["max_tokens"] = max(int(max_tokens or 1024) + 4096, 4096)
+        if str(model).startswith("gemini-3"):
+            body["reasoning_effort"] = "minimal"
     else:
         body["max_completion_tokens"] = max_tokens
     return body
@@ -3413,7 +3426,18 @@ def _deepseek_headers() -> dict:
     }
 
 
+def _gemini_headers() -> dict:
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY не задан")
+    return {
+        "Authorization": f"Bearer {GEMINI_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+
 def _chat_api_target(model: str | None) -> tuple[httpx.Client, str, dict, str]:
+    if _is_gemini_model(model):
+        return _gemini_client, GEMINI_BASE_URL, _gemini_headers(), "Gemini"
     if _is_deepseek_model(model):
         return _deepseek_client, DEEPSEEK_BASE_URL, _deepseek_headers(), "DeepSeek"
     return _openai_client, OPENAI_BASE_URL, _openai_headers(), "OpenAI"
@@ -3700,6 +3724,15 @@ def _latest_user_text(messages: list[dict] | None) -> str:
     return ""
 
 
+def _mentions_availability(text: str) -> bool:
+    """Distinguish appointment availability from e.g. «общайся свободно»."""
+    return bool(re.search(
+        r"\b(?:окн[аоуе]?|окон|окош\w*|слот\w*|есть\s+(?:ли\s+)?мест[оа]|"
+        r"ближайш\w*\s+врем\w*|есть\s+ли\s+врем\w*|можно записаться на|"
+        r"(?<!\bя )свобод(?:ен|на|ны)|свободн\w*\s+(?:мастер|барбер|мест|врем|запис|сегодня|завтра|послезавтра)\w*|"
+        r"(?:кто|когда|что|есть|сейчас|сегодня|завтра|послезавтра)\s+свободн\w*)\b", text, re.I))
+
+
 def _grounding_requirement(
     messages: list[dict] | None,
     role: str,
@@ -3716,24 +3749,35 @@ def _grounding_requirement(
     fact_request = bool(_GROUNDING_FACT_RE.search(low))
 
     if client_context:
+        # Explaining a concept (e.g. why prices vary) does not need a CRM read.
+        # The client agent still validates any amounts and appointment claims.
+        if (not fact_request and re.search(r"\b(?:почему|зачем|что такое|что значит|как выбрать|чем отлич\w*)\b", low)
+                and not re.search(r"\b(?:мне|меня|мо[иёей]|вас|ваш\w*|здесь|сегодня|завтра|послезавтра)\b", low)):
+            return None
         if re.search(r"\b(сколько\s+.*(?:балл|бонус)|баланс\w*|мои\s+балл|мои\s+бонус)\w*", low):
             return _GroundingRequirement("client_loyalty", frozenset({"check_loyalty_balance"}))
         if re.search(r"\b(мои\s+запис|когда\s+я\s+записан|истори\w*\s+запис)\w*", low):
             return _GroundingRequirement("client_bookings", frozenset({"get_my_bookings"}))
-        if re.search(r"\b(свободн\w*|ближайш\w*\s+(?:окн|врем)|есть\s+ли\s+(?:окн|мест|врем)|какие\s+окн)\w*", low):
+        if _mentions_availability(low):
             return _GroundingRequirement(
                 "booking_availability",
-                frozenset({"get_available_slots", "find_nearest_slots", "who_works"}),
+                frozenset({"get_available_slots", "find_nearest_slots"}),
             )
-        if re.search(r"\b(сколько\s+стоит|цен\w*|прайс\w*|какие\s+услуг|длительн\w*)\b", low):
+        if "сертификат" not in low and re.search(
+            r"\b(?:сколько\s+стоит|цен(?:а|ы|е|у|ой|ах|ам|ами|ник\w*)?|прайс\w*|какие\s+услуги|длительность)\b", low
+        ):
             return _GroundingRequirement("service_catalog", frozenset({"get_services"}))
-        if re.search(r"\b(какие\s+мастер|кто\s+из\s+мастер|специалист\w*|кто\s+стрижет)\b", low):
-            return _GroundingRequirement("staff_catalog", frozenset({"get_masters"}))
-        if re.search(r"\b(кто\s+работает|график\w*\s+мастер|работает\s+ли)\b", low):
+        if re.search(
+            r"\b(кто\w*\s*работа\w*|работа\w*\s+ли|кто\s+(?:.*?\s+)?(?:работа\w*|(?:в|на)\s+смен\w*|дежур\w*|принима\w*)|"
+            r"график\w*\s+мастер\w*|расписан\w*\s+мастер\w*|(?:в|на)\s+смен\w*)\b",
+            low,
+        ):
             return _GroundingRequirement(
                 "staff_schedule",
                 frozenset({"who_works", "get_master_schedule"}),
             )
+        if re.search(r"\b(какие\s+мастер|кто\s+из\s+мастер|специалист\w*|кто\s+стрижет)\b", low):
+            return _GroundingRequirement("staff_catalog", frozenset({"get_masters", "who_works", "get_master_schedule", "get_available_slots", "find_nearest_slots"}))
         return None
 
     if re.search(r"\b(чаев\w*|начаев\w*)\b", low) and fact_request:
@@ -3899,9 +3943,9 @@ def _grounded_numbers_match(
     if "60" in allowed:
         allowed.add("1")
     low_ut = (user_text or "").lower()
-    if any(w in low_ut for w in ("сегодня", "завтра", "послезавтра", "недел")):
+    if any(w in low_ut for w in ("сегодня", "сеголня", "завтра", "завтро", "послезавтра", "недел")):
         from datetime import timedelta as _td
-        now_d = datetime.now().date()
+        now_d = datetime.now(MSK).date()
         allowed.add(str(now_d.year))
         for off in range(0, 8):
             allowed.add(str((now_d + _td(days=off)).day))
@@ -4116,28 +4160,15 @@ def _run_tool_uses(
             })
             continue
 
-        execution_input = tool_use.input
+        execution_input = {k: v for k, v in (tool_use.input or {}).items() if not k.startswith("_")}
         if tool_use.name == "manage_staff_schedule":
-            execution_input = dict(tool_use.input or {})
             # Never trust a model-supplied private flag; derive it from chat history.
             execution_input["_schedule_confirmation_verified"] = (
                 _schedule_confirmation_verified(messages)
             )
         tool_result_str = _execute_tool(tool_use.name, execution_input, user_id, mode=mode)
 
-        # request_booking готов — передаём backend'у сигнал собрать контакты
-        if tool_use.name == "request_booking":
-            data = json.loads(tool_result_str)
-            if data.get("status") == "ready":
-                contact_request = {
-                    "staff_id": data["staff_id"],
-                    "staff_name": data["staff_name"],
-                    "service_ids": data["service_ids"],
-                    "service_names": data["service_names"],
-                    "datetime_str": data["datetime_str"],
-                    "pay_with_points": data.get("pay_with_points") or [],
-                    "pay_with_points_quotes": data.get("pay_with_points_quotes") or [],
-                }
+        # Only a consumed server preview in client_agent may return a contact_request.
         # start_gift_cert_purchase — backend покажет кнопки выбора способа покупки
         if tool_use.name == "start_gift_cert_purchase":
             data = json.loads(tool_result_str)
@@ -4197,6 +4228,11 @@ def get_ai_response(
     model — переопределение модели; max_tokens — верхняя граница длины ответа.
     mode — 'staff' (кабинет сотрудника) / 'client' (клиентский) — решает промпт-режим.
     """
+    if _is_client_ai_context(_resolve_role(user_id), mode):
+        import sys
+        import client_agent
+        return client_agent.run(sys.modules[__name__], conversation_history, user_id,
+                                max_tokens, set(disabled_tools or ()), mode)
     messages = conversation_history.copy()
     contact_request = None
     gift_cert_action = None
@@ -4339,6 +4375,15 @@ def get_ai_response_stream(
     Никакой записи в историю и никакой booking/cert-постобработки здесь нет —
     это делает вызывающий хендлер, как и в не-стрим версии.
     """
+    if _is_client_ai_context(_resolve_role(user_id), mode):
+        # Never stream an unverified answer or an intermediate tool planning step.
+        text, contact, action = get_ai_response(
+            conversation_history, user_id, disabled_tools=disabled_tools, mode=mode,
+        )
+        if text and not contact:
+            yield {"type": "delta", "text": text}
+        yield {"type": "meta", "text": text, "contact_request": contact, "gift_cert_action": action}
+        return
     messages = conversation_history.copy()
     contact_request = None
     gift_cert_action = None

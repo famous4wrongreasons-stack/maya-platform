@@ -5,7 +5,7 @@
  * чтобы Samsung Internet, Chrome и встроенные браузеры сразу запускали установщик APK,
  * минуя статический nginx Content-Type: application/octet-stream.
  */
-$apkPath = __DIR__ . '/malesthetic.apk';
+$apkPath = __DIR__ . '/Malesthetic.apk';
 if (!is_file($apkPath) || !is_readable($apkPath)) {
     http_response_code(404);
     header('Content-Type: text/plain; charset=utf-8');

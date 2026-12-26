@@ -32,7 +32,9 @@ import httpx
 
 import ai_billing
 import anonymizer
+import config as _cfg
 import database
+import os
 from config import (
     CLAUDE_API_KEY, PROXY_URL,
     MASTERS_AI_PROVIDER, MASTERS_CLAUDE_MODEL,
@@ -40,18 +42,48 @@ from config import (
     MASTERS_AI_TIMEOUT,
 )
 
+DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "") or getattr(_cfg, "DEEPSEEK_API_KEY", "")
+DEEPSEEK_BASE_URL = (
+    os.environ.get("DEEPSEEK_BASE_URL", "")
+    or getattr(_cfg, "DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+    or "https://api.deepseek.com"
+).rstrip("/")
+DEEPSEEK_PROXY_URL = os.environ.get("DEEPSEEK_PROXY_URL", "") or getattr(_cfg, "DEEPSEEK_PROXY_URL", "") or ""
+MASTERS_DEEPSEEK_MODEL = os.environ.get("MASTERS_DEEPSEEK_MODEL", "") or getattr(_cfg, "MASTERS_DEEPSEEK_MODEL", "deepseek-chat") or "deepseek-chat"
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "") or getattr(_cfg, "GEMINI_API_KEY", "")
+GEMINI_BASE_URL = (
+    os.environ.get("GEMINI_BASE_URL", "")
+    or getattr(_cfg, "GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
+    or "https://generativelanguage.googleapis.com/v1beta/openai"
+).rstrip("/")
+GEMINI_PROXY_URL = os.environ.get("GEMINI_PROXY_URL", "") or getattr(_cfg, "GEMINI_PROXY_URL", "") or ""
+MASTERS_GEMINI_MODEL = os.environ.get("MASTERS_GEMINI_MODEL", "") or getattr(_cfg, "GEMINI_CLIENT_MODEL", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite"
+
 # Допустимые значения для рантайм-переключения провайдера
-SUPPORTED_PROVIDERS = ("claude", "openai")
+SUPPORTED_PROVIDERS = ("claude", "openai", "deepseek", "gemini")
 
 
 def get_current_provider() -> str:
     """
-    Какой провайдер сейчас активен. Сначала смотрит БД (settings.ai_provider),
-    при отсутствии — берёт значение из config.py.
+    Какой провайдер сейчас активен. Сначала смотрит AI_PROVIDER=gemini, затем БД (settings.ai_provider),
+    при отсутствии — предпочитает Gemini/DeepSeek (если ключ задан), иначе значение из config.py.
     """
+    cfg_prov = (os.environ.get("AI_PROVIDER", "") or getattr(_cfg, "AI_PROVIDER", "") or "").strip().lower()
+    if cfg_prov == "gemini" and GEMINI_API_KEY:
+        return "gemini"
     saved = database.get_setting("masters_ai_provider")
     if saved and saved.lower() in SUPPORTED_PROVIDERS:
+        if saved.lower() == "deepseek" and not DEEPSEEK_API_KEY and GEMINI_API_KEY:
+            return "gemini"
+        if saved.lower() == "openai" and GEMINI_API_KEY and not OPENAI_API_KEY and not DEEPSEEK_API_KEY:
+            return "gemini"
+        if saved.lower() == "openai" and DEEPSEEK_API_KEY and not OPENAI_API_KEY:
+            return "deepseek"
         return saved.lower()
+    if GEMINI_API_KEY and not DEEPSEEK_API_KEY:
+        return "gemini"
+    if DEEPSEEK_API_KEY:
+        return "deepseek"
     return (MASTERS_AI_PROVIDER or "openai").lower()
 
 
@@ -73,6 +105,7 @@ logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """\
 Ты опытный администратор премиум-барбершопа «Мужская Эстетика» (Ставрополь).
+В «Мужской Эстетике» нет регалий и грейдов («топ-барбер», «старший барбер» и т.п.) — все специалисты имеют единый статус «Мужской мастер», и цены на услуги одинаковые у всех мастеров.
 Тебе дают ОБЕЗЛИЧЕННЫЙ профиль клиента и историю визитов. За 2–3 коротких
 предложения посоветуй МАСТЕРУ, что предложить клиенту сегодня для апсейла.
 
@@ -381,6 +414,80 @@ async def _call_openai(prompt: str) -> str:
         return (data["choices"][0]["message"]["content"] or "").strip()
 
 
+async def _call_deepseek(prompt: str) -> str:
+    """Возвращает текст совета от DeepSeek (без прокси OpenAI, напрямую или через DEEPSEEK_PROXY_URL)."""
+    if not DEEPSEEK_API_KEY:
+        raise RuntimeError("DEEPSEEK_API_KEY не задан")
+    body = {
+        "model": MASTERS_DEEPSEEK_MODEL,
+        "max_tokens": 220,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    headers = {
+        "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    kwargs = {"timeout": httpx.Timeout(30.0)}
+    if DEEPSEEK_PROXY_URL:
+        kwargs["proxy"] = DEEPSEEK_PROXY_URL
+    async with httpx.AsyncClient(**kwargs) as client:
+        r = await client.post(
+            f"{DEEPSEEK_BASE_URL}/chat/completions",
+            json=body,
+            headers=headers,
+        )
+        r.raise_for_status()
+        data = r.json()
+        ai_billing.log_openai_usage("masters_advice", MASTERS_DEEPSEEK_MODEL, data)
+        return (data["choices"][0]["message"]["content"] or "").strip()
+
+
+_SHARED_GEMINI_ASYNC_CLIENT: httpx.AsyncClient | None = None
+
+
+def _get_gemini_async_client() -> httpx.AsyncClient:
+    global _SHARED_GEMINI_ASYNC_CLIENT
+    if _SHARED_GEMINI_ASYNC_CLIENT is None or _SHARED_GEMINI_ASYNC_CLIENT.is_closed:
+        kwargs = {"timeout": httpx.Timeout(25.0)}
+        if GEMINI_PROXY_URL:
+            kwargs["proxy"] = GEMINI_PROXY_URL
+        _SHARED_GEMINI_ASYNC_CLIENT = httpx.AsyncClient(**kwargs)
+    return _SHARED_GEMINI_ASYNC_CLIENT
+
+
+async def _call_gemini(prompt: str) -> str:
+    """Возвращает текст совета от Google Gemini (через OpenAI-совместимый endpoint)."""
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY не задан")
+    body = {
+        "model": MASTERS_GEMINI_MODEL,
+        "max_tokens": 1200,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    if str(MASTERS_GEMINI_MODEL).startswith("gemini-3"):
+        body["reasoning_effort"] = "minimal"
+    headers = {
+        "Authorization": f"Bearer {GEMINI_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    client = _get_gemini_async_client()
+    r = await client.post(
+        f"{GEMINI_BASE_URL}/chat/completions",
+        json=body,
+        headers=headers,
+    )
+    r.raise_for_status()
+    data = r.json()
+    ai_billing.log_openai_usage("masters_advice", MASTERS_GEMINI_MODEL, data)
+    return (data["choices"][0]["message"]["content"] or "").strip()
+
+
 # ── Публичный API ─────────────────────────────────────────────────────
 
 # Защёлка от утечки имени клиента в советы AI.
@@ -466,10 +573,26 @@ async def generate_upsell_advice(
     prompt = _format_history_for_ai(history, current_record)
 
     try:
-        if provider == "openai":
+        if provider == "gemini":
             advice = await asyncio.wait_for(
-                _call_openai(prompt), timeout=MASTERS_AI_TIMEOUT
+                _call_gemini(prompt), timeout=MASTERS_AI_TIMEOUT
             )
+        elif provider == "deepseek":
+            advice = await asyncio.wait_for(
+                _call_deepseek(prompt), timeout=MASTERS_AI_TIMEOUT
+            )
+        elif provider == "openai":
+            try:
+                advice = await asyncio.wait_for(
+                    _call_openai(prompt), timeout=MASTERS_AI_TIMEOUT
+                )
+            except Exception:
+                if not DEEPSEEK_API_KEY:
+                    raise
+                provider = "deepseek"
+                advice = await asyncio.wait_for(
+                    _call_deepseek(prompt), timeout=MASTERS_AI_TIMEOUT
+                )
         else:
             advice = await asyncio.wait_for(
                 _call_claude(prompt), timeout=MASTERS_AI_TIMEOUT

@@ -95,6 +95,43 @@ MODEL_PRICES: dict[str, dict[str, float]] = {
         "cache_write": 0.435,
         "output": 0.87,
     },
+    "gemini-2.5-flash": {
+        "input": 0.30,
+        "cache_read": 0.075,
+        "cache_write": 0.30,
+        "output": 2.50,
+    },
+    "gemini-2.5-pro": {
+        "input": 1.25,
+        "cache_read": 0.31,
+        "cache_write": 1.25,
+        "output": 10.00,
+    },
+    # Standard Gemini API, implicit caching only. Output includes thinking tokens.
+    # https://aistudio.google.com/docs/models/gemini-helium#pricing
+    "gemini-helium": {
+        "input": 1.50,
+        "cache_read": 0.075,
+        "output": 7.50,
+    },
+    "gemini-3-flash-preview": {
+        "input": 0.50,
+        "cache_read": 0.125,
+        "cache_write": 0.50,
+        "output": 3.00,
+    },
+    "gemini-3.1-pro-preview": {
+        "input": 2.00,
+        "cache_read": 0.50,
+        "cache_write": 2.00,
+        "output": 12.00,
+    },
+    "gemini-3.5-flash-lite": {
+        "input": 0.10,
+        "cache_read": 0.025,
+        "cache_write": 0.10,
+        "output": 0.40,
+    },
     # ── Голос MAYA (realtime + STT + TTS). Ставки $/1M токенов ПРИБЛИЗИТЕЛЬНЫЕ —
     # точные числа сверь на platform.openai.com/pricing и поправь тут при необходимости.
     # Главное — реальные счётчики токенов берём из usage ответов (точные).

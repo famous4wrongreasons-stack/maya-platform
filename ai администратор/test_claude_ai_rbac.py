@@ -3,6 +3,9 @@ import json
 import sys
 import types
 import unittest
+from unittest.mock import patch
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 
 def _load_claude_ai():
@@ -32,6 +35,7 @@ def _load_claude_ai():
 
     fake_database = types.ModuleType("database")
     fake_database.log_tool_call = lambda *args, **kwargs: logs.append(args)
+    fake_database.get_client = lambda uid: None
     fake_database.is_admin = lambda user_id: int(user_id) in admin_ids
     fake_database.get_master_by_chat_id = lambda user_id: None
     fake_database.get_maya_audience_stats = lambda: {
@@ -78,6 +82,7 @@ def _load_claude_ai():
     fake_yclients = types.ModuleType("yclients")
 
     class _DummyYClientsAPI:
+        company_id = 503759
         def __init__(self, *args, **kwargs):
             pass
 
@@ -197,6 +202,22 @@ def _load_claude_ai():
 
 
 class ClaudeAIRBACTests(unittest.TestCase):
+    def native(self, *replies):
+        provider = patch("llm_provider.complete", side_effect=replies)
+        self.addCleanup(provider.stop)
+        return provider.start()
+
+    @staticmethod
+    def call(name, **params):
+        return {"role": "assistant", "content": None, "reasoning_content": "internal",
+                "tool_calls": [{"id": "call-" + name, "type": "function",
+                                "extra_content": {"google": {"thought_signature": "native"}},
+                                "function": {"name": name, "arguments": json.dumps(params)}}]}
+
+    @staticmethod
+    def ask(ai, text, past=None, uid=123):
+        return ai.get_ai_response([*(past or []), {"role": "user", "content": text}], user_id=uid, mode="client")
+
     def test_manager_gets_only_role_aware_growth_plan(self):
         claude_ai, _ = _load_claude_ai()
         result = json.loads(claude_ai._execute_tool("get_growth_plan", {}, user_id=339683535))
@@ -629,13 +650,7 @@ class ClaudeAIRBACTests(unittest.TestCase):
 
     def test_factual_price_reply_is_blocked_when_model_skips_tool(self):
         claude_ai, _logs = _load_claude_ai()
-        calls = []
-
-        def _brain_turn(*args, **kwargs):
-            calls.append("brain")
-            return "Стрижка стоит 9 999 ₽.", []
-
-        claude_ai._brain_turn = _brain_turn
+        calls = self.native(*([{"role": "assistant", "content": "Стрижка стоит 9 999 ₽."}] * 2))
 
         text, contact_request, action = claude_ai.get_ai_response(
             [{"role": "user", "content": "Сколько стоит стрижка?"}],
@@ -644,7 +659,7 @@ class ClaudeAIRBACTests(unittest.TestCase):
             mode="client",
         )
 
-        self.assertEqual(calls, ["brain", "brain"])
+        self.assertEqual(calls.call_count, 2)
         self.assertIn("не буду ничего додумывать", text)
         self.assertNotIn("9 999", text)
         self.assertIsNone(contact_request)
@@ -652,23 +667,9 @@ class ClaudeAIRBACTests(unittest.TestCase):
 
     def test_factual_price_reply_accepts_only_numbers_from_tool_result(self):
         claude_ai, _logs = _load_claude_ai()
-        turns = iter([
-            ("", [claude_ai._ToolUse(id="price", name="get_services", input={})]),
-            ("Мужская стрижка стоит 2 000 ₽.", []),
-        ])
-        claude_ai._brain_turn = lambda *args, **kwargs: next(turns)
-        claude_ai._run_tool_uses = lambda *args, **kwargs: (
-            [{
-                "type": "tool_result",
-                "tool_use_id": "price",
-                "content": json.dumps({
-                    "services": [{"title": "Мужская стрижка", "price": 2000}],
-                }, ensure_ascii=False),
-            }],
-            None,
-            None,
-        )
-
+        claude_ai.yclients.get_services = lambda sid: [{"title": "Мужская стрижка", "price_min": 2000}]
+        call = self.call("get_services")
+        provider = self.native(call, {"role": "assistant", "content": "Мужская стрижка стоит 2 000 ₽."})
         text, _contact_request, _action = claude_ai.get_ai_response(
             [{"role": "user", "content": "Сколько стоит стрижка?"}],
             user_id=123,
@@ -677,24 +678,16 @@ class ClaudeAIRBACTests(unittest.TestCase):
         )
 
         self.assertEqual(text, "Мужская стрижка стоит 2 000 ₽.")
+        self.assertEqual(provider.call_args.args[0][-2], call)
+        self.assertEqual(provider.call_args.args[0][-1]["role"], "tool")
+        self.assertIsNone(provider.call_args.kwargs["model"])
+        self.assertEqual(provider.call_args.kwargs["role"], "client")
 
     def test_grounded_numeric_mismatch_fails_closed_after_tool_call(self):
         claude_ai, _logs = _load_claude_ai()
-        turns = iter([
-            ("", [claude_ai._ToolUse(id="price", name="get_services", input={})]),
-            ("Мужская стрижка стоит 9 999 ₽.", []),
-        ])
-        claude_ai._brain_turn = lambda *args, **kwargs: next(turns)
-        claude_ai._run_tool_uses = lambda *args, **kwargs: (
-            [{
-                "type": "tool_result",
-                "tool_use_id": "price",
-                "content": json.dumps({"price": 2000}),
-            }],
-            None,
-            None,
-        )
-
+        claude_ai.yclients.get_services = lambda sid: [{"title": "Стрижка", "price_min": 2000}]
+        invented = {"role": "assistant", "content": "Стрижка стоит 9 999 ₽."}
+        self.native(self.call("get_services"), invented, invented)
         text, _contact_request, _action = claude_ai.get_ai_response(
             [{"role": "user", "content": "Сколько стоит стрижка?"}],
             user_id=123,
@@ -705,12 +698,9 @@ class ClaudeAIRBACTests(unittest.TestCase):
         self.assertIn("не буду ничего додумывать", text)
         self.assertNotIn("9 999", text)
 
-    def test_stream_resets_unverified_factual_text_and_fails_closed(self):
+    def test_stream_never_exposes_unverified_factual_text_and_fails_closed(self):
         claude_ai, _logs = _load_claude_ai()
-        claude_ai._stream_chat_completion = lambda _body: iter([{
-            "choices": [{"delta": {"content": "Стрижка стоит 9 999 ₽."}}],
-        }])
-
+        self.native(*([{"role": "assistant", "content": "Стрижка стоит 9 999 ₽."}] * 2))
         events = list(claude_ai.get_ai_response_stream(
             [{"role": "user", "content": "Сколько стоит стрижка?"}],
             user_id=123,
@@ -718,12 +708,12 @@ class ClaudeAIRBACTests(unittest.TestCase):
             mode="client",
         ))
 
-        self.assertEqual(sum(event["type"] == "reset" for event in events), 2)
+        self.assertNotIn("9 999", json.dumps(events, ensure_ascii=False))
         self.assertEqual(events[-1]["type"], "meta")
         self.assertIn("не буду ничего додумывать", events[-1]["text"])
         self.assertNotIn("9 999", events[-1]["text"])
 
-    def test_generic_client_request_sends_only_small_tool_subset(self):
+    def test_generic_client_request_sends_full_safe_tool_catalog(self):
         claude_ai, _logs = _load_claude_ai()
 
         body = claude_ai._responses_body(
@@ -735,7 +725,7 @@ class ClaudeAIRBACTests(unittest.TestCase):
         )
         names = {tool["name"] for tool in body["tools"]}
 
-        self.assertEqual(names, {"get_services", "get_masters", "show_chat_widget"})
+        self.assertEqual(names, claude_ai._CLIENT_CHAT_TOOLS)
         self.assertNotIn("check_birthday_promo", names)
 
     def test_internal_client_policy_does_not_turn_greeting_into_availability_request(self):
@@ -760,7 +750,7 @@ class ClaudeAIRBACTests(unittest.TestCase):
         self.assertIsNone(requirement)
         self.assertEqual(
             {tool["name"] for tool in body["tools"]},
-            {"get_services", "get_masters", "show_chat_widget"},
+            claude_ai._CLIENT_CHAT_TOOLS,
         )
 
     def test_real_availability_request_remains_grounded_with_internal_policy(self):
@@ -795,45 +785,215 @@ class ClaudeAIRBACTests(unittest.TestCase):
         self.assertIn("get_available_slots", names)
         self.assertIn("find_nearest_slots", names)
         self.assertIn("request_booking", names)
-        self.assertNotIn("show_subscription_plans", names)
+        self.assertIn("show_subscription_plans", names)
         self.assertNotIn("check_birthday_promo", names)
 
-    def test_client_terminal_booking_action_avoids_second_pro_round(self):
-        claude_ai, _logs = _load_claude_ai()
-        calls = []
+    def test_client_booking_requires_single_use_explicit_confirmation(self):
+        ai, _ = _load_claude_ai()
+        args = {"staff_name": "Стас Мосин", "service_names": ["Мужская стрижка"],
+                "datetime_str": "2099-07-11T10:00:00"}
+        payload = {"staff_id": 7, "service_ids": [1], "pay_with_points": [],
+                   "pay_with_points_quotes": [], **args}
+        ai.database.get_client = lambda uid: {"id": uid, "phone": "+79990001122"}
+        calls = self.native(self.call("request_booking", **args))
+        with patch.object(ai, "_execute_tool", return_value=json.dumps({"status": "ready", **payload})) as tool:
+            preview, contact, action = self.ask(ai, "Оформляй")
+            self.assertIsNone(contact)
+            self.assertIsNone(action)
+            self.assertIn("Подтверждаю", preview)
+            self.assertIn("Мужская стрижка", preview)
+            history = [{"role": "assistant", "content": preview}]
+            self.assertIsNone(self.ask(ai, "Подтверждаю", history, uid=456)[1])
+            self.assertEqual(self.ask(ai, "Подтверждаю", history)[1], payload)
+            self.assertIsNone(self.ask(ai, "Подтверждаю", history)[1])
+            import client_agent
+            self.assertTrue(client_agent.consume_app_selection(123, ai.database.get_client(123), payload))
+            self.assertFalse(client_agent.consume_app_selection(123, ai.database.get_client(123), payload))
+            self.assertEqual(tool.call_count, 2)
+            self.assertEqual(calls.call_count, 1)
 
-        def _brain_turn(*args, **kwargs):
-            calls.append("brain")
-            return "", [claude_ai._ToolUse(
-                id="call_booking",
-                name="request_booking",
-                input={},
-            )]
 
-        claude_ai._brain_turn = _brain_turn
-        claude_ai._run_tool_uses = lambda *args, **kwargs: (
-            [],
-            {
-                "staff_id": 1,
-                "staff_name": "Стас Мосин",
-                "service_ids": [1],
-                "service_names": ["Мужская стрижка"],
-                "datetime_str": "2026-07-11T10:00:00",
-            },
-            None,
-        )
+    @staticmethod
+    def calendar(ai):
+        now = datetime.now(ZoneInfo("Europe/Moscow"))
+        days = [(now.date() + timedelta(days=i)).isoformat() for i in range(3)]
+        reads = []
+        def schedule(sid, start, finish, *, fresh):
+            reads.append((sid, start, finish, fresh))
+            return [{"date": days[0], "is_working": True, "slots": [
+                        {"from": "10:30", "to": "13:00"}, {"from": "14:30", "to": "20:00"}]},
+                    {"date": days[1], "is_working": False}]
+        ai.yclients.get_staff_schedule = schedule
+        return days, reads
 
-        text, contact_request, action = claude_ai.get_ai_response(
-            [{"role": "user", "content": "Оформляй"}],
-            user_id=123,
-            model="gpt-5.5-pro",
-            mode="client",
-        )
+    def test_who_works_one_fresh_range_per_master_and_missing_day_is_unknown(self):
+        ai, _ = _load_claude_ai()
+        days, reads = self.calendar(ai)
+        for args in ({"dates": days[::-1]}, {"date_from": days[0], "date_to": days[2]}):
+            data = json.loads(ai._execute_tool("who_works", args, 123, "client"))
+            self.assertEqual([d["date"] for d in data["days"]], days)
+            self.assertEqual(data["days"][0]["working"][0]["hours"], "10:30–13:00, 14:30–20:00")
+            self.assertEqual(data["days"][1]["off"], ["Стас Мосин"])
+            self.assertEqual(data["days"][2]["unknown"], ["Стас Мосин"])
+        self.assertEqual(reads, [(7, days[0], days[2], True)] * 2)
+        for args in ({}, {"dates": ["invalid"]}, {"date": days[0], "dates": days},
+                     {"date_from": days[0], "date_to": "2100-01-01"}):
+            self.assertIn("error", json.loads(ai._execute_tool("who_works", args, 123, "client")))
+        self.assertEqual(len(reads), 2)
 
-        self.assertEqual(calls, ["brain"])
-        self.assertIn("оформление", text)
-        self.assertIsNotNone(contact_request)
-        self.assertIsNone(action)
+    def test_followup_with_old_hours_retries_then_shows_only_current_shifts(self):
+        ai, _ = _load_claude_ai()
+        days, _ = self.calendar(ai)
+        old = {"role": "assistant", "content": "Сегодня (1 января) Стас работает с 08:00."}
+        reply = "Сегодня Стас работает 10:30–13:00 и 14:30–20:00. Завтра у него выходной."
+        self.native(old, self.call("who_works", dates=days[:2]), {"role": "assistant", "content": reply})
+        events = list(ai.get_ai_response_stream(
+            [old, {"role": "user", "content": "А севодня и завтра кто в смене?"}], user_id=123, mode="client"))
+        self.assertEqual(events[-1]["text"], reply)
+        self.assertNotIn("08:00", json.dumps(events))
+
+    def test_shift_times_are_not_evidence_of_free_slots(self):
+        ai, _ = _load_claude_ai()
+        days, _ = self.calendar(ai)
+        bad = {"role": "assistant", "content": "Свободные окна в 10:30 и 14:30."}
+        self.native(self.call("who_works", date=days[0]), bad, bad)
+        text, contact, _ = self.ask(ai, "Какие свободные окна сегодня?")
+        self.assertNotIn("10:30", text)
+        self.assertIsNone(contact)
+
+    @staticmethod
+    def slots(ai, day):
+        ai.yclients.get_services = lambda sid: [
+            {"id": 11, "title": "Мужская стрижка", "duration": 3600, "price_min": 2200},
+            {"id": 12, "title": "Борода", "duration": 1800, "price_min": 1200}]
+        records = [{"staff_id": 7, "datetime": day + "T11:00:00+03:00", "length": 3600,
+                    "client": {"name": "Личный Гость", "phone": "+79991112233"}}]
+        ai.yclients.get_company_records = lambda *a, **k: records
+        def read(path, params=None):
+            if path.startswith("schedule/"):
+                return {"data": [{"date": day, "is_working": 1, "slots": [{"from": "10:00", "to": "14:00"}]}]}
+            if path.startswith("book_times/"):
+                return {"data": [{"time": t} for t in ("09:00", "10:00", "11:00", "12:00", "13:00")]}
+            raise AssertionError(path)
+        ai.yclients._get = read
+        return records
+
+    def test_windows_for_multiple_services_intersect_live_times_shifts_and_actual_records(self):
+        ai, _ = _load_claude_ai()
+        day = "2099-07-11"
+        self.slots(ai, day)
+        args = {"date": day, "service_names": ["Мужская стрижка", "Борода"]}
+        result = json.loads(ai._execute_tool("get_available_slots", args, 123, "client"))
+        self.assertEqual(result["masters"][0]["slots"], ["12:00"])
+        self.assertEqual(result["masters"][0]["minutes"], 90)
+        self.assertNotIn("79991112233", json.dumps(result))
+        args["service_names"].append("не существует")
+        self.assertIn("error", json.loads(ai._execute_tool("get_available_slots", args, 123, "client")))
+
+    def test_guest_pii_excluded_and_booking_references_are_ephemeral(self):
+        ai, _ = _load_claude_ai()
+        record = self.booking_record(ai)
+        old = {"role": "assistant", "content": "иванов иван иванович, +79990001122, guest@example.org"}
+        provider = self.native(self.call("get_my_bookings"), {"role": "assistant", "content": "Ваша запись в 11:00."})
+        answer, *_ = self.ask(ai, "Мои записи? Я Иван Иванович Иванов, почта guest@example.org", [old])
+        self.assertIn("11:00", answer)
+        wire = json.dumps(provider.call_args.args[0], ensure_ascii=False).casefold()
+        for secret in ("иван", "79990001122", "guest@example.org", "приватный", str(record["id"])):
+            self.assertNotIn(secret, wire)
+        self.assertEqual(json.loads(provider.call_args.args[0][-1]["content"])["bookings"][0]["record_id"], 1)
+
+    @staticmethod
+    def booking_record(ai):
+        client = {"id": 1, "name": "Иван Иванович Иванов", "phone": "+79990001122"}
+        ai.database.get_client = lambda uid: client
+        record = {"id": 87654321, "datetime": "2099-07-10T11:00:00+03:00",
+                  "client": dict(client), "staff": {"name": "Стас Мосин", "id": 7},
+                  "services": [{"id": 11, "title": "Мужская стрижка", "notes": "приватный"}]}
+        ai.yclients.get_record = lambda rid: record
+        ai.yclients.get_client_bookings = lambda *a, **kw: [
+            dict(record, record_id=record["id"], master=record["staff"]["name"], comment="приватный")]
+        return record
+
+    def test_verified_booking_edit_requires_next_user_turn_and_rechecks_ownership(self):
+        for name in ("reschedule_booking", "cancel_booking"):
+            for changed in ("none", "phone", "slot", "preview"):
+                with self.subTest(name=name, changed=changed):
+                    ai, _ = _load_claude_ai()
+                    record = self.booking_record(ai)
+                    self.slots(ai, "2099-07-11")
+                    writes = []
+                    def write(*args):
+                        writes.append(args)
+                        return {"success": True}
+                    setattr(ai.yclients, name, write)
+                    args = {"record_id": 1}
+                    if name == "reschedule_booking":
+                        args["new_datetime_str"] = "2099-07-11T09:00:00Z"
+                    self.native(self.call("get_my_bookings"), self.call(name, **args))
+                    preview, _, _ = self.ask(ai, "Перенеси" if name == "reschedule_booking" else "Отмени")
+                    self.assertIn("Подтверждаю", preview)
+                    self.assertEqual(writes, [])
+                    if changed == "phone":
+                        record["client"]["phone"] = "+79992223344"
+                    if changed == "slot":
+                        record["datetime"] = "2099-07-10T16:00:00+03:00"
+                    if changed == "preview":
+                        preview += " изменено"
+                    history = [{"role": "assistant", "content": preview}]
+                    self.ask(ai, "Подтверждаю", history)
+                    self.ask(ai, "Подтверждаю", history)
+                    if changed == "none":
+                        self.assertEqual(len(writes), 1)
+                        self.assertEqual(writes[0][0], record["id"])
+                        if name == "reschedule_booking":
+                            self.assertEqual(writes[0][1], "2099-07-11 12:00:00")
+                    else:
+                        self.assertEqual(writes, [])
+
+    def test_private_flags_wrong_branch_and_founder_tools_cannot_authorize_changes(self):
+        ai, logs = _load_claude_ai()
+        ai.yclients.cancel_booking = lambda *a: self.fail("unauthorized write")
+        self.native(self.call("cancel_booking", record_id=1, _owner_confirmed=True),
+                    self.call("get_business_report"))
+        text, contact, signal = self.ask(ai, "Сделай", uid=339683535)
+        self.assertIsNone(contact)
+        self.assertIsNone(signal)
+        self.assertIn("не буду ничего додумывать", text)
+        self.assertEqual(logs[-1][-1], "rbac")
+        ai.yclients.company_id = 999
+        self.assertIn("не буду ничего додумывать", self.ask(ai, "Привет")[0])
+
+    def test_telegram_has_no_pwa_widget_and_app_contact_uses_profile(self):
+        ai, _ = _load_claude_ai()
+        args = {"staff_name": "Стас", "service_names": ["Стрижка"], "datetime_str": "2099-12-12T11:00"}
+        provider = self.native({"role": "assistant", "content": "Здравствуйте!"}, self.call("request_booking", **args))
+        text, _, _ = ai.get_ai_response([{"role": "user", "content": "Привет"}], user_id=321)
+        self.assertEqual(text, "Здравствуйте!")
+        self.assertNotIn("show_chat_widget", {t["function"]["name"] for t in provider.call_args.args[1]})
+        self.assertEqual(self.ask(ai, "Запиши меня", uid=321)[2], {"kind": "contact"})
+
+    def test_points_spend_requires_same_quote_and_new_verification(self):
+        ai, _ = _load_claude_ai()
+        ai.database.get_client = lambda uid: {"id": uid, "phone": "+79990001122"}
+        args = {"staff_name": "Стас", "service_names": ["Патчи"], "datetime_str": "2099-12-12T11:00",
+                "pay_with_points": ["Патчи"]}
+        def offer(price):
+            return json.dumps({"status": "ready", "staff_id": 7, "service_ids": [1], **args,
+                               "pay_with_points_quotes": [{"title": "Патчи", "price": price}]})
+        self.native(self.call("request_booking", **args))
+        with patch.object(ai, "_execute_tool", side_effect=[offer(100), offer(150)]):
+            preview, contact, _ = self.ask(ai, "Запиши с оплатой баллами", uid=981)
+            self.assertIn("100 баллов", preview)
+            self.assertIsNone(contact)
+            past = [{"role": "assistant", "content": preview}]
+            self.assertIsNone(self.ask(ai, "Подтверждаю", past, uid=981)[1])
+
+    def test_tool_response_cannot_lend_a_duration_to_a_price(self):
+        ai, _ = _load_claude_ai()
+        ai.yclients.get_services = lambda sid: [{"title": "Стрижка", "price_min": 2000, "duration": 3600}]
+        fake = {"role": "assistant", "content": "Стрижка стоит 3 600 ₽."}
+        self.native(self.call("get_services"), fake, fake)
+        self.assertNotIn("3 600", self.ask(ai, "Сколько стоит стрижка?")[0])
 
     def test_client_surface_limits_founder_to_client_tools(self):
         claude_ai, _logs = _load_claude_ai()

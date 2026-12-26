@@ -7,19 +7,21 @@
  * 3. Web Push открывает актуальное расписание мастера в /app/?tab=schedule.
  */
 
-const SHELL_CACHE = 'me-app-shell-v24';
-const SHELL_ASSETS = [
+const SHELL_CACHE = 'me-app-shell-v49.40';
+const CORE_ASSETS = [
   '/app/',
   '/app/index.html',
-  '/app/manifest.json?v=24',
-  '/app/fonts.css?v=24',
-  '/app/app.css?v=24',
-  '/app/qrcode.js?v=24',
-  '/app/app.js?v=24',
-  '/app/icons/icon.svg?v=24',
-  '/app/icons/icon-192.png?v=24',
-  '/app/icons/icon-512.png?v=24',
-  '/app/icons/apple-touch-icon.png?v=24',
+  '/app/fonts.css?v=48',
+  '/app/app.css?v=49.40',
+  '/app/qrcode.js?v=48',
+  '/app/app.js?v=49.39',
+];
+
+const EXTRA_ASSETS = [
+  '/app/manifest.json?v=49.22',
+  '/app/icons/icon-192-ny.png?v=49.22',
+  '/app/icons/icon-512-ny.png?v=49.22',
+  '/app/icons/apple-touch-icon-ny.png?v=49.22',
 ];
 
 function isSensitiveOrApiRequest(request, url) {
@@ -48,6 +50,7 @@ function isSensitiveOrApiRequest(request, url) {
 function isStaticShellAsset(url) {
   if (url.origin !== self.location.origin) return false;
   const p = url.pathname;
+  if (p.startsWith('/app/android-push/')) return false;
   if (p === '/app/' || p === '/app/index.html') return true;
   if (p === '/fonts.css' || p === '/app/fonts.css' || p.startsWith('/fonts/') || p.startsWith('/app/fonts/')) return true;
   if (p.startsWith('/app/') && /\.(css|js|json|png|jpg|webp|svg|ico|woff2)$/i.test(p)) {
@@ -57,12 +60,12 @@ function isStaticShellAsset(url) {
 }
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches
-      .open(SHELL_CACHE)
-      .then((cache) => cache.addAll(SHELL_ASSETS).catch(() => null))
-      .then(() => self.skipWaiting())
-  );
+  event.waitUntil((async () => {
+    const cache = await caches.open(SHELL_CACHE);
+    await cache.addAll(CORE_ASSETS.map(path => new Request(path, {cache:'reload'})));
+    await cache.addAll(EXTRA_ASSETS).catch(() => null);
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', (event) => {
@@ -72,7 +75,7 @@ self.addEventListener('activate', (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => k !== SHELL_CACHE)
+            .filter((k) => k.startsWith('me-app-shell-v') && k !== SHELL_CACHE)
             .map((k) => caches.delete(k))
         )
       )
@@ -98,11 +101,31 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Stale-While-Revalidate + короткий таймаут сети (3.5с): установленное приложение открывается
-  // мгновенно даже без VPN или при переключении сотовой сети, а обновление подтягивается в фоне.
+  // The home screen used to return stale markup even on a successful reload.
+  // Keep the last complete installation for offline use and avoid storing query strings.
+  if (url.pathname === '/app/' || url.pathname === '/app/index.html') {
+    if (url.search) return;
+    event.respondWith((async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      try {
+        const res = await fetch(req, {cache:'no-store', signal:controller.signal});
+        if (res.ok || res.status < 500) return res;
+        return (await caches.match('/app/index.html', {cacheName:SHELL_CACHE})) || res;
+      } catch (_) {
+        return (await caches.match('/app/index.html', {cacheName:SHELL_CACHE})) || Response.error();
+      } finally {
+        clearTimeout(timer);
+      }
+    })());
+    return;
+  }
+
+  // A slow cover should not block checkout. Keep the previous image while refreshing it.
+  const isCover = /^\/app\/gift-(2000|3000|5000)-front\.jpg$/.test(url.pathname);
   const fetchWithTimeout = () => {
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), isCover ? 20000 : 3500) : null;
     return fetch(req, ctrl ? { signal: ctrl.signal } : undefined)
       .then((res) => {
         if (timer) clearTimeout(timer);
@@ -119,7 +142,7 @@ self.addEventListener('fetch', (event) => {
   };
 
   event.respondWith(
-    caches.match(req).then((cachedHit) => {
+    caches.match(req, {cacheName: SHELL_CACHE}).catch(() => null).then((cachedHit) => {
       const netPromise = fetchWithTimeout();
       if (cachedHit) {
         netPromise.catch(() => null);
@@ -127,7 +150,7 @@ self.addEventListener('fetch', (event) => {
       }
       return netPromise.catch(() => {
         if (req.mode === 'navigate') {
-          return caches.match('/app/index.html').then((idx) => idx || caches.match('/app/'));
+          return caches.match('/app/index.html', {cacheName: SHELL_CACHE});
         }
         return Response.error();
       });
@@ -161,7 +184,10 @@ self.addEventListener('push', (event) => {
     renotify: true,
     data: {
       url: targetUrl,
+      maya: payload.event === 'maya.offer',
       date: payload.date ? String(payload.date).slice(0, 10) : '',
+      event: payload.event ? String(payload.event) : '',
+      chat_mode: payload.chat_mode ? String(payload.chat_mode) : '',
     },
   };
 
@@ -179,16 +205,22 @@ self.addEventListener('notificationclick', (event) => {
       .matchAll({ type: 'window', includeUncontrolled: true })
       .then((windowClients) => {
         for (const client of windowClients) {
-          if (client.url && client.url.includes('/app/')) {
-            return client
-              .navigate(targetUrl)
-              .catch(() => client)
-              .then((c) => {
-                if (c && typeof c.postMessage === 'function') {
-                  c.postMessage({ type: 'CLUB_PUSH_OPEN_SCHEDULE', date: data.date || '' });
-                }
-                return c && typeof c.focus === 'function' ? c.focus() : null;
-              });
+          if (client.url && client.url.includes('/app/') && !client.url.includes('/app/android-push/')) {
+            // Route inside the already-open SPA via postMessage without client.navigate()
+            // so iOS PWA never flashes html.app-shield (#D2D2D2) or drops in-memory unlock grants.
+            try {
+              if (typeof client.postMessage === 'function') {
+                client.postMessage({
+                  type: 'CLUB_PUSH_NAVIGATE',
+                  url: relUrl,
+                  maya: Boolean(data.maya),
+                  date: data.date || '',
+                  event: data.event || '',
+                  chatMode: data.chat_mode || '',
+                });
+              }
+            } catch (_e) {}
+            return typeof client.focus === 'function' ? client.focus().catch(() => client) : client;
           }
         }
         return self.clients.openWindow(targetUrl);

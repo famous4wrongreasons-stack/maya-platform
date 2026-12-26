@@ -83,7 +83,7 @@ async def run_birthday_job(app: Application) -> dict:
             continue
 
         # 152-ФЗ + Закон о рекламе: только клиенты с маркетинговым согласием
-        if not database.has_marketing_consent(client["id"]):
+        if not database.may_promote(client["id"]):
             skipped += 1
             continue
 

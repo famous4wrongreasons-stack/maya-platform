@@ -2,6 +2,20 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>NSFaceIDUsageDescription</key>
+    <string>Face ID подтверждает вход в ваш кабинет и доступ руководителя к финансам.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Микрофон используется для голосового общения с ассистентом MAYA.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Распознавание речи используется для голосового ввода сообщений в чате MAYA.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Камера используется для сканирования QR-кодов сертификатов и карт гостей.</string>
+    <key>ITSAppUsesNonExemptEncryption</key>
+    <false/>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>remote-notification</string>
+    </array>
     <key>CFBundleDevelopmentRegion</key>
     <string>ru</string>
     <key>CFBundleDisplayName</key>
@@ -17,9 +31,9 @@
     <key>CFBundlePackageType</key>
     <string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0</string>
+    <string>2.2</string>
     <key>CFBundleVersion</key>
-    <string>17</string>
+    <string>21</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>UIApplicationSceneManifest</key>

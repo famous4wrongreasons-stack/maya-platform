@@ -11,3 +11,5 @@ python-telegram-bot==21.6
 qrcode[pil]>=7.4
 reportlab>=4.0
 requests>=2.31.0
+
+fido2==2.2.1

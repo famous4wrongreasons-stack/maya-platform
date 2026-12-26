@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+import time
 from datetime import date, datetime, timedelta
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
@@ -42,9 +43,10 @@ logger = logging.getLogger(__name__)
 _yc = YClientsAPI()
 
 CASHBACK_PCT = 5
-# При первом входе постоянного клиента выдаём 5% от подтверждённой истории
-# YClients, но не больше WELCOME_CAP. Повторная выдача блокируется по телефону.
-BACKFILL_ENABLED = True
+# Единственный источник истины по бонусам — фактическая карта лояльности в YClients.
+# Самовольный welcome-backfill от LTV и локальный earn за 90 дней отключены, чтобы
+# исключить любые расхождения и двойные начисления.
+BACKFILL_ENABLED = False
 WELCOME_CAP = 1000
 EXPIRY_MONTHS_NO_VISITS = 12
 REDEEM_CODE_TTL_DAYS = 14
@@ -103,15 +105,17 @@ def select_yclients_cashback_card(cards: list[dict]) -> dict | None:
     return max(candidates, key=balance_value)
 
 
-def _yc_loyalty_card(phone: str) -> dict | None:
-    """Возвращает актуальную карту YClients для точного совпадения телефона."""
+_YC_SYNC_CACHE: dict[int, float] = {}
+_YC_SYNC_TTL = 120.0
+
+
+def _yc_loyalty_card_by_id(yc_client_id: int) -> dict | None:
+    """Возвращает актуальную бонусную карту YClients по уже известному yc_client_id (без clients/search)."""
     try:
-        client = _yc.find_client_by_phone(phone)
-        if not client or not client.get("id"):
+        cid = int(yc_client_id)
+        if cid <= 0:
             return None
-        card = select_yclients_cashback_card(
-            _yc.get_client_loyalty_cards(int(client["id"]))
-        )
+        card = select_yclients_cashback_card(_yc.get_client_loyalty_cards(cid))
         if not card or card.get("balance") is None:
             return None
         balance = int(round(float(card.get("balance") or 0)))
@@ -121,8 +125,63 @@ def _yc_loyalty_card(phone: str) -> dict | None:
             "sold_amount": int(round(float(card.get("sold_amount") or 0))),
         }
     except Exception as e:
+        logger.error(f"_yc_loyalty_card_by_id {yc_client_id}: {e}")
+        return None
+
+
+def _yc_loyalty_card(phone: str) -> dict | None:
+    """Возвращает актуальную карту YClients для точного совпадения телефона."""
+    try:
+        client = _yc.find_client_by_phone(phone)
+        if not client or not client.get("id"):
+            return None
+        return _yc_loyalty_card_by_id(int(client["id"]))
+    except Exception as e:
         logger.error(f"_yc_loyalty_card *{phone[-4:]}: {e}")
         return None
+
+
+def sync_yclients_loyalty_balance(
+    client_id: int,
+    phone: str = "",
+    *,
+    yc_client_id: int | None = None,
+    force: bool = False,
+) -> dict | None:
+    """Выравнивает локальный баланс баллов 1-в-1 по фактической карте лояльности YClients
+    (учитывая начисления кэшбэка и списания на кассе в YClients)."""
+    now_m = time.monotonic()
+    if not force:
+        last_ts = _YC_SYNC_CACHE.get(int(client_id))
+        if last_ts and (now_m - last_ts) < _YC_SYNC_TTL:
+            return None
+    card = (
+        _yc_loyalty_card_by_id(yc_client_id)
+        if yc_client_id
+        else (_yc_loyalty_card(phone) if phone else None)
+    )
+    if card is None:
+        return None
+    _YC_SYNC_CACHE[int(client_id)] = now_m
+    current = database.loyalty_balance(client_id)
+    target = int(card["balance"])
+    delta = target - current
+    has_import = database.client_has_loyalty_yclients_import(client_id)
+    if delta != 0 or not has_import:
+        tx_type = "yc_sync" if has_import else "yc_import"
+        label = "синхронизация с картой YClients" if has_import else "импорт фактического баланса YClients"
+        database.add_loyalty_transaction(
+            client_id=client_id,
+            type_=tx_type,
+            points=delta,
+            visit_record_id=None,
+            note=f"{delta:+d} {label} (карта {card.get('card_id')}, итог {target})",
+        )
+        logger.info(
+            f"🪙 YClients {tx_type}: client_id={client_id} card_id={card.get('card_id')} "
+            f"old={current} target={target} delta={delta:+d}"
+        )
+    return {**card, "previous_balance": current, "delta": delta}
 
 
 def import_yclients_loyalty_balance(client_id: int, phone: str) -> dict | None:
@@ -329,7 +388,7 @@ async def _send_affordable_care_offer(client: dict) -> bool:
     phone = str(client.get("phone") or "")
     if not client_id or not chat_id or not phone:
         return False
-    if not database.has_marketing_consent(client_id):
+    if not database.has_marketing_consent(client_id) or not database.may_promote(client_id,"app"):
         return False
     prefs = database.get_notify_prefs(client_id)
     if prefs.get("marketing") is False or database.in_quiet_hours(prefs, datetime.now().hour):
@@ -406,41 +465,13 @@ async def run_earning_job(app: Application | None = None) -> dict:
             summary["clients"] += 1
             earned_for_client = 0
 
-            bookings = _yc.get_client_bookings(phone) or []
-            # Все активные/expired подписки клиента — для проверки покрытия
-            client_subs = database.list_subscriptions_for_client_ever(client_id)
-
-            for b in bookings:
-                if not isinstance(b, dict):
-                    continue
-                if not (b.get("attendance") == 1 or b.get("visit_attendance") == 1):
-                    continue
-                v_date = _parse_date_safe(b.get("date") or b.get("datetime"))
-                if not v_date or v_date < cutoff:
-                    continue
-                record_id = b.get("id") or b.get("record_id")
-                if not record_id:
-                    continue
-                # Идемпотентность: уже начисляли за этот визит?
-                if database.loyalty_already_earned_for_record(client_id, int(record_id)):
-                    continue
-                # Покрыт абонементом? — баллы не начисляем
-                if _visit_covered_by_subscription(b, client_subs):
-                    summary["skipped_sub"] += 1
-                    continue
-                amount = _visit_amount(b)
-                if amount <= 0:
-                    continue
-                points = round(amount * CASHBACK_PCT / 100)
-                if points <= 0:
-                    continue
-                database.add_loyalty_transaction(
-                    client_id=client_id, type_="earn",
-                    points=points, visit_record_id=int(record_id),
-                    note=f"+{points} за визит {v_date.isoformat()} (сумма {amount} ₽)",
-                )
-                summary["earned_points"] += points
-                earned_for_client += points
+            # Единственный источник истины по баллам — фактическая карта лояльности в YClients.
+            # Локальное начисление earn за 90 дней отключено полностью, чтобы не было
+            # дублей и левых начислений поверх/вместо YClients.
+            synced = sync_yclients_loyalty_balance(client_id, phone, force=True)
+            if synced and synced.get("delta", 0) > 0:
+                earned_for_client = int(synced["delta"])
+                summary["earned_points"] += earned_for_client
             if app is not None and earned_for_client > 0:
                 summary["care_offers"] += int(
                     await _send_affordable_care_offer(client)
@@ -713,9 +744,9 @@ def lazy_backfill_for_client(client_id: int, phone: str) -> dict | None:
     """
     if not phone:
         return None
-    # У действующего клиента источником стартового остатка является его карта
-    # YClients. Старый расчёт 5% от LTV с лимитом используется только если карты нет.
+    # У действующего клиента единственным источником баланса является его карта YClients.
     if database.client_has_loyalty_yclients_import(client_id):
+        sync_yclients_loyalty_balance(client_id, phone)
         return None
     imported = import_yclients_loyalty_balance(client_id, phone)
     if imported is not None:

@@ -94,3 +94,12 @@ ai администратор/barber_knowledge_images/
 # Playwright CLI artifacts (logs/screenshots)
 .playwright-cli/
 output/playwright/
+
+# Локальные бэкапы, Firebase и временные файлы Xcode/Android
+backups/
+google-services.json
+**/google-services.json
+*.idsig
+xcuserdata/
+**/xcuserdata/
+**/project.xcworkspace/

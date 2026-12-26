@@ -1,0 +1,398 @@
+{
+ "python": "3.10.12",
+ "machine": "x86_64",
+ "packages": [
+  {
+   "name": "aiohappyeyeballs",
+   "version": "2.7.1",
+   "checked": 10,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "980875c28664a3fe773807e6c6faa0093329339f65b10255509a400c219a4c08"
+  },
+  {
+   "name": "aiohttp",
+   "version": "3.14.5",
+   "checked": 74,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "f3eb36cff144aa67f49ff9c34b53e352ed56679889184e4c403b4350015817df"
+  },
+  {
+   "name": "aiosignal",
+   "version": "1.4.0",
+   "checked": 7,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "9c917e047bbe42636351032777a795efbc31354e2cd21e40b2fe94d23c2a06c8"
+  },
+  {
+   "name": "annotated-types",
+   "version": "0.8.0",
+   "checked": 7,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "e43cd5f2cbec314205354cbe53dbf824b1556806b5161bd86e3806d4a750e3e4"
+  },
+  {
+   "name": "anthropic",
+   "version": "2.20.0",
+   "checked": 3567,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "cb0b1c27389ba003efe922909a168fad429be38e399d45f82dc1b9d9a0d4e627"
+  },
+  {
+   "name": "anyio",
+   "version": "4.16.0",
+   "checked": 53,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "44f564f50aa422791b715b584d497413d2ee8d41bb2d70eaec7438d06dde69b0"
+  },
+  {
+   "name": "APScheduler",
+   "version": "3.11.3",
+   "checked": 48,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "d0ca00241c2b371f1a783a8698d7ac3a8ddfdca87aae270b9c5e0b1a89047e79"
+  },
+  {
+   "name": "async-timeout",
+   "version": "5.0.1",
+   "checked": 8,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "c4df6e5a41b1aa9a3af158520321735b25793c46fed0e271c1ff8ecce8a862d1"
+  },
+  {
+   "name": "attrs",
+   "version": "26.1.0",
+   "checked": 35,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "54b4529da47ea4a1ad953b8ca9b61a3f4da46e78b6e9ecd6a2c88ab9e0368e8e"
+  },
+  {
+   "name": "certifi",
+   "version": "2026.11.20",
+   "checked": 12,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "92eb157bd6a7a494cfcf27ad7b09a24f3b8d8daa11100d7507434c623e030023"
+  },
+  {
+   "name": "cffi",
+   "version": "2.1.1",
+   "checked": 31,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "8a594be031a05f9a654957db12d53c5ad5f5b349c260a0314d142433059abef1"
+  },
+  {
+   "name": "charset-normalizer",
+   "version": "3.5.3",
+   "checked": 21,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "5b4c4d719ae4a146ef2db5d46f690ee622f4c0941990dad6950f04359efcc123"
+  },
+  {
+   "name": "cryptography",
+   "version": "51.0.1",
+   "checked": 122,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "3e2c7ed40533a16bf04db9ba7a8fc66722aacb978736790b22553c3119480e85"
+  },
+  {
+   "name": "docstring_parser",
+   "version": "0.18.0",
+   "checked": 14,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "0d7841cbe3bba41f63149f2ac8c64185ea29075ab01ea6a5dc2da0b88c7a1f11"
+  },
+  {
+   "name": "exceptiongroup",
+   "version": "1.3.2",
+   "checked": 11,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "99811f688722fba708cb02daeb2404f345b1396a35e003933a8a9a947f6698df"
+  },
+  {
+   "name": "frozenlist",
+   "version": "1.8.0",
+   "checked": 10,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "e04904a10c13939552ce33a4405a1d318b0e531670cbde16c3f75c5710060027"
+  },
+  {
+   "name": "h11",
+   "version": "0.16.0",
+   "checked": 17,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "5c616688a8f9569570086def5ed5ed135a84636278b4757daabfe540bf4c156e"
+  },
+  {
+   "name": "http_ece",
+   "version": "1.2.2",
+   "checked": 7,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "a3efaf814f5c9ce4db14d41fbf1eb9bab062e9c1ec965ccd3f5577b1592baced"
+  },
+  {
+   "name": "httpcore",
+   "version": "1.0.9",
+   "checked": 36,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "10d28bd90ee17567eb311330d36d25eacd8fb523ed1ce9a15c59a8b13e168912"
+  },
+  {
+   "name": "httpcore2",
+   "version": "2.14.0",
+   "checked": 36,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "e379af2001a628e7121974a9cd6d854b8ae03040b0c924df2b216e39c510804c"
+  },
+  {
+   "name": "httpx",
+   "version": "0.29.0",
+   "checked": 30,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "616e77ae9562fe2336e743c00ca6ca43365b07477f080390794594529ee77eec"
+  },
+  {
+   "name": "httpx2",
+   "version": "2.14.0",
+   "checked": 36,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "ff2f4d34ca70ce8893ab3e5b47a01df2ddc33c08eb9d3df852e32a992d0e7054"
+  },
+  {
+   "name": "idna",
+   "version": "3.22",
+   "checked": 16,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "2cfce1291d9e1efc5b5b75a671d4413654e2efd298eaf1406934a406aa6b96c4"
+  },
+  {
+   "name": "jiter",
+   "version": "0.18.0",
+   "checked": 9,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "af84b7ed8b1db283717dd3652b286a83503c614afad287f9096fa442db24aa88"
+  },
+  {
+   "name": "multidict",
+   "version": "7.1.0",
+   "checked": 15,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "62903d53c1256bb7f6c9a55d435b6db70b3a6756d1b81c576c3cb7b2f964bda3"
+  },
+  {
+   "name": "opentelemetry-api",
+   "version": "1.46.1",
+   "checked": 51,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "1c1df1a7cd3c4738ec9222ce2c740b986c375374b4ff73d7f1d335cc46695649"
+  },
+  {
+   "name": "pillow",
+   "version": "12.3.0",
+   "checked": 140,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "6fac8687c7c19c086ae20b5d73716dd10ee05949a039557550614261dd9a1888"
+  },
+  {
+   "name": "pip",
+   "version": "26.3.1",
+   "checked": 514,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "d9af8c79cb8ad3727f05ea4a390bb54b6f797609e04871282b8f4a9a3e19c378"
+  },
+  {
+   "name": "propcache",
+   "version": "0.5.4",
+   "checked": 13,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "689a9989ab8196b408d750469a0bc74b1f6eee30919848a7d6bc3b975cbcc989"
+  },
+  {
+   "name": "py-vapid",
+   "version": "1.9.6",
+   "checked": 10,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "1603ddbdfce6308691df9c747ea562b37a153a7371fa33c52e7ef968443c14c6"
+  },
+  {
+   "name": "pycparser",
+   "version": "3.11",
+   "checked": 13,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "d261e39992982df49b75ef8d25f213379398d4e96955b4ed3ea0d51f8b1d02ba"
+  },
+  {
+   "name": "pydantic",
+   "version": "2.14.4",
+   "checked": 112,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "1978954352eb85884a82be592006a2203105aba8cd589ac65b7946a0636a667e"
+  },
+  {
+   "name": "pydantic_core",
+   "version": "2.50.5",
+   "checked": 11,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "af911a1b3f108641719cfb197c8dc4ef62a34b4ae658cdf1b92a9b412d142ca7"
+  },
+  {
+   "name": "pydub",
+   "version": "0.25.1",
+   "checked": 18,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "e371e6746b62b75936b77ba9f0e7f2f5975422c9ce39882fae3b3fb8381359d5"
+  },
+  {
+   "name": "python-dotenv",
+   "version": "1.2.4",
+   "checked": 16,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "6b924d63e489d607bc785c59dd12de4e3cb79d8fa178336bfce31cb2d15fd76f"
+  },
+  {
+   "name": "python-telegram-bot",
+   "version": "21.6",
+   "checked": 209,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "5d4b4507bf457d056033f543a13c3afbcf02b08ae5cbe2840a72f29085cc0416"
+  },
+  {
+   "name": "pywebpush",
+   "version": "2.5.0",
+   "checked": 11,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "6b254c1e275a4cc378c63f9f49c24ec59263e5bed469a27869dbb4a5fc1410a6"
+  },
+  {
+   "name": "qrcode",
+   "version": "8.2",
+   "checked": 40,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "bf1cb79bb36822f3f998071acdf5c884901153448bc0d92e1fc476d295529d9f"
+  },
+  {
+   "name": "reportlab",
+   "version": "5.1.0",
+   "checked": 215,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "b9ebbd53b35ac711c3cc014fac2b6ac279c784eccbab2bf7e7f1d98428edfdaa"
+  },
+  {
+   "name": "requests",
+   "version": "2.34.2",
+   "checked": 27,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "a0f08d7ed9f49d15ad3b9863f72e22cdf7548f3df41d4e60c355a6ab4e04f1d5"
+  },
+  {
+   "name": "setuptools",
+   "version": "59.6.0",
+   "checked": 158,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "8397a74a1494bbaf277975e27a883bec3d8d6063dc2bfeebfc424355978f233c"
+  },
+  {
+   "name": "sniffio",
+   "version": "1.3.1",
+   "checked": 13,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "4cfceee397603e6029b24e5f69d48641a1a190d51a609bcf02f66b25005b40ae"
+  },
+  {
+   "name": "SpeechRecognition",
+   "version": "3.18.0",
+   "checked": 44,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "649587f5be848226a2e4607bbd498f0ae37d5084b80c9f3b84a55b34aeeb3085"
+  },
+  {
+   "name": "truststore",
+   "version": "0.10.5",
+   "checked": 11,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "d53d5c7a71713e9284e84b626ddad250034f7d9547fc99a7ab6f22c5cee356b4"
+  },
+  {
+   "name": "typing-inspection",
+   "version": "0.4.5",
+   "checked": 9,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "036455aaa02ae5bbfa47ae9c1cafdae5cbc576c044d2443dee839eee577790bb"
+  },
+  {
+   "name": "typing_extensions",
+   "version": "4.16.0",
+   "checked": 5,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "92e6e039c5f4ced4f5709909bac2fd288cf7621e3f4ab7a96070713a92d5e3cd"
+  },
+  {
+   "name": "tzlocal",
+   "version": "5.4.5",
+   "checked": 11,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "914cf352eff2d3fbeaa2462cd5bdd51b0bdc2458bc45edb504cc3da6466659a7"
+  },
+  {
+   "name": "urllib3",
+   "version": "2.8.0",
+   "checked": 42,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "1a7d543097f0f151ec5055fa487ab549dc65a3a3acba38d75a2016da4135370b"
+  },
+  {
+   "name": "yarl",
+   "version": "1.25.1",
+   "checked": 17,
+   "missing": 0,
+   "changed": 0,
+   "tree_sha256": "c3eb9514e26e87268086e2b39939c421950430e54ecc15c607be58e275db0c93"
+  }
+ ]
+}

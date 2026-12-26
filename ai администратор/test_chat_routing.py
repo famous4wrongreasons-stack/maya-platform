@@ -88,6 +88,7 @@ def _load_webhook_server():
         "config": fake_config,
         "cutmatch": types.ModuleType("cutmatch"),
         "database": fake_database,
+        "pii_crypto": types.ModuleType("pii_crypto"),
         "lead_alerts": types.ModuleType("lead_alerts"),
         "master_briefing": types.ModuleType("master_briefing"),
         "masters_ai": types.ModuleType("masters_ai"),
@@ -119,14 +120,43 @@ class ChatRoutingTests(unittest.TestCase):
         sys.modules.clear()
         sys.modules.update(self._saved_modules)
 
-    def test_client_greeting_gets_warm_shortcut_without_ai_or_booking_lookup(self):
+    def test_client_questions_go_through_native_tools_on_both_routes(self):
+        import inspect
         ws = _load_webhook_server()
+        for question in ("Привет", "У кого сегодня выходной?", "Что со скидкой и кто стрижёт завтра?",
+                         "А на выходных кто из мастеров работает?", "Покажи окна на вечер"):
+            self.assertIsNone(ws._client_chat_shortcut(question))
+        for route in (ws.chat_handler, ws.chat_stream_handler):
+            code = inspect.getsource(route)
+            for old in ("_client_chat_shortcut(", "_direct_shop_action(", "_deterministic_upsell_reply(",
+                        "maya_slots import availability", "_client_usual_booking_shortcut("):
+                self.assertNotIn(old, code)
+            self.assertIn("get_ai_response", code)
 
-        reply, action = ws._client_chat_shortcut("Привет")
+    def test_chat_reloads_other_sessions_and_respects_concurrent_deletion(self):
+        ws = _load_webhook_server()
+        memory = sys.modules["memory"]
+        key = "pwa:client:123"
+        user = ws._user_history_item("Привет")
+        assistant = ws._assistant_history_item("Здравствуйте!")
+        memory.save_conversations({"other": [user]})
+        ws._save_new_chat_turn(key, [user, assistant])
+        self.assertEqual(memory.load_conversations()[key], [user, assistant])
+        self.assertEqual(memory.load_conversations()["other"], [user])
+        memory.save_conversations({})
+        ws._save_new_chat_turn(key, [user, assistant, user, assistant])
+        self.assertEqual(memory.load_conversations(), {})
 
-        self.assertIn("Рада вас видеть", reply)
-        self.assertIn("записью", reply)
-        self.assertIsNone(action)
+    def test_direct_chat_writer_requires_a_confirmed_identity_not_a_phone_in_text(self):
+        ws = _load_webhook_server()
+        ws.database.get_client = lambda uid: {"id": 1, "phone": "+79990001122"}
+        ws._yc.company_id = 503759
+        calls = []
+        ws._yc.create_booking = lambda **kw: calls.append(kw)
+        result = ws._finalize_booking_for_chat(12345, {"_owner_confirmed": True, "staff_id": 7})
+        self.assertIn("Подтверждение устарело", result)
+        self.assertFalse(calls)
+        self.assertFalse(hasattr(ws, "_remember_transient_chat_phone"))
 
     def test_certificate_chat_uses_only_shop_denominations(self):
         ws = _load_webhook_server()
@@ -683,8 +713,32 @@ class ChatRoutingTests(unittest.TestCase):
     def test_staff_mode_payload_is_not_trusted_for_plain_client(self):
         ws = _load_webhook_server()
 
+        ws.database.get_master_by_chat_id = lambda uid: {
+            "yclients_staff_id": 1461615 if uid == 948205934 else 1460233, "is_active": 1,
+        }
         self.assertEqual(ws._chat_effective_mode({"mode": "staff"}, 123456789), "client")
         self.assertEqual(ws._chat_effective_mode({"mode": "staff"}, 948205934), "staff")
+
+    def test_work_chat_denies_non_stas_before_accessing_history_or_ai(self):
+        ws = _load_webhook_server()
+        ws._cabinet_response = lambda payload, status=200: (payload, status)
+        ws._resolve_chat_tg_user = lambda request, body: {"id": 123456789}
+        ws.database.get_master_by_chat_id = lambda uid: {"yclients_staff_id":1460233, "is_active":1}
+        ai = types.ModuleType("claude_ai")
+        ai.get_ai_response = ai.get_ai_response_stream = None
+        ai.OPENAI_PWA_CHAT_MODEL = ai.VOICE_CLAUDE_MODEL = "test"
+        sys.modules["claude_ai"] = ai
+        sys.modules["memory"].load_conversations = lambda: self.fail("No conversation must be read")
+        class Request:
+            async def json(self):
+                return {"mode":" Staff ", "message":"Сводка", "clear":True}
+        for handler in (ws.chat_handler, ws.chat_stream_handler, ws.chat_history_handler, ws.chat_delete_handler):
+            data, status = asyncio.run(handler(Request()))
+            self.assertEqual((status, data["error"]), (403,"forbidden"))
+        ws.config.FOUNDER_IDS.append(123456789)
+        self.assertEqual(ws._chat_effective_mode({"mode":"staff"},123456789),"client")
+        ws.database.get_master_by_chat_id = lambda uid: {"yclients_staff_id":1461615, "is_active":0}
+        self.assertEqual(ws._chat_effective_mode({"mode":"staff"},948205934),"client")
 
     def test_pwa_chat_history_key_is_split_by_surface(self):
         ws = _load_webhook_server()
@@ -729,6 +783,7 @@ class ChatRoutingTests(unittest.TestCase):
 
     def test_client_loyalty_offer_defers_service_until_slot_is_checked(self):
         ws = _load_webhook_server()
+        ws._may_offer_in_app = lambda uid, channel="app": True
         mem = sys.modules["memory"]
         db = sys.modules["database"]
         db.get_client = lambda _chat_id: {
@@ -964,6 +1019,7 @@ class ChatRoutingTests(unittest.TestCase):
 
     def test_repeat_booking_offer_is_grounded_and_deduplicated(self):
         ws = _load_webhook_server()
+        ws._may_offer_in_app = lambda uid, channel="app": True
         mem = sys.modules["memory"]
         db = sys.modules["database"]
         db.get_client = lambda _chat_id: {"id": 25, "phone": "+79990000000"}
@@ -990,6 +1046,7 @@ class ChatRoutingTests(unittest.TestCase):
 
     def test_repeat_booking_offer_is_suppressed_for_upcoming_visit(self):
         ws = _load_webhook_server()
+        ws._may_offer_in_app = lambda uid, channel="app": True
         mem = sys.modules["memory"]
         db = sys.modules["database"]
         db.get_client = lambda _chat_id: {"id": 25, "phone": "+79990000000"}
@@ -1014,12 +1071,14 @@ class ChatRoutingTests(unittest.TestCase):
 
     def test_marketing_broadcast_is_mirrored_into_client_chat(self):
         ws = _load_webhook_server()
+        ws._may_offer_in_app = lambda uid, channel="app": True
         mem = sys.modules["memory"]
         db = sys.modules["database"]
         db.list_telegram_clients = lambda: [
             {"id": 1, "name": "Стас", "telegram_chat_id": 948205934},
         ]
-        db.has_marketing_consent = lambda _cid: True
+        db.may_promote = lambda cid: True
+        db.get_client = lambda chat: {"id":1}
         db.get_notify_prefs = lambda _cid: {}
         db.has_saved_notify_prefs = lambda _cid: False
         db.marketing_sent_within = lambda _cid, _days: False
@@ -1043,6 +1102,52 @@ class ChatRoutingTests(unittest.TestCase):
         self.assertEqual(history[0]["role"], "assistant")
         self.assertIn("Привет, Стас! Новая акция.", history[0]["content"])
 
+    def test_app_offers_need_consent_even_if_telegram_is_allowed(self):
+        ws = _load_webhook_server()
+        db = sys.modules["database"]
+        mem = sys.modules["memory"]
+        db.list_telegram_clients = lambda: [{"id": 1, "name": "QA", "telegram_chat_id": 948205934}]
+        db.may_promote = lambda cid: True
+        db.get_client = lambda chat: {"id":1}
+        db.get_notify_prefs = lambda cid: {}
+        db.has_saved_notify_prefs = lambda cid: False
+        db.set_marketing_last_sent = lambda cid: None
+        ws._may_offer_in_app = lambda uid, channel="app": False
+        ws.WEBPUSH_VAPID_PRIVATE_KEY = "fixture"
+        ws._list_master_push_subscriptions_sqlite = lambda *_: self.fail("Push queried without consent")
+        class FakeBot:
+            async def send_message(self, *args, **kwargs):
+                return True
+        fake = FakeBot()
+        ws.install_staff_telegram_chat_mirror(fake)
+        asyncio.run(ws.broadcast_send_to_base(fake, "Тест"))
+        for tag in ("marketing-broadcast", "promo-gift", "loyalty-care-1",
+                    "cycle-reminder-1", "sub-renew-1", "new-offer"):
+            self.assertEqual(asyncio.run(ws._send_client_push(
+                948205934, "Тест", "Акция", tag=tag, persist_in_chat=True)), 0)
+        self.assertFalse(mem.load_conversations().get("pwa:client:948205934"))
+        self.assertFalse(mem.load_conversations().get("pwa:staff:948205934"))
+        self.assertFalse(ws._ensure_client_loyalty_chat_offer(948205934))
+        self.assertFalse(ws._ensure_client_repeat_booking_offer(948205934))
+        ws.WEBPUSH_VAPID_PRIVATE_KEY = ""
+        asyncio.run(ws._send_client_push(948205934, "Сервис", "Визит", tag="appointment-reminder-1",
+                                        persist_in_chat=True))
+        self.assertEqual(len(mem.load_conversations()["pwa:client:948205934"]), 1)
+
+    def test_advertising_push_rechecks_channel_after_chat(self):
+        ws = _load_webhook_server()
+        calls = []
+        def check(uid, channel="app"):
+            calls.append(channel)
+            return channel == "app"
+        ws._may_offer_in_app = check
+        ws.WEBPUSH_VAPID_PRIVATE_KEY = "fixture"
+        ws._list_master_push_subscriptions_sqlite = lambda *_: self.fail("Push permission withdrawn")
+        count = asyncio.run(ws._send_client_push(948205934, "Тест", "Акция", tag="promo-gift",
+                                                persist_in_chat=True))
+        self.assertEqual(count, 0)
+        self.assertEqual(calls, ["app", "app_push"])
+
     def test_staff_surface_blocks_client_booking_intent(self):
         ws = _load_webhook_server()
 
@@ -1057,13 +1162,10 @@ class ChatRoutingTests(unittest.TestCase):
         self.assertIsNone(ws._staff_booking_scope_reply("Сколько у меня записей сегодня?"))
         self.assertIsNone(ws._staff_booking_scope_reply("Кто ко мне придёт завтра?"))
 
-    def test_booking_start_always_asks_for_service_first(self):
+    def test_booking_intent_never_short_circuits_a_specific_request(self):
         ws = _load_webhook_server()
-
-        reply, action = ws._client_chat_shortcut("Записаться")
-
-        self.assertEqual(reply, "Конечно. На какую услугу вас записать?")
-        self.assertIsNone(action)
+        self.assertIsNone(ws._client_chat_shortcut("Записаться"))
+        self.assertIsNone(ws._client_chat_shortcut("Хочу записаться к Стасу на бороду завтра после 18"))
 
     def test_client_ai_error_keeps_booking_available(self):
         ws = _load_webhook_server()
@@ -1193,6 +1295,55 @@ class ChatRoutingTests(unittest.TestCase):
             "запиши к тому же мастеру",
         ):
             self.assertRegex(phrase, ws._USUAL_MASTER_INTENT_RE)
+
+    def test_owner_month_over_month_clients_and_gross_profit_comparison(self):
+        ws = _load_webhook_server()
+        fake_analytics = types.ModuleType("analytics")
+        fake_analytics.resolve_period = lambda period, date_from=None, date_to=None: (
+            "2026-12-01",
+            "2026-12-13",
+            "этот месяц",
+        )
+        fake_analytics.business_pulse = lambda frm, to, period, label, include_top=False: {
+            "current": {
+                "source_status": {"transactions": "ok", "records": "ok"},
+                "unique_clients": 140,
+                "visits": 148,
+                "total_gross": 350000,
+                "salary_total": 150000,
+            },
+            "previous": {
+                "source_status": {"transactions": "ok", "records": "ok"},
+                "unique_clients": 160,
+                "visits": 168,
+                "total_gross": 400000,
+                "salary_total": 170000,
+            },
+            "previous_period": {"from": "2026-11-01", "to": "2026-11-13"},
+            "previous_full_period": {"from": "2026-11-01", "to": "2026-11-30"},
+            "previous_full": {
+                "unique_clients": 340,
+                "visits": 365,
+                "total_gross": 880000,
+                "salary_total": 380000,
+            },
+        }
+        sys.modules["analytics"] = fake_analytics
+
+        reply = ws._staff_financial_analytics_reply(
+            948205934,
+            "Маюш насколько мы отстаем от прошлого месяца по количеству клиентов и валовой прибыли",
+            mode="staff",
+        )
+
+        self.assertIsNotNone(reply)
+        self.assertIn("Сравнение с прошлым месяцем за те же дни", reply)
+        self.assertIn("140 чел. против 160 чел.", reply)
+        self.assertIn("отстаём на 20 чел.", reply)
+        self.assertIn("Маржа после ЗП мастеров: 200 000 ₽", reply)
+        self.assertIn("230 000 ₽", reply)
+        self.assertIn("отстаём на 30 000 ₽", reply)
+        self.assertIn("До полного итога всего прошлого месяца", reply)
 
 
 if __name__ == "__main__":

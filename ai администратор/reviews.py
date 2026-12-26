@@ -129,7 +129,7 @@ async def send_pending_review_requests(app: Application) -> dict:
             continue
 
         # 152-ФЗ: только клиенты с маркетинговым согласием.
-        if not database.has_marketing_consent(client_id):
+        if not database.may_promote(client_id):
             database.mark_review_request_failed(req["id"], reason="no_marketing_consent")
             skipped += 1
             continue

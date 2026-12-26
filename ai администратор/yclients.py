@@ -1,8 +1,14 @@
 import json
 import os
+import re
 import time
 import logging
+from threading import Lock
 import requests
+try:
+    from requests.adapters import HTTPAdapter
+except Exception:
+    HTTPAdapter = None
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from config import YCLIENTS_BASE_URL, YCLIENTS_PARTNER_TOKEN, YCLIENTS_USER_TOKEN, YCLIENTS_COMPANY_ID, YCLIENTS_CASH_ACCOUNT_ID, YCLIENTS_CASHLESS_ACCOUNT_ID, ACTIVE_MASTER_IDS
@@ -150,6 +156,8 @@ CACHE_TTL = 1800  # 30 минут
 # Отдельный короткий кэш для графика мастеров (меняется реже минут, но чаще,
 # чем общий справочник; и сюда НЕ кладём ошибки — иначе сбой залипнет на TTL).
 _sched_cache: dict = {}
+_sched_versions: dict = {}
+_sched_lock = Lock()
 SCHED_TTL = 300  # 5 минут
 
 # Короткий кэш записей мастера на конкретный день: нужен для защитной сверки
@@ -158,14 +166,23 @@ _day_records_cache: dict = {}
 DAY_RECORDS_TTL = 60  # 1 минута
 
 
+def _catalogue_hit(key):
+    """An empty confirmed list is valid. None means a fresh request is needed."""
+    entry = _cache.get(key)
+    if entry and time.time() - entry[1] < CACHE_TTL:
+        return entry[0]
+    return None
+
+
 def _cached(key: str, fn, *args, **kwargs):
-    """Возвращает данные из кэша или запрашивает заново."""
-    if key in _cache:
-        data, ts = _cache[key]
-        if time.time() - ts < CACHE_TTL:
-            return data
+    data = _catalogue_hit(key)
+    if data is not None:
+        return data
     result = fn(*args, **kwargs)
-    _cache[key] = (result, time.time())
+    # Both catalogues return an error row on a failed request. A short
+    # outage must not poison subsequent prompts or appointment checks.
+    if isinstance(result, list) and all(isinstance(r, dict) and "error" not in r for r in result):
+        _cache[key] = (result, time.time())
     return result
 
 
@@ -211,28 +228,47 @@ class YClientsAPI:
             "Accept": "application/vnd.yclients.v2+json",
             "Content-Type": "application/json",
         }
+        if hasattr(requests, "Session"):
+            self._session = requests.Session()
+            if HTTPAdapter is not None:
+                adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+                self._session.mount("https://", adapter)
+                self._session.mount("http://", adapter)
+            self._session.headers.update(self.headers)
+        else:
+            self._session = requests
 
     def _get(self, endpoint: str, params: dict = None) -> dict:
         url = f"{self.base_url}/{endpoint}"
-        resp = requests.get(url, headers=self.headers, params=params, timeout=10)
-        resp.raise_for_status()
-        return resp.json()
+        for attempt in range(3):
+            try:
+                resp = self._session.get(url, headers=self.headers, params=params, timeout=10)
+                if resp.status_code in (502, 503, 504) and attempt < 2:
+                    time.sleep(0.35 if attempt == 0 else 0.8)
+                    continue
+                resp.raise_for_status()
+                return resp.json()
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+                if attempt >= 2:
+                    raise
+                logger.warning("YClients GET retry %s/%s for %s: %s", attempt + 1, 2, endpoint, exc)
+                time.sleep(0.35 if attempt == 0 else 0.8)
 
-    def _post(self, endpoint: str, data: dict) -> dict:
+    def _post(self, endpoint: str, data: dict, timeout: float = 10) -> dict:
         url = f"{self.base_url}/{endpoint}"
-        resp = requests.post(url, headers=self.headers, json=data, timeout=10)
+        resp = self._session.post(url, headers=self.headers, json=data, timeout=timeout)
         resp.raise_for_status()
         return resp.json()
 
     def _put(self, endpoint: str, data: dict) -> dict:
         url = f"{self.base_url}/{endpoint}"
-        resp = requests.put(url, headers=self.headers, json=data, timeout=10)
+        resp = self._session.put(url, headers=self.headers, json=data, timeout=10)
         resp.raise_for_status()
         return resp.json()
 
     def _delete(self, endpoint: str) -> dict:
         url = f"{self.base_url}/{endpoint}"
-        resp = requests.delete(url, headers=self.headers, timeout=10)
+        resp = self._session.delete(url, headers=self.headers, timeout=10)
         resp.raise_for_status()
         # 204 No Content — успех без тела ответа
         if resp.status_code == 204 or not resp.text.strip():
@@ -243,18 +279,29 @@ class YClientsAPI:
 
     def get_masters(self) -> list[dict]:
         """Возвращает список мастеров компании (с кэшем 30 мин)."""
-        return _cached("masters", self._fetch_masters)
+        return _cached(f"{self.company_id}:masters", self._fetch_masters)
+
+    def cached_master_names(self):
+        """Public names available for chat redaction without a CRM request."""
+        rows = _catalogue_hit(f"{self.company_id}:masters")
+        return [r["name"] for r in rows or () if str(r.get("name") or "").strip()]
 
     def _fetch_masters(self) -> list[dict]:
         try:
             data = self._get(f"company/{self.company_id}/staff")
+            if data.get("success") is False or data.get("error") or not isinstance(data.get("data"), list):
+                return [{"error": "masters_unavailable"}]
             masters = []
-            for m in data.get("data", []):
+            for m in data["data"]:
                 if m["id"] in ACTIVE_MASTER_IDS:
+                    if not str(m.get("name") or "").strip():
+                        return [{"error": "masters_unavailable"}]
+                    raw_spec = str(m.get("specialization") or "").strip()
+                    norm_spec = "Мужской мастер" if (not raw_spec or re.search(r"(?i)барбер|мастер", raw_spec)) else raw_spec
                     masters.append({
                         "id": m["id"],
                         "name": m.get("name", ""),
-                        "specialization": m.get("specialization", ""),
+                        "specialization": norm_spec,
                         # аватар мастера из YClients (полный URL CDN). Пустой default
                         # отсекаем, чтобы в журнале не показывать generic-силуэт.
                         "avatar": _clean_avatar(m.get("avatar_big") or m.get("avatar") or ""),
@@ -266,25 +313,38 @@ class YClientsAPI:
     # ─── Реальный график работы (из YClients) ──────────────────────────────
 
     def get_staff_schedule(
-        self, staff_id: int, date_from: str, date_to: str
+        self, staff_id: int, date_from: str, date_to: str, *, fresh: bool = False
     ) -> list[dict]:
         """
         Реальный график мастера из YClients (учёт отпусков, замен, изменений).
         Эндпоинт: schedule/{company}/{staff}/{from}/{to}.
         Возвращает [{date, is_working, slots:[{from,to}]}, ...].
         Успешный ответ кэшируется на SCHED_TTL; ошибки НЕ кэшируются.
+        fresh=True повторно проверяет график на сервере перед отправкой напоминания.
         """
-        key = "sched:%s:%s:%s" % (staff_id, date_from, date_to)
+        staff = (self.company_id, int(staff_id))
+        key = (staff, str(date_from), str(date_to))
         now = time.time()
-        hit = _sched_cache.get(key)
-        if hit and now - hit[1] < SCHED_TTL:
-            return hit[0]
+        with _sched_lock:
+            version = _sched_versions.get(staff, 0)
+            hit = _sched_cache.get(key)
+            if not fresh and hit and now - hit[1] < SCHED_TTL:
+                return hit[0]
         try:
             data = self._get(
                 f"schedule/{self.company_id}/{staff_id}/{date_from}/{date_to}"
             )
-            rows = data.get("data", []) or []
-            _sched_cache[key] = (rows, now)   # кэшируем только успешный ответ
+            if data.get("success") is False or not isinstance(data.get("data"), list):
+                return [{"error": "schedule_unavailable"}]
+            rows = data["data"]
+            with _sched_lock:
+                # A request started before a concurrent edit must not restore the old week.
+                current = _sched_cache.get(key)
+                if _sched_versions.get(staff, 0) != version or (current and current[1] > now):
+                    if fresh:
+                        return [{"error": "schedule_changed"}]
+                else:
+                    _sched_cache[key] = (rows, now)
             return rows
         except Exception as e:
             return [{"error": str(e)}]   # ошибку наверх, но в кэш НЕ кладём
@@ -328,10 +388,13 @@ class YClientsAPI:
         return result
 
     def _clear_staff_day_caches(self, staff_id: int, date_str: str) -> None:
-        staff_marker = f":{int(staff_id)}:"
-        for key in list(_sched_cache):
-            if staff_marker in key and date_str in key:
-                _sched_cache.pop(key, None)
+        staff = (self.company_id, int(staff_id))
+        with _sched_lock:
+            _sched_versions[staff] = _sched_versions.get(staff, 0) + 1
+            for key in list(_sched_cache):
+                owner, first, last = key
+                if owner == staff and first <= date_str <= last:
+                    _sched_cache.pop(key, None)
         _day_records_cache.pop(
             f"day_records:{self.company_id}:{int(staff_id)}:{date_str}", None
         )
@@ -432,9 +495,8 @@ class YClientsAPI:
         if action not in {"close_day", "set_hours", "set_break"}:
             return {"success": False, "error": "invalid_action", "message": "Неизвестное изменение графика."}
 
-        if apply:
-            # Confirmation may arrive minutes after the preview; re-read live state.
-            self._clear_staff_day_caches(int(staff_id), date_str)
+        # Preview and save must both use current hours and breaks from YClients.
+        self._clear_staff_day_caches(int(staff_id), date_str)
         current_rows = self.get_staff_schedule(int(staff_id), date_str, date_str)
         if current_rows and isinstance(current_rows[0], dict) and current_rows[0].get("error"):
             return {
@@ -449,6 +511,12 @@ class YClientsAPI:
             ),
             {},
         )
+        if current_rows and not current:
+            return {
+                "success": False,
+                "error": "schedule_unavailable",
+                "message": "YCLIENTS не вернул график на выбранную дату. График не изменён.",
+            }
         try:
             current_slots = self._normalise_schedule_slots(current.get("slots") or [])
             if action == "close_day":
@@ -464,17 +532,23 @@ class YClientsAPI:
                 new_end = self._schedule_time_minutes(work_end)
                 if new_start >= new_end:
                     raise ValueError("Начало смены должно быть раньше окончания.")
-                # Preserve existing breaks while changing the outside bounds.
+                # Build from the requested bounds, subtracting only actual breaks.
+                # Intersecting with the old work intervals prevents extending a shift.
                 proposed_slots = []
-                for slot in current_slots:
-                    start = max(new_start, self._schedule_time_minutes(slot["from"]))
-                    end = min(new_end, self._schedule_time_minutes(slot["to"]))
-                    if start < end:
-                        proposed_slots.append(
-                            {"from": f"{start // 60:02d}:{start % 60:02d}", "to": f"{end // 60:02d}:{end % 60:02d}"}
+                cursor = work_start
+                for left, right in zip(current_slots, current_slots[1:]):
+                    gap_start = self._schedule_time_minutes(left["to"])
+                    gap_end = self._schedule_time_minutes(right["from"])
+                    if gap_end <= new_start or gap_start >= new_end:
+                        continue
+                    if gap_start <= new_start or new_end <= gap_end:
+                        raise ValueError(
+                            f"Граница смены попадает на перерыв {left['to']}–{right['from']}. "
+                            "Выберите время вне перерыва."
                         )
-                if not proposed_slots:
-                    proposed_slots = [{"from": work_start, "to": work_end}]
+                    proposed_slots.append({"from": cursor, "to": left["to"]})
+                    cursor = right["from"]
+                proposed_slots.append({"from": cursor, "to": work_end})
             else:
                 if not break_start or not break_end:
                     return {
@@ -597,11 +671,12 @@ class YClientsAPI:
         try:
             response = self._put(f"company/{self.company_id}/staff/schedule", payload)
         except Exception as exc:
+            self._clear_staff_day_caches(int(staff_id), date_str)
             logger.warning("schedule update failed for staff %s on %s: %s", staff_id, date_str, exc)
             return {
                 "success": False,
                 "error": "schedule_update_failed",
-                "message": "YClients не принял изменение графика.",
+                "message": "Не удалось подтвердить сохранение в YCLIENTS. Обновите график перед повторной попыткой.",
             }
         if not isinstance(response, dict) or response.get("success") is False:
             return {
@@ -610,24 +685,45 @@ class YClientsAPI:
                 "message": "YClients не подтвердил изменение графика.",
             }
 
-        self._clear_staff_day_caches(int(staff_id), date_str)
-        verified_rows = self.get_staff_schedule(int(staff_id), date_str, date_str)
-        verified = next(
-            (
-                row for row in (verified_rows or [])
+        # YClients can briefly return the previous schedule after a successful PUT.
+        # Retry only the read, never the mutation.
+        for delay in (0, 0.3):
+            if delay:
+                time.sleep(delay)
+            self._clear_staff_day_caches(int(staff_id), date_str)
+            rows = self.get_staff_schedule(int(staff_id), date_str, date_str)
+            if any(isinstance(row, dict) and row.get("error") for row in rows):
+                break
+            verified = next((
+                row for row in rows
                 if isinstance(row, dict) and str(row.get("date") or "")[:10] == date_str
-            ),
-            {},
-        )
-        verified_slots = self._normalise_schedule_slots(verified.get("slots") or [])
+            ), None)
+            if verified is None or ("slots" not in verified and "is_working" not in verified):
+                continue
+            try:
+                actual = self._normalise_schedule_slots(verified.get("slots") or [])
+            except ValueError:
+                continue
+            working = verified.get("is_working", bool(actual))
+            if actual == proposed_slots and working in ((True, "1") if proposed_slots else (False, "0")):
+                return {
+                    "success": True,
+                    "status": "applied",
+                    "staff_id": int(staff_id),
+                    "date": date_str,
+                    "is_working": bool(actual),
+                    "slots": actual,
+                    "verified": True,
+                }
+        self._clear_staff_day_caches(int(staff_id), date_str)
         return {
-            "success": True,
-            "status": "applied",
+            "success": False,
+            "status": "unconfirmed",
+            "verified": False,
+            "error": "schedule_update_failed",
+            "message": "YCLIENTS пока не подтвердил новый график. Обновите график перед повторным сохранением.",
             "staff_id": int(staff_id),
             "date": date_str,
-            "is_working": bool(proposed_slots),
-            "slots": proposed_slots,
-            "verified": verified_slots == proposed_slots,
         }
 
     def who_works_on(self, date_str: str) -> dict:
@@ -773,23 +869,34 @@ class YClientsAPI:
 
     def get_services(self, staff_id: int = None) -> list[dict]:
         """Возвращает услуги мастера с ценами (с кэшем 30 мин)."""
-        key = f"services_{staff_id or 'all'}"
+        key = f"{self.company_id}:services_{staff_id or 'all'}"
         return _cached(key, self._fetch_services, staff_id)
 
     def _fetch_services(self, staff_id: int = None) -> list[dict]:
         try:
             params = {"staff_id": staff_id} if staff_id else {}
             data = self._get(f"book_services/{self.company_id}", params=params)
+            rows = (data.get("data") or {}).get("services")
+            if data.get("success") is False or data.get("error") or not isinstance(rows, list):
+                return [{"error": "services_unavailable"}]
             services = []
-            for s in data.get("data", {}).get("services", []):
+            for s in rows:
+                if not str(s.get("title") or "").strip():
+                    return [{"error": "services_unavailable"}]
+                dur = s.get("duration") or s.get("seance_length")
+                if not dur and isinstance(s.get("staff"), list):
+                    for st in s["staff"]:
+                        if isinstance(st, dict) and st.get("seance_length"):
+                            dur = st["seance_length"]
+                            break
                 services.append({
                     "id": s["id"],
                     "title": s.get("title", ""),
                     "price_min": s.get("price_min", 0),
                     "price_max": s.get("price_max", 0),
-                    # Реальная длительность в секундах лежит в seance_length
-                    # (поле duration у YClients часто пустое)
-                    "duration": s.get("duration") or s.get("seance_length", 0),
+                    # Реальная длительность в секундах лежит в seance_length или staff[*].seance_length
+                    # (поле duration у YClients без staff_id часто None)
+                    "duration": int(dur or 0),
                     "comment": s.get("comment", ""),
                 })
             return services
@@ -1532,6 +1639,134 @@ class YClientsAPI:
         except Exception as e:
             return {"success": False, "error": str(e)}
 
+    # ─── Атмосфера визита в комментарии записи (неразрушающий PUT) ──────────
+
+    _ATMOSPHERE_TAG_RE = re.compile(
+        r"\s*\[Атмосфера:\s*(в тишине|открыт к беседе|по настроению)\]\s*",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def parse_atmosphere_from_comment(cls, comment: str) -> str:
+        m = cls._ATMOSPHERE_TAG_RE.search(str(comment or ""))
+        if not m:
+            return ""
+        raw = m.group(1).strip().lower()
+        if raw == "в тишине":
+            return "quiet"
+        if raw == "открыт к беседе":
+            return "talk"
+        if raw == "по настроению":
+            return "normal"
+        return ""
+
+    @classmethod
+    def apply_atmosphere_to_comment(cls, comment: str, atmosphere: str) -> str:
+        stripped = cls._ATMOSPHERE_TAG_RE.sub(" ", str(comment or ""))
+        base = re.sub(r"[ \t]{2,}", " ", stripped).strip()
+        mood = str(atmosphere or "").strip().lower()
+        tag = ""
+        if mood == "quiet":
+            tag = "[Атмосфера: в тишине]"
+        elif mood == "talk":
+            tag = "[Атмосфера: открыт к беседе]"
+        if tag and base:
+            return f"{tag} {base}"
+        return tag or base
+
+    def set_record_atmosphere(self, record_id: int, atmosphere: str) -> dict:
+        """
+        Неразрушающе обновляет метку `[Атмосфера: ...]` в комментарии записи YClients,
+        сохраняя мастера, время, клиента, все услуги, их cost/first_cost/discount и
+        исходный человеческий комментарий.
+        """
+        mood = str(atmosphere or "").strip().lower()
+        if mood not in ("normal", "quiet", "talk"):
+            return {"success": False, "error": "Некорректный выбор атмосферы"}
+        try:
+            data = self._get(f"record/{self.company_id}/{record_id}")
+            rec = (data or {}).get("data") or {}
+            if not rec:
+                return {"success": False, "error": "Запись не найдена"}
+
+            cur_comment = str(rec.get("comment") or "")
+            new_comment = self.apply_atmosphere_to_comment(cur_comment, mood)
+            if new_comment == cur_comment.strip():
+                return {
+                    "success": True,
+                    "record_id": int(record_id),
+                    "atmosphere": mood,
+                    "comment": new_comment,
+                    "noop": True,
+                }
+
+            client = rec.get("client") or {}
+            staff = rec.get("staff") or {}
+            final_staff_id = rec.get("staff_id") or staff.get("id")
+            raw_services = [
+                s for s in (rec.get("services") or [])
+                if isinstance(s, dict) and s.get("id") is not None
+            ]
+
+            def _preserve_service_entry(src: dict) -> dict:
+                entry = {
+                    "id": src.get("id"),
+                    "amount": src.get("amount") if src.get("amount") is not None else 1,
+                }
+                for key in ("title", "cost", "first_cost", "discount", "cost_to_pay", "manual_cost"):
+                    if key in src and src.get(key) is not None:
+                        entry[key] = src.get(key)
+                if "cost" not in entry and src.get("price_min") is not None:
+                    entry["cost"] = src.get("price_min")
+                if "first_cost" not in entry and "cost" in entry:
+                    entry["first_cost"] = entry["cost"]
+                return entry
+
+            client_payload = {
+                "id": client.get("id"),
+                "phone": client.get("phone", ""),
+                "name": client.get("name", ""),
+            }
+            for c_key in ("surname", "patronymic", "email"):
+                if client.get(c_key):
+                    client_payload[c_key] = client.get(c_key)
+
+            payload = {
+                "staff_id": final_staff_id,
+                "datetime": rec.get("datetime", ""),
+                "seance_length": rec.get("seance_length") or rec.get("length") or 3600,
+                "save_if_busy": True,
+                "send_sms": False,
+                "client": client_payload,
+                "services": [_preserve_service_entry(s) for s in raw_services],
+                "attendance": rec.get("attendance", 0),
+                "comment": new_comment,
+            }
+            for opt_key in ("notify_by_sms", "custom_color", "api_id", "activity_id"):
+                if rec.get(opt_key) is not None:
+                    payload[opt_key] = rec.get(opt_key)
+
+            upd = self._put(f"record/{self.company_id}/{record_id}", payload)
+            if (upd or {}).get("success") or (upd or {}).get("data"):
+                dt_raw = str(rec.get("datetime") or rec.get("date") or "")[:10]
+                if final_staff_id and len(dt_raw) == 10:
+                    try:
+                        self._clear_staff_day_caches(int(final_staff_id), dt_raw)
+                    except Exception:
+                        pass
+                return {
+                    "success": True,
+                    "record_id": int(record_id),
+                    "atmosphere": mood,
+                    "comment": new_comment,
+                }
+            return {
+                "success": False,
+                "error": ((upd or {}).get("meta") or {}).get("message") or "PUT отклонён",
+            }
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
     # ─── Отмена записи ──────────────────────────────────────────────────────
 
     def cancel_booking(self, record_id: int) -> dict:
@@ -1621,6 +1856,9 @@ class YClientsAPI:
         want = _digits10(phone)
         if len(want) < 10:
             return []
+        down_until = getattr(self, "_clients_search_down_until", 0.0)
+        if down_until and time.monotonic() < down_until:
+            return []
         queries = [want]
         q7 = "7" + want
         if q7 not in queries:
@@ -1630,6 +1868,7 @@ class YClientsAPI:
             queries.append(raw_q)
 
         by_id: dict[int, dict] = {}
+        timed_out = False
         for q_str in queries:
             try:
                 data = self._post(
@@ -1647,7 +1886,13 @@ class YClientsAPI:
                         "page": 1,
                         "page_size": max(8, min(int(limit or 20), 25)),
                     },
+                    timeout=4.5,
                 )
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                print(f"YClients find_all_clients_by_phone({q_str[-4:]}) timeout: {e}")
+                self._clients_search_down_until = time.monotonic() + 25.0
+                timed_out = True
+                break
             except Exception as e:
                 print(f"YClients find_all_clients_by_phone({q_str[-4:]}) error: {e}")
                 continue
@@ -1671,7 +1916,7 @@ class YClientsAPI:
             if by_id:
                 break
 
-        if not by_id:
+        if not by_id and not timed_out:
             for row in self.search_clients(phone, limit=max(8, min(int(limit or 20), 20))) or []:
                 if _digits10(row.get("phone") or "") == want and row.get("id"):
                     cid = int(row["id"])
@@ -1856,6 +2101,9 @@ class YClientsAPI:
         Каждая операция: amount, sold_item_type (service/goods_transaction/
         loyalty_abonement/loyalty_certificate), expense.title, account, record_id…
         """
+        if raise_on_error:
+            from verified_ledger import transactions
+            return transactions(self,start_date,end_date,max_pages)
         out = []
         seen = set()
         page = 1

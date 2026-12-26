@@ -45,6 +45,22 @@ class AIBillingTests(unittest.TestCase):
 
         self.assertEqual(cost, 60.0)
 
+    def test_helium_cached_prompt_and_thinking_tokens(self):
+        billing = _load_ai_billing()
+        logged = {}
+        billing.database.log_ai_usage = lambda **kwargs: logged.update(kwargs)
+        billing.log_openai_usage("maya_dialogue", "gemini-helium", {"usage": {
+            "prompt_tokens": 1_000_000,
+            "prompt_tokens_details": {"cached_tokens": 800_000},
+            "completion_tokens": 10_000,
+            "completion_tokens_details": {"reasoning_tokens": 6_000},
+        }})
+        self.assertEqual(logged["model"], "gemini-helium")
+        self.assertEqual(logged["input_tokens"], 200_000)
+        self.assertEqual(logged["cache_read_tokens"], 800_000)
+        self.assertEqual(logged["output_tokens"], 10_000)
+        self.assertEqual(logged["cost_usd"], 0.435)
+
     def test_deepseek_v4_prices_and_cache_counters(self):
         ai_billing = _load_ai_billing()
         logged = {}

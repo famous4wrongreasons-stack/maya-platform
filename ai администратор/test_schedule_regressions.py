@@ -197,6 +197,169 @@ class ScheduleRegressionTests(unittest.TestCase):
 
         self.assertEqual([slot["time"] for slot in got], ["14:00"])
 
+    def test_shift_round_trip_first_write_updates_day_and_week(self):
+        yc = _load_yclients_module()
+        api = yc.YClientsAPI()
+        day = "2099-07-15"
+        week = ("2099-07-13", "2099-07-19")
+        hours = [{"from": "10:00", "to": "21:00"}]
+        writes = []
+
+        def fetch(endpoint, params=None):
+            return {"success": True, "data": [
+                {"date": day, "is_working": True, "slots": hours.copy()},
+            ]}
+
+        def save(endpoint, payload):
+            writes.append(payload)
+            hours[:] = payload["schedules_to_set"][0]["slots"]
+            return {"success": True}
+
+        api._get = fetch
+        api._put = save
+        api._records_for_schedule_change = lambda *_: []
+        api.get_staff_schedule(7, *week)
+        for start, end in [("10:30", "21:00"), ("10:00", "21:00"), ("11:00", "20:00"), ("10:00", "21:00"), ("09:30", "21:30")]:
+            expected = [{"from": start, "to": end}]
+            preview = api.change_staff_day_schedule(7, day, "set_hours", start, end)
+            self.assertEqual(preview["proposed_slots"], expected)
+            result = api.change_staff_day_schedule(7, day, "set_hours", start, end, apply=True)
+            self.assertTrue(result["verified"])
+            self.assertEqual(hours, expected)
+            self.assertEqual(api.get_staff_schedule(7, day, day)[0]["slots"], expected)
+            self.assertEqual(api.get_staff_schedule(7, *week)[0]["slots"], expected)
+        self.assertEqual(len(writes), 5)
+
+    def test_shift_expands_outer_hours_and_keeps_internal_breaks(self):
+        api = _load_yclients_module().YClientsAPI()
+        day = "2099-07-15"
+        slots = [{"from": "11:00", "to": "13:00"}, {"from": "14:00", "to": "16:00"},
+                 {"from": "16:30", "to": "19:00"}]
+        api.get_staff_schedule = lambda *_: [{"date": day, "slots": slots}]
+        api._records_for_schedule_change = lambda *_: []
+        def preview(start, end):
+            return api.change_staff_day_schedule(7, day, "set_hours", start, end)
+        self.assertEqual(preview("10:00", "21:00")["proposed_slots"], [
+            {"from": "10:00", "to": "13:00"}, slots[1], {"from": "16:30", "to": "21:00"}])
+        self.assertEqual(preview("14:00", "16:00")["proposed_slots"], [slots[1]])
+        for start, end in [("13:20", "18:00"), ("12:00", "16:30"), ("13:00", "14:00")]:
+            self.assertFalse(preview(start, end)["success"])
+        self.assertEqual(slots[0]["from"], "11:00")
+
+    def test_shift_cannot_cut_off_first_booking(self):
+        api = _load_yclients_module().YClientsAPI()
+        day = "2099-07-15"
+        api.get_staff_schedule = lambda *_: [{"date": day, "slots": [{"from": "10:00", "to": "21:00"}]}]
+        api._records_for_schedule_change = lambda *_: [
+            {"datetime": day + "T10:00:00+03:00", "length": 1800}]
+        writes = []
+        api._put = lambda *args: writes.append(args)
+        result = api.change_staff_day_schedule(7, day, "set_hours", "11:00", "21:00", apply=True)
+        self.assertEqual(result["error"], "existing_records_conflict")
+        self.assertEqual(writes, [])
+
+    def test_shift_confirmation_retries_only_the_read(self):
+        from unittest.mock import patch
+        yc = _load_yclients_module()
+        api = yc.YClientsAPI()
+        day = "2099-07-15"
+        old = [{"date": day, "is_working": 1, "slots": [{"from": "11:00", "to": "20:00"}]}]
+        new = [{"date": day, "is_working": 1, "slots": [{"from": "10:00", "to": "20:00"}]}]
+        api._records_for_schedule_change = lambda *_: []
+        writes = []
+        api._put = lambda *args: writes.append(args) or {"success": True}
+        with patch.object(yc.time, "sleep"):
+            for last, ok in [(new, True), (old, False), ([{"error": "offline"}], False)]:
+                reads = iter([old, old, last])
+                api.get_staff_schedule = lambda *_: next(reads)
+                result = api.change_staff_day_schedule(7, day, "set_hours", "10:00", "20:00", apply=True)
+                self.assertEqual(result["success"], ok)
+                self.assertEqual(result["verified"], ok)
+        self.assertEqual(len(writes), 3)
+
+    def test_failed_read_is_not_a_confirmed_day_off(self):
+        yc = _load_yclients_module()
+        api = yc.YClientsAPI()
+        day = "2099-07-15"
+        api._records_for_schedule_change = lambda *_: []
+        api._put = lambda *_: {"success": True}
+        rows = [[{"date": day, "slots": [{"from": "10:00", "to": "20:00"}]}]]
+        api.get_staff_schedule = lambda *_: rows.pop() if rows else [{"error": "offline"}]
+        result = api.change_staff_day_schedule(7, day, "close_day", apply=True)
+        self.assertFalse(result["success"])
+        self.assertFalse(result["verified"])
+
+    def test_fresh_schedule_sees_external_shift_change_and_updates_cache(self):
+        api = _load_yclients_module().YClientsAPI()
+        day = "2099-07-15"
+        start = "10:00"
+        calls = []
+
+        def fetch(endpoint, params=None):
+            calls.append(endpoint)
+            return {"success": True, "data": [{
+                "date": day, "is_working": True, "slots": [{"from": start, "to": "21:00"}],
+            }]}
+
+        api._get = fetch
+        original = api.get_staff_schedule(7, day, day)
+        self.assertEqual(original[0]["slots"][0]["from"], "10:00")
+        start = "11:00"  # Edit in YCLIENTS, without local cache invalidation.
+        self.assertEqual(api.get_staff_schedule(7, day, day), original)
+        refreshed = api.get_staff_schedule(7, day, day, fresh=True)
+        self.assertEqual(refreshed[0]["slots"][0]["from"], "11:00")
+        self.assertEqual(api.get_staff_schedule(7, day, day), refreshed)
+        self.assertEqual(len(calls), 2)
+
+    def test_fresh_schedule_failure_does_not_return_warm_cache(self):
+        api = _load_yclients_module().YClientsAPI()
+        day = "2099-07-15"
+        api._get = lambda *_: {"data": [{"date": day, "is_working": True,
+                                         "slots": [{"from": "10:00", "to": "21:00"}]}]}
+        self.assertTrue(api.get_staff_schedule(7, day, day)[0]["is_working"])
+
+        def offline(*args, **kwargs):
+            raise TimeoutError("offline")
+
+        api._get = offline
+        result = api.get_staff_schedule(7, day, day, fresh=True)
+        self.assertTrue(result[0].get("error"))
+        api._get = lambda *_: {"data": [{"date": day, "is_working": False, "slots": []}]}
+        self.assertFalse(api.get_staff_schedule(7, day, day, fresh=True)[0]["is_working"])
+
+    def test_fresh_schedule_rejects_concurrent_edit_without_caching_stale_rows(self):
+        api = _load_yclients_module().YClientsAPI()
+        day = "2099-07-15"
+        calls = []
+
+        def fetch(endpoint, params=None):
+            calls.append(endpoint)
+            if len(calls) == 1:
+                api._clear_staff_day_caches(7, day)
+            return {"data": [{"date": day, "revision": len(calls)}]}
+
+        api._get = fetch
+        self.assertTrue(api.get_staff_schedule(7, day, day, fresh=True)[0].get("error"))
+        self.assertEqual(api.get_staff_schedule(7, day, day)[0]["revision"], 2)
+        self.assertEqual(api.get_staff_schedule(7, day, day)[0]["revision"], 2)
+        self.assertEqual(len(calls), 2)
+
+    def test_stale_schedule_read_cannot_repopulate_week_after_save(self):
+        api = _load_yclients_module().YClientsAPI()
+        calls = []
+        def fetch(endpoint, params=None):
+            calls.append(endpoint)
+            if len(calls) == 1:
+                api._clear_staff_day_caches(7, "2099-07-15")
+            return {"data": [{"date": "2099-07-15", "revision": len(calls)}]}
+        api._get = fetch
+        args = (7, "2099-07-13", "2099-07-19")
+        api.get_staff_schedule(*args)
+        self.assertEqual(api.get_staff_schedule(*args)[0]["revision"], 2)
+        api._clear_staff_day_caches(8, "2099-07-15")
+        api._clear_staff_day_caches(7, "2099-07-20")
+        self.assertEqual(api.get_staff_schedule(*args)[0]["revision"], 2)
+
     def test_schedule_change_closes_day_with_new_yclients_endpoint(self):
         yclients = _load_yclients_module()
         api = yclients.YClientsAPI(company_id=1, user_token="user", partner_token="partner")

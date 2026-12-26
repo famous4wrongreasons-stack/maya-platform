@@ -2,7 +2,7 @@
 
 The collector reads low-frequency, public 2GIS pages for Stavropol. It stores
 only business-level aggregates: company name, public rating, review volume,
-advertised haircut price, promotion text and anonymised review themes. Review
+competitors' starting prices and promotions, and anonymised review themes. Review
 authors and profile data are never persisted. Owner-authorised Yandex Business
 snapshots are reduced to an allow-list of aggregate market, profile and campaign
 metrics before storage; visit-level rows are deliberately discarded.
@@ -34,6 +34,8 @@ _CITY_ALIAS = "stavropol"
 _CITY_NAME = "Ставрополь"
 _BARBERSHOP_RUBRIC = "110998"
 _SEARCH_QUERY = "барбершоп"
+# Keep the legacy fields for readers, but never quote the salon's listing as its tariff.
+_EMPTY_OWN_PRICES = {"own_haircut_price_rub": None, "price_position": None, "price_index_pct": None}
 _PUBLIC_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) "
@@ -488,13 +490,17 @@ def _get(url: str) -> str:
 
 def _merge_brands(companies: list[dict]) -> list[dict]:
     brands: dict[str, dict] = {}
+    own_id = _own_branch_id()
     for company in companies:
         key = str(company.get("organization_id") or company.get("branch_id") or "")
         if not key:
             continue
         current = brands.get(key)
-        if current is None:
+        # Never merge our listing's minimum into another branch of the same brand.
+        if current is None or (own_id and str(company.get("branch_id")) == own_id):
             brands[key] = dict(company)
+            continue
+        if own_id and str(current.get("branch_id")) == own_id:
             continue
         if _integer(company.get("reviews_count")) > _integer(current.get("reviews_count")):
             keep = dict(company)
@@ -588,10 +594,32 @@ def _position(own_value, market_value, tolerance: float) -> str:
     return "middle"
 
 
-def _build_snapshot(companies: list[dict], own: dict | None, review_rows: list[dict], *, total_found: int) -> dict:
-    own = own or {}
+def _own_profile(own: dict | None) -> dict:
+    # A promotion can also contain a quoted price.
+    return {**own, "haircut_price_from_rub": None, "promotion": ""} if own else {}
+
+
+def _competitors(rows: list[dict], own: dict) -> list[dict]:
     own_id = str(own.get("branch_id") or _own_branch_id())
-    competitors = [row for row in companies if str(row.get("branch_id") or "") != own_id]
+    org = str(own.get("organization_id") or "")
+    name = str(own.get("name") or getattr(config, "BARBERSHOP_NAME", "")).strip().casefold()
+    return [
+        row for row in rows if isinstance(row, dict)
+        and not (own_id and str(row.get("branch_id")) == own_id)
+        and not (org and str(row.get("organization_id")) == org)
+        and not (name and str(row.get("name") or "").strip().casefold() == name)
+    ]
+
+
+def _competitor_median(competitors: list[dict]) -> int | None:
+    prices = [_integer(row["haircut_price_from_rub"]) for row in competitors if row.get("haircut_price_from_rub")]
+    return _integer(median(prices)) if prices else None
+
+
+def _build_snapshot(companies: list[dict], own: dict | None, review_rows: list[dict], *, total_found: int) -> dict:
+    own = _own_profile(own)
+    own_id = str(own.get("branch_id") or _own_branch_id())
+    competitors = _competitors(companies, own)
     competitors.sort(key=lambda row: (
         -_integer(row.get("reviews_count")),
         -_num(row.get("rating")),
@@ -599,10 +627,9 @@ def _build_snapshot(companies: list[dict], own: dict | None, review_rows: list[d
     ))
     competitors = competitors[:30]
     ratings = [float(row["rating"]) for row in competitors if row.get("rating") is not None]
-    prices = [_integer(row.get("haircut_price_from_rub")) for row in competitors if row.get("haircut_price_from_rub")]
     volumes = [_integer(row.get("reviews_count")) for row in competitors if row.get("reviews_count")]
     market_rating = round(float(median(ratings)), 2) if ratings else None
-    market_price = _integer(median(prices)) if prices else None
+    market_price = _competitor_median(competitors)
     market_reviews = _integer(median(volumes)) if volumes else None
     review_analysis = reputation.analyze_reviews(review_rows)
     promoted = [row for row in competitors if row.get("promoted")]
@@ -614,14 +641,8 @@ def _build_snapshot(companies: list[dict], own: dict | None, review_rows: list[d
     ]
     market_photos = _integer(median(photo_counts)) if photo_counts else None
     market_profile_score = _integer(median(profile_scores)) if profile_scores else None
-    own_price = own.get("haircut_price_from_rub")
     own_rating = own.get("rating")
-    price_position = _position(own_price, market_price, 100)
     rating_position = _position(own_rating, market_rating, 0.05)
-    price_index_pct = (
-        round(float(own_price) * 100 / float(market_price))
-        if own_price and market_price else None
-    )
 
     tracked = ([own] if own else []) + competitors
     by_reviews = sorted(tracked, key=lambda row: (-_integer(row.get("reviews_count")), row.get("name") or ""))
@@ -676,34 +697,6 @@ def _build_snapshot(companies: list[dict], own: dict | None, review_rows: list[d
         })
 
     insights = []
-    if own_price and market_price:
-        if price_position == "above":
-            insights.append(
-                f"Стрижка от {_money(own_price)} — выше медианы рынка {_money(market_price)}. "
-                "Важно объяснять разницу качеством, сервисом и результатом."
-            )
-        elif price_position == "below":
-            insights.append(
-                f"Стрижка от {_money(own_price)} — ниже медианы рынка {_money(market_price)}. "
-                "Есть пространство проверить повышение цены без ухода в премиум-сегмент."
-            )
-        else:
-            insights.append(
-                f"Стрижка от {_money(own_price)} находится около рыночной медианы {_money(market_price)}."
-            )
-        recommend(
-            "price_position",
-            f"Индекс цены {price_index_pct}% к медиане отслеживаемого рынка.",
-            (
-                "Тестировать повышение цены только на части услуг и сравнить запись, чек и повторный визит."
-                if price_position == "below" else (
-                    "Подкреплять цену отзывами, результатом и сервисом, а не массовой скидкой."
-                    if price_position == "above" else
-                    "Сохранять базовую цену и искать рост в комплексах, допродажах и загрузке."
-                )
-            ),
-            "high",
-        )
     if own_rating is not None and market_rating is not None:
         if rating_position == "below":
             insights.append(
@@ -803,10 +796,8 @@ def _build_snapshot(companies: list[dict], own: dict | None, review_rows: list[d
             "negative_reviews_count": review_analysis.get("negative_count", 0),
             "own_rating": own_rating,
             "own_reviews_count": _integer(own.get("reviews_count")),
-            "own_haircut_price_rub": own_price,
-            "price_position": price_position,
+            **_EMPTY_OWN_PRICES,
             "rating_position": rating_position,
-            "price_index_pct": price_index_pct,
             "review_volume_rank": own_review_rank,
             "rating_rank": own_rating_rank,
             "public_search_rank": own_search_rank,
@@ -838,14 +829,85 @@ def _build_snapshot(companies: list[dict], own: dict | None, review_rows: list[d
         "limitations": [
             "Рыночный снимок использует общедоступную выдачу и карточки 2ГИС.",
             "Индекс видимости — прозрачная косвенная оценка, а не реальный трафик или доля рынка.",
-            "Публично доступна цена мужской стрижки «от»; полная корзина услуг требует дополнительного источника.",
+            "2ГИС показывает стартовые цены конкурентов. Цены своего салона проверяйте в YCLIENTS.",
             "Данные доли трафика Яндекс появятся только после разрешённого подключения кабинета владельца.",
         ],
     }
 
 
+def _without_own_price(snapshot: dict) -> dict:
+    """Read pre-existing 2GIS snapshots safely without rewriting the cache."""
+    if not snapshot:
+        return {}
+    result = dict(snapshot)
+    own = _own_profile(snapshot.get("own_business"))
+    if own:
+        result["own_business"] = own
+    summary = {**(snapshot.get("summary") or {}), **_EMPTY_OWN_PRICES}
+    result["summary"] = summary
+    for key in ("competitors", "leaders"):
+        if snapshot.get(key):
+            result[key] = _competitors(snapshot[key], own)
+            if key == "competitors" and len(result[key]) != len(snapshot[key]):
+                summary["competitors_scanned"] = len(result[key])
+                summary["market_median_haircut_price_rub"] = _competitor_median(result[key])
+    if snapshot.get("changes"):
+        changes = result["changes"] = dict(snapshot["changes"])
+        for key in ("price_changes", "promotion_changes"):
+            if changes.get(key):
+                changes[key] = _competitors(changes[key], own)
+    if snapshot.get("recommendations"):
+        result["recommendations"] = [
+            row for row in snapshot["recommendations"]
+            if isinstance(row, dict) and row.get("key") != "price_position"
+        ]
+    if snapshot.get("insights"):
+        result["insights"] = [
+            row for row in snapshot["insights"]
+            if not str(row).strip().casefold().startswith(("стрижка от", "индекс цены"))
+        ]
+    return result
+
+
+def _public_market(snapshot: dict) -> dict:
+    """Project the 2GIS feed onto comparable attributes, including pre-fix snapshots.
+
+    Listing minima remain in the private collector for tracking card changes only.
+    They are not a regular service tariff, even when aggregated across brands.
+    """
+    result = _without_own_price(snapshot)
+    if not result:
+        return {}
+    result["summary"]["market_median_haircut_price_rub"] = None
+    result["summary"]["comparable_haircut_prices"] = 0
+    # Price claims can also appear in ad copy. Keep promotion types and counts.
+    for key in ("leaders", "competitors"):
+        if key in result:
+            result[key] = [dict(row, haircut_price_from_rub=None, promotion="")
+                           for row in result[key] or [] if isinstance(row, dict)]
+    if result.get("changes"):
+        changes = result["changes"]
+        changes["price_changes"] = []
+        changes["promotion_changes"] = [
+            dict(row, promotion="") for row in changes.get("promotion_changes") or []
+        ]
+    if result.get("insights"):
+        result["insights"] = [str(row).split(" Например: ", 1)[0] for row in result["insights"]
+                              if "₽" not in str(row).split(" Например: ", 1)[0]]
+    coverage = dict(result.get("source_coverage") or {})
+    if coverage.get("2gis"):
+        source = dict(coverage["2gis"])
+        source["metrics"] = [k for k in source.get("metrics") or [] if k != "price_from"]
+        coverage["2gis"] = source
+        result["source_coverage"] = coverage
+    limit = "Цены «от» из 2ГИС исключены. Для сравнения нужны обычные тарифы на одинаковую услугу."
+    result["limitations"] = [row for row in result.get("limitations") or []
+                             if "стартовые цены" not in str(row) and row != limit] + [limit]
+    return result
+
+
 def _merge_yandex_business(snapshot: dict, yandex_snapshot: dict | None = None) -> dict:
-    result = dict(snapshot or {})
+    result = _public_market(snapshot)
     yandex = yandex_snapshot if yandex_snapshot is not None else _load_yandex_business_snapshot()
     if not isinstance(yandex, dict) or not yandex.get("observed_at"):
         return result
@@ -1046,7 +1108,7 @@ def _load_cached() -> dict:
     try:
         raw = database.get_setting(_SNAPSHOT_KEY)
         payload = json.loads(raw) if raw else {}
-        return payload if isinstance(payload, dict) else {}
+        return _without_own_price(payload) if isinstance(payload, dict) else {}
     except Exception:
         return {}
 
@@ -1055,12 +1117,13 @@ def _load_history() -> list[dict]:
     try:
         raw = database.get_setting(_HISTORY_KEY)
         rows = json.loads(raw) if raw else []
-        return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+        return [_without_own_price(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
     except Exception:
         return []
 
 
 def _compact_history_point(snapshot: dict) -> dict:
+    snapshot = _without_own_price(snapshot)
     return {
         "observed_at": snapshot.get("observed_at") or "",
         "summary": snapshot.get("summary") or {},
@@ -1167,6 +1230,7 @@ def market_snapshot(*, force_refresh: bool = False) -> dict:
         "observed_at": "",
         "summary": {
             "city": _CITY_NAME,
+            **_EMPTY_OWN_PRICES,
             "competitors_scanned": 0,
             "reviews_analyzed": 0,
         },
@@ -1230,7 +1294,7 @@ def refresh_market_snapshot(*, force: bool = False, pages: int = 3, review_compe
             except Exception:
                 pass
 
-        competitors = [row for row in companies if str(row.get("branch_id")) != own_id]
+        competitors = _competitors(companies, own or {})
         competitors.sort(key=lambda row: -_integer(row.get("reviews_count")))
         review_targets = competitors[:max(0, min(_integer(review_competitors, 5), 8))]
         review_rows = []

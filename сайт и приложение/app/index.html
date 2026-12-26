@@ -1,10 +1,11 @@
 <!DOCTYPE html>
-<html lang="ru" style="background:#D2D2D2;">
+<html lang="ru">
 <head>
   <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="script-src 'self' 'sha256-gOzPhNHMviBg9crmR5VSTAGKCVE2/pOd6bcGb2n6KRs=' 'sha256-OLQCk3KF4sg7+7BMzO1JBAuQL21xl1jPFfvxUHKo5YA='; script-src-attr 'none'; object-src 'none'; base-uri 'self'">
   <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="me-build" content="49.40">
   <meta name="robots" content="noindex, nofollow, noarchive">
-  <meta name="theme-color" content="#D2D2D2" id="me-theme-color">
   <meta name="color-scheme" content="light" id="me-color-scheme">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
@@ -15,19 +16,76 @@
   <meta name="format-detection" content="telephone=no">
   <title>Мужская Эстетика</title>
 
-  <link rel="manifest" href="/app/manifest.json?v=24">
-  <link rel="icon" type="image/svg+xml" href="/app/icons/icon.svg?v=24">
-  <link rel="icon" type="image/png" sizes="192x192" href="/app/icons/icon-192.png?v=24">
-  <link rel="apple-touch-icon" sizes="180x180" href="/app/icons/apple-touch-icon.png?v=24">
+  <script>
+    // Set the palette before loading styles or showing any account content.
+    (function () {
+      var root = document.documentElement;
+      var key = 'me_appearance_v1';
+      var media = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
+      var native = window.MalestheticAppearance;
+      var osDark;
+      var mode = 'system';
+      var isAppleTouch = /iPhone|iPad|iPod/i.test(navigator.userAgent || '') ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+      function paint() {
+        var night = mode === 'dark' || (mode === 'system' && (osDark == null ? media && media.matches : osDark));
+        var theme = night ? 'dark' : 'light';
+        var paper = night ? '#242424' : '#D2D2D2';
+        root.dataset.appearance = mode;
+        root.dataset.theme = theme;
+        root.style.backgroundColor = paper;
+        root.style.colorScheme = theme;
+        if (!isAppleTouch) {
+          var tc = document.getElementById('me-theme-color');
+          if (!tc) {
+            tc = document.createElement('meta');
+            tc.name = 'theme-color';
+            tc.id = 'me-theme-color';
+            document.head.appendChild(tc);
+          }
+          tc.content = paper;
+        }
+        document.getElementById('me-color-scheme').content = theme;
+        document.querySelectorAll('input[name="me-appearance"]').forEach(function (radio) {
+          radio.checked = radio.value === mode;
+        });
+      }
+      function select(value) {
+        mode = value === 'dark' || value === 'light' ? value : 'system';
+        paint();
+        try { if (native) native.postMessage(mode); } catch (_) {}
+      }
+      if (native) native.onmessage = function (event) {
+        if (event.data !== 'light' && event.data !== 'dark') return;
+        osDark = event.data === 'dark';
+        paint();
+      };
+      try { mode = localStorage.getItem(key); } catch (_) {}
+      select(mode);
+      if (media && media.addEventListener) media.addEventListener('change', paint);
+      else if (media && media.addListener) media.addListener(paint);
+      window.addEventListener('pageshow', paint);
+      window.addEventListener('me-appearance-change', function () { select(mode); });
+      window.addEventListener('storage', function (e) { if (e.key === key) select(e.newValue); });
+      document.addEventListener('change', function (e) {
+        if (!e.target.matches('.appearance-picker input[name="me-appearance"]:checked')) return;
+        select(e.target.value);
+        try { localStorage.setItem(key, mode); } catch (_) {}
+      });
+    })();
+  </script>
 
-  <link rel="stylesheet" href="/app/fonts.css?v=24">
-  <link rel="stylesheet" href="/app/app.css?v=24">
+  <link rel="manifest" href="/app/manifest.json?v=49.22">
+  <link rel="icon" type="image/png" sizes="192x192" href="/app/icons/icon-192-ny.png?v=49.22">
+  <link rel="apple-touch-icon" sizes="180x180" href="/app/icons/apple-touch-icon-ny.png?v=49.22">
+
+  <link rel="stylesheet" href="/app/fonts.css?v=48">
+  <link rel="stylesheet" href="/app/app.css?v=49.40">
 
   <script>
     // Замер полной высоты экрана от края до края + жёсткая вертикальная ориентация (включая контр-поворот на iOS PWA)
     (function () {
       var doc = document.documentElement;
-      doc.style.background = '#D2D2D2';
 
       function tryNativePortraitLock() {
         try {
@@ -66,22 +124,20 @@
         );
         doc.classList.toggle('is-android', isAndroid);
         doc.classList.toggle('is-ios', isIOS);
+        var installed = isIOS && (navigator.standalone === true ||
+          (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches));
+        doc.classList.toggle('ios-installed', !!installed);
         return { isAndroid: isAndroid, isIOS: isIOS };
       }
 
       function syncViewportAndOrientation() {
         tryNativePortraitLock();
         var plat = detectPlatformFlags();
-        var screenW = (window.screen && window.screen.width) ? window.screen.width : 0;
-        var screenH = (window.screen && window.screen.height) ? window.screen.height : 0;
         var innerW = window.innerWidth || doc.clientWidth || 0;
         var innerH = window.innerHeight || doc.clientHeight || 0;
         var clientH = doc.clientHeight || 0;
         var vv = window.visualViewport;
         var vvH = (vv && vv.height > 0 && Math.abs((vv.scale || 1) - 1) < 0.05) ? Math.round(vv.height) : 0;
-        var isStandalone = (window.navigator && window.navigator.standalone === true) ||
-          (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
-
         var shortSide = Math.min(innerW, innerH);
         var longSide = Math.max(innerW, innerH);
         var isTouchPhone = shortSide > 0 && shortSide <= 540 && (
@@ -110,25 +166,34 @@
           doc.style.removeProperty('--lock-rot');
           window.__mePortraitLockRot = 0;
 
-          var fullH = 0;
-          if (plat.isAndroid) {
-            // На Android (все версии ОС, трёхкнопочная панель ■ ◉ ◀, жестовая полоса, APK и Chrome/Samsung/Yandex PWA):
-            // НИКОГДА не растягиваем контейнер до физического screen.height, чтобы нижнее меню не уходило под системный бар Android.
-            fullH = innerH > 0 ? (vvH > 0 ? Math.min(innerH, vvH) : innerH) : (vvH || clientH);
-          } else {
-            fullH = Math.max(innerH, clientH);
-            var physLong = Math.max(screenW, screenH);
-            if (plat.isIOS && isStandalone && physLong > fullH && (physLong - fullH) <= 110) {
-              fullH = physLong;
+          var ae = document.activeElement;
+          var isTextFocused = Boolean(ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT' || ae.isContentEditable));
+          // A legacy translucent Home Screen icon can report document.clientHeight
+          // one status bar short. Keep both roots at 100vh so WebKit expands the
+          // actual viewport. Match the keyboard separately and never add the inset twice.
+          if (doc.classList.contains('ios-installed')) {
+            if (doc.style.getPropertyValue('--me-full-h') !== '100vh')
+              doc.style.setProperty('--me-full-h', '100vh');
+          } else if (!isTextFocused) {
+            // The installed app and the browser can both occupy less than the physical screen.
+            // Keep the pre-keyboard height while typing. #app.kbd-active follows visualViewport.
+            var fullH = innerH || clientH || vvH;
+            if ((plat.isIOS || plat.isAndroid) && vvH) fullH = Math.min(fullH, vvH);
+            if (fullH > 0) {
+              var curFullH = doc.style.getPropertyValue('--me-full-h');
+              var nextFullH = fullH + 'px';
+              if (curFullH !== nextFullH) {
+                doc.style.setProperty('--me-full-h', nextFullH);
+              }
             }
-          }
-          if (fullH > 0) {
-            doc.style.setProperty('--me-full-h', fullH + 'px');
           }
         }
       }
 
       window.__meSyncOrientation = syncViewportAndOrientation;
+      document.addEventListener('focusout', function () {
+        requestAnimationFrame(syncViewportAndOrientation);
+      });
       syncViewportAndOrientation();
       window.addEventListener('resize', syncViewportAndOrientation, { passive: true });
       if (window.visualViewport && window.visualViewport.addEventListener) {
@@ -165,7 +230,8 @@
           return r.headers.get('ETag') || r.headers.get('Last-Modified') || null;
         }
         function canReloadNow() {
-          if (reloading || window.__clubBusy) return false;
+          if (reloading || window.__clubBusy || document.hidden ||
+              document.querySelector('dialog[open], .modal-backdrop, .kbd-open, .login-run')) return false;
           var a = document.activeElement;
           if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable)) return false;
           return true;
@@ -205,7 +271,7 @@
   <div id="me-bg" aria-hidden="true"></div>
   <div id="app" aria-live="polite"></div>
 
-  <script src="/app/qrcode.js?v=24"></script>
-  <script src="/app/app.js?v=24"></script>
+  <script src="/app/qrcode.js?v=48"></script>
+  <script src="/app/app.js?v=49.39"></script>
 </body>
 </html>

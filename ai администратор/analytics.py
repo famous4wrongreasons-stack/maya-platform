@@ -35,6 +35,19 @@ def _date_key(value) -> str:
         return ""
 
 
+def _client_key_from_obj(client_obj) -> str | None:
+    """PII-safe opaque key to count unique clients within a period without exposing names/phones."""
+    if not isinstance(client_obj, dict):
+        return None
+    cid = client_obj.get("id")
+    if cid is not None and str(cid).strip():
+        return f"cid:{cid}"
+    digits = "".join(ch for ch in str(client_obj.get("phone") or "") if ch.isdigit())
+    if len(digits) >= 10:
+        return f"ph:{digits[-10:]}"
+    return None
+
+
 def resolve_period(period: str | None,
                    date_from: str | None = None,
                    date_to: str | None = None) -> tuple[str, str, str]:
@@ -58,6 +71,10 @@ def resolve_period(period: str | None,
     if p in ("month", "this_month", "месяц", "этот месяц"):
         start = today.replace(day=1)
         return start.isoformat(), today.isoformat(), "этот месяц"
+    if p in ("last_month", "prev_month", "прошлый месяц", "предыдущий месяц"):
+        last_prev = today.replace(day=1) - timedelta(days=1)
+        first_prev = last_prev.replace(day=1)
+        return first_prev.isoformat(), last_prev.isoformat(), "прошлый месяц"
     if p in ("last_30", "30", "30d", "30 дней"):
         start = today - timedelta(days=29)
         return start.isoformat(), today.isoformat(), "последние 30 дней"
@@ -85,16 +102,20 @@ def business_summary(from_iso: str, to_iso: str, include_top: bool = False) -> d
         records_available = False
         recs = []
 
-    # record_id -> staff_id (если в транзакции мастер не указан)
+    # record_id -> staff_id (если в транзакции мастер не указан) и record_id -> client_key
     rec_staff = {}
+    rec_by_id = {}
     for r in recs:
-        if isinstance(r, dict) and r.get("id") is not None and r.get("staff_id") is not None:
-            rec_staff[r["id"]] = r["staff_id"]
+        if isinstance(r, dict) and r.get("id") is not None:
+            rec_by_id[r["id"]] = r
+            if r.get("staff_id") is not None:
+                rec_staff[r["id"]] = r["staff_id"]
 
     rev = {}                                  # staff_id -> валовая по услугам
     staff_recs = {}                           # staff_id -> set(record_id) для числа визитов
     cash_sum = card_sum = 0.0
     cash_recs, card_recs = set(), set()
+    client_keys = set()
     daily_gross: dict[str, float] = {}
     daily_recs: dict[str, set] = {}
     for t in txs:
@@ -127,6 +148,13 @@ def business_summary(from_iso: str, to_iso: str, include_top: bool = False) -> d
         acc = t.get("account")
         is_cash = bool(acc.get("is_cash")) if isinstance(acc, dict) else False
         rid = t.get("record_id")
+        ck = _client_key_from_obj(t.get("client"))
+        if not ck and rid is not None:
+            ck = _client_key_from_obj((rec_by_id.get(rid) or {}).get("client"))
+        if not ck and rid is not None:
+            ck = f"rid:{rid}"
+        if ck:
+            client_keys.add(ck)
         if is_cash:
             cash_sum += a
             if rid is not None:
@@ -216,6 +244,9 @@ def business_summary(from_iso: str, to_iso: str, include_top: bool = False) -> d
                 costs.append(cost)
         if not costs:
             continue
+        ck_att = _client_key_from_obj(record.get("client"))
+        if ck_att:
+            client_keys.add(ck_att)
         service_visits += 1
         if len(costs) >= 2:
             multi_service_visits += 1
@@ -237,7 +268,9 @@ def business_summary(from_iso: str, to_iso: str, include_top: bool = False) -> d
         "cash": {"count": len(cash_recs), "sum": round(cash_sum)},
         "card": {"count": len(card_recs), "sum": round(card_sum)},
         "visits": visits,
+        "unique_clients": len(client_keys),
         "avg_check": avg_check,
+        "margin_after_payroll": total_gross - salary_total,
         "daily": daily,
         "attendance": {
             "attended": attended,
@@ -345,12 +378,17 @@ def business_pulse(from_iso: str, to_iso: str, period: str | None,
     metrics = {
         "gross": _delta(cur["total_gross"], prev["total_gross"]),
         "visits": _delta(cur["visits"], prev["visits"]),
+        "unique_clients": _delta(cur.get("unique_clients", 0), prev.get("unique_clients", 0)),
         "avg_check": _delta(cur["avg_check"], prev["avg_check"]),
+        "margin_after_payroll": _delta(
+            cur.get("margin_after_payroll", cur["total_gross"] - cur.get("salary_total", 0)),
+            prev.get("margin_after_payroll", prev["total_gross"] - prev.get("salary_total", 0)),
+        ),
     }
     g = metrics["gross"]["delta_pct"]
     health = "рост" if g >= 10 else ("спад" if g <= -10 else "стабильно")
 
-    return {
+    out = {
         "current": cur,
         "previous": prev,
         "previous_period": {"from": pf, "to": pt},
@@ -360,3 +398,21 @@ def business_pulse(from_iso: str, to_iso: str, period: str | None,
         "no_prev_data": prev["total_gross"] == 0,
         "current_label": label,
     }
+    p_norm = (period or "").strip().lower()
+    if p_norm in ("month", "this_month", "месяц", "этот месяц"):
+        f_dt = date.fromisoformat(from_iso[:10])
+        last_prev = f_dt.replace(day=1) - timedelta(days=1)
+        first_prev = last_prev.replace(day=1)
+        full_pf, full_pt = first_prev.isoformat(), last_prev.isoformat()
+        full_prev = prev if (pf == full_pf and pt == full_pt) else business_summary(full_pf, full_pt)
+        out["previous_full_period"] = {"from": full_pf, "to": full_pt}
+        out["previous_full"] = full_prev
+    elif p_norm in ("week", "this_week", "неделя", "эта неделя"):
+        f_dt = date.fromisoformat(from_iso[:10])
+        full_pf_dt = f_dt - timedelta(days=7)
+        full_pt_dt = full_pf_dt + timedelta(days=6)
+        full_pf, full_pt = full_pf_dt.isoformat(), full_pt_dt.isoformat()
+        full_prev = prev if (pf == full_pf and pt == full_pt) else business_summary(full_pf, full_pt)
+        out["previous_full_period"] = {"from": full_pf, "to": full_pt}
+        out["previous_full"] = full_prev
+    return out

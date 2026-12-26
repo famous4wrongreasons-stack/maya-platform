@@ -32,7 +32,7 @@ class CycleReminderQueueTests(unittest.TestCase):
         }
         with (
             patch.object(cycle_reminder.database, "list_telegram_clients", return_value=[client]),
-            patch.object(cycle_reminder.database, "has_marketing_consent", return_value=True),
+            patch.object(cycle_reminder.database, "may_promote", return_value=True),
             patch.object(cycle_reminder.database, "was_recently_cycle_reminded", return_value=False),
             patch.object(cycle_reminder.database, "was_recently_reactivated", return_value=False),
             patch.object(cycle_reminder.database, "was_recently_declined", return_value=False),
@@ -45,6 +45,17 @@ class CycleReminderQueueTests(unittest.TestCase):
         self.assertEqual(rows[0]["days_from_due"], 2)
         self.assertEqual(rows[0]["urgency"], "due")
         self.assertIn("прошёл 2 дн.", rows[0]["reason"])
+
+    def test_no_promo_permission_no_campaign_lookup(self):
+        client = dict(id=11, telegram_chat_id=1011, phone="+79991112233")
+        with (
+            patch.object(cycle_reminder.database, "list_telegram_clients", return_value=[client]),
+            patch.object(cycle_reminder.database, "may_promote", return_value=False) as check,
+            patch.object(cycle_reminder._yc, "get_client_bookings") as visits,
+        ):
+            self.assertEqual(cycle_reminder.find_due_clients(), [])
+            check.assert_called_once_with(client["id"])
+            visits.assert_not_called()
 
     def test_persisted_queue_contains_no_names_phones_or_chat_ids(self):
         storage = {}

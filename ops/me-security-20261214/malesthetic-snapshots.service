@@ -1,0 +1,18 @@
+[Unit]
+Description=Malesthetic encrypted SQLite snapshots
+After=local-fs.target
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=180
+RuntimeDirectory=malesthetic-snapshots
+RuntimeDirectoryMode=0700
+StateDirectory=malesthetic-snapshots
+StateDirectoryMode=0700
+ExecStart=/opt/barbershop-bot/venv/bin/python -IB /usr/local/lib/malesthetic-snapshots/snapshot.py
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateNetwork=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/barbershop-bot /var/lib/malesthetic-snapshots /run/malesthetic-snapshots
